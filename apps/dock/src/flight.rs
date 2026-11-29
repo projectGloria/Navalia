@@ -96,7 +96,7 @@ use crate::gfx::Gfx;
 
 /// Screen rows per strip: the edge of the funnel steps by at most a few pixels.
 const STRIP_ROWS: u32 = 3;
-const MAX_STRIPS: u32 = 400;
+const MAX_STRIPS: u32 = 140;
 /// Samples of the bend and slide curves handed to the compositor, which
 /// interpolates between them at the display's refresh rate.
 const KEYFRAMES: u32 = 30;
@@ -151,6 +151,10 @@ impl Snapshot {
     pub fn aspect(&self) -> f32 {
         let window = self.window;
         (window.right - window.left) as f32 / (window.bottom - window.top).max(1) as f32
+    }
+
+    pub fn byte_len(&self) -> usize {
+        self.image.bgra.len()
     }
 }
 
@@ -347,22 +351,63 @@ fn is_empty(rect: RECT) -> bool {
 
 /// Averages each 2×2 block of pixels into one.
 fn halved(image: &IconImage) -> IconImage {
+    let src_w = image.width as usize;
+    let src_h = image.height as usize;
     let (width, height) = ((image.width / 2).max(1), (image.height / 2).max(1));
-    let stride = image.width as usize * 4;
-    let mut bgra = Vec::with_capacity((width * height * 4) as usize);
-    for y in 0..height as usize {
-        // The last row or column of a one-pixel-wide image pairs with itself.
-        let upper = (y * 2).min(image.height as usize - 1) * stride;
-        let lower = (y * 2 + 1).min(image.height as usize - 1) * stride;
-        for x in 0..width as usize {
-            let left = (x * 2).min(image.width as usize - 1) * 4;
-            let right = (x * 2 + 1).min(image.width as usize - 1) * 4;
-            for channel in 0..4 {
-                let sum = u16::from(image.bgra[upper + left + channel])
-                    + u16::from(image.bgra[upper + right + channel])
-                    + u16::from(image.bgra[lower + left + channel])
-                    + u16::from(image.bgra[lower + right + channel]);
-                bgra.push((sum / 4) as u8);
+    let dst_w = width as usize;
+    let dst_h = height as usize;
+    let stride = src_w * 4;
+    let mut bgra = vec![0u8; dst_w * dst_h * 4];
+    let src = &image.bgra;
+    if dst_w * 2 <= src_w && dst_h * 2 <= src_h {
+        for y in 0..dst_h {
+            let row0 = &src[y * 2 * stride..(y * 2 + 1) * stride];
+            let row1 = &src[(y * 2 + 1) * stride..(y * 2 + 2) * stride];
+            let out_row = &mut bgra[y * dst_w * 4..(y + 1) * dst_w * 4];
+            for ((out, top), bot) in out_row
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(row0.as_chunks::<8>().0.iter())
+                .zip(row1.as_chunks::<8>().0.iter())
+            {
+                out[0] = ((u16::from(top[0])
+                    + u16::from(top[4])
+                    + u16::from(bot[0])
+                    + u16::from(bot[4]))
+                    / 4) as u8;
+                out[1] = ((u16::from(top[1])
+                    + u16::from(top[5])
+                    + u16::from(bot[1])
+                    + u16::from(bot[5]))
+                    / 4) as u8;
+                out[2] = ((u16::from(top[2])
+                    + u16::from(top[6])
+                    + u16::from(bot[2])
+                    + u16::from(bot[6]))
+                    / 4) as u8;
+                out[3] = ((u16::from(top[3])
+                    + u16::from(top[7])
+                    + u16::from(bot[3])
+                    + u16::from(bot[7]))
+                    / 4) as u8;
+            }
+        }
+    } else {
+        for y in 0..dst_h {
+            let upper = (y * 2).min(src_h - 1) * stride;
+            let lower = (y * 2 + 1).min(src_h - 1) * stride;
+            for x in 0..dst_w {
+                let left = (x * 2).min(src_w - 1) * 4;
+                let right = (x * 2 + 1).min(src_w - 1) * 4;
+                let dst = (y * dst_w + x) * 4;
+                for channel in 0..4 {
+                    let sum = u16::from(src[upper + left + channel])
+                        + u16::from(src[upper + right + channel])
+                        + u16::from(src[lower + left + channel])
+                        + u16::from(src[lower + right + channel]);
+                    bgra[dst + channel] = (sum / 4) as u8;
+                }
             }
         }
     }
@@ -693,6 +738,11 @@ impl Flight {
             .spawn(move || {
                 let _permit = capture_permit;
                 let shot = screen::capture(visible).map(|image| {
+                    let image = if u64::from(image.width) * u64::from(image.height) > 1920 * 1080 {
+                        halved(&image)
+                    } else {
+                        image
+                    };
                     let image = turn.image(image);
                     Captured {
                         restore: halved(&image),

@@ -1,19 +1,50 @@
 //! Bounded Windows image decoding for small UI previews, off the UI thread.
 use crate::icons::IconImage;
+use std::ffi::c_void;
 use windows::Win32::{
+    Foundation::RPC_E_CHANGED_MODE,
     Graphics::Imaging::{
-        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
-        WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
+        CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppBGR,
+        GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory, WICBitmapDitherTypeNone,
+        WICBitmapEncoderNoCache, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
         WICDecodeMetadataCacheOnDemand,
     },
-    System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
+    System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+        CoUninitialize, STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET,
+    },
     UI::Shell::SHCreateMemStream,
 };
 
-/// Caller initializes COM. Limits are checked before decoding pixels; only a
+struct ComGuard(bool);
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: Balanced with successful `CoInitializeEx` on this thread.
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+fn ensure_com() -> Option<ComGuard> {
+    // SAFETY: Uses thread-local STA when COM is not yet initialized so dropping the
+    // guard never tears down the process-wide MTA for unrelated concurrent threads.
+    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    if hr.is_ok() {
+        Some(ComGuard(true))
+    } else if hr == RPC_E_CHANGED_MODE {
+        Some(ComGuard(false))
+    } else {
+        None
+    }
+}
+
+/// Self-initializes COM when needed. Limits are checked before decoding pixels; only a
 /// downscaled BGRA buffer is retained. No URI fetching or shell extensions.
 #[must_use]
 pub fn decode(bytes: &[u8], side: u32, max_pixels: u64) -> Option<IconImage> {
+    let _com = ensure_com()?;
     if bytes.is_empty() || bytes.len() > 32 * 1024 * 1024 || !(1..=512).contains(&side) {
         return None;
     }
@@ -59,6 +90,101 @@ pub fn decode(bytes: &[u8], side: u32, max_pixels: u64) -> Option<IconImage> {
             height,
             bgra,
         })
+    }
+}
+
+/// Encodes `image` (premultiplied BGRA) as compact baseline JPEG bytes using WIC.
+#[must_use]
+pub fn encode_jpeg(image: &IconImage) -> Option<Vec<u8>> {
+    let _com = ensure_com()?;
+    let width = image.width;
+    let height = image.height;
+    let expected = usize::try_from(width)
+        .ok()?
+        .checked_mul(usize::try_from(height).ok()?)?
+        .checked_mul(4)?;
+    if width == 0 || height == 0 || image.bgra.len() < expected {
+        return None;
+    }
+    let row_bytes = (width as usize).checked_mul(3)?;
+    let stride = row_bytes.next_multiple_of(4);
+    let mut bgr = vec![0u8; stride.checked_mul(height as usize)?];
+    for (row_idx, src_row) in image.bgra[..expected]
+        .chunks_exact(width as usize * 4)
+        .enumerate()
+    {
+        let dst_row = &mut bgr[row_idx * stride..row_idx * stride + row_bytes];
+        for (src, dst) in src_row
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst_row.as_chunks_mut::<3>().0.iter_mut())
+        {
+            let alpha = u32::from(src[3]);
+            if alpha == 255 {
+                dst[0] = src[0];
+                dst[1] = src[1];
+                dst[2] = src[2];
+            } else {
+                dst[0] = (u32::from(src[0]) * 255)
+                    .checked_div(alpha)
+                    .unwrap_or(0)
+                    .min(255) as u8;
+                dst[1] = (u32::from(src[1]) * 255)
+                    .checked_div(alpha)
+                    .unwrap_or(0)
+                    .min(255) as u8;
+                dst[2] = (u32::from(src[2]) * 255)
+                    .checked_div(alpha)
+                    .unwrap_or(0)
+                    .min(255) as u8;
+            }
+        }
+    }
+    // SAFETY: WIC factory, encoder, frame, and memory stream live cleanly through this call.
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let stream = SHCreateMemStream(None)?;
+        let encoder = factory
+            .CreateEncoder(&GUID_ContainerFormatJpeg, std::ptr::null())
+            .ok()?;
+        encoder.Initialize(&stream, WICBitmapEncoderNoCache).ok()?;
+        let mut frame = None;
+        encoder
+            .CreateNewFrame(&mut frame, std::ptr::null_mut())
+            .ok()?;
+        let frame = frame?;
+        frame.Initialize(None).ok()?;
+        frame.SetSize(width, height).ok()?;
+        let mut format = GUID_WICPixelFormat24bppBGR;
+        frame.SetPixelFormat(&mut format).ok()?;
+        if format != GUID_WICPixelFormat24bppBGR {
+            return None;
+        }
+        frame.WritePixels(height, stride as u32, &bgr).ok()?;
+        frame.Commit().ok()?;
+        encoder.Commit().ok()?;
+
+        let mut stat = STATSTG::default();
+        stream.Stat(&mut stat, STATFLAG_NONAME).ok()?;
+        let len = usize::try_from(stat.cbSize).ok()?;
+        if len == 0 || len > 16 * 1024 * 1024 {
+            return None;
+        }
+        stream.Seek(0, STREAM_SEEK_SET, None).ok()?;
+        let mut out = vec![0u8; len];
+        let mut read = 0u32;
+        let hr = stream.Read(
+            out.as_mut_ptr().cast::<c_void>(),
+            len as u32,
+            Some(&mut read),
+        );
+        if hr.is_err() || read as usize == 0 {
+            return None;
+        }
+        out.truncate(read as usize);
+        Some(out)
     }
 }
 
@@ -239,6 +365,12 @@ mod tests {
         assert!(too_many_pixels.is_none() && corrupt.is_none());
         assert!(decode(bytes, 0, 1_000_000).is_none());
         assert!(decode(bytes, 513, 1_000_000).is_none());
+        let encoded = encode_jpeg(&image).ok_or_else(|| {
+            windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL)
+        })?;
+        assert!(encoded.starts_with(&[0xFF, 0xD8]));
+        let decoded_back = decode(&encoded, 32, 1_000_000);
+        assert!(decoded_back.is_some());
         Ok(())
     }
 

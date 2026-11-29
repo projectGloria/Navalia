@@ -59,7 +59,22 @@ const MAX_WIDE_PATH: usize = 32_768;
 /// Reads the full Win32 executable path of `process`, growing past 1024 chars
 /// when needed so long paths are never truncated.
 pub fn query_process_image(process: HANDLE) -> Option<String> {
-    let mut size = 1024usize;
+    let mut stack = [0u16; 512];
+    let mut len = stack.len() as u32;
+    // SAFETY: `stack` is valid for `len` UTF-16 code units.
+    match unsafe {
+        QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            PWSTR(stack.as_mut_ptr()),
+            &mut len,
+        )
+    } {
+        Ok(()) => return Some(String::from_utf16_lossy(&stack[..len as usize])),
+        Err(error) if error.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() => {}
+        Err(_) => return None,
+    }
+    let mut size = 2048usize;
     loop {
         let mut buffer = vec![0u16; size];
         let mut len = buffer.len() as u32;
@@ -84,10 +99,23 @@ pub fn query_process_image(process: HANDLE) -> Option<String> {
     }
 }
 
-/// Reads the Application User Model ID of `process`, growing past 1024 chars
+/// Reads the Application User Model ID of `process`, growing past 512 chars
 /// when needed.
 pub(crate) fn query_process_aumid(process: HANDLE) -> Option<String> {
-    let mut size = 1024usize;
+    let mut stack = [0u16; 512];
+    let mut len = stack.len() as u32;
+    // SAFETY: `stack` is valid for `len` UTF-16 code units.
+    let status =
+        unsafe { GetApplicationUserModelId(process, &mut len, Some(PWSTR(stack.as_mut_ptr()))) };
+    if status.is_ok() {
+        return Some(String::from_utf16_lossy(
+            &stack[..len.saturating_sub(1) as usize],
+        ));
+    }
+    if status != ERROR_INSUFFICIENT_BUFFER {
+        return None;
+    }
+    let mut size = (len as usize).clamp(1024, MAX_WIDE_PATH);
     loop {
         let mut buffer = vec![0u16; size];
         let mut len = buffer.len() as u32;

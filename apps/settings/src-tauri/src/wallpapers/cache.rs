@@ -55,26 +55,24 @@ pub(super) fn copy_body(
 }
 
 pub(super) fn download(asset: &Wallpaper, file: &mut fs::File) -> Result<(), String> {
-    // Drop the client/runtime at the end of the request; cached/offline use
-    // does not keep HTTP threads or connection pools alive in Settings.
-    let client = reqwest::blocking::Client::builder()
-        .https_only(true)
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(30))
-        .user_agent(concat!(
-            "Navalia/",
-            env!("CARGO_PKG_VERSION"),
-            " (wallpapers)"
-        ))
-        .build()
-        .map_err(|error| error.to_string())?;
+    // Drop the client at the end of the request; cached/offline use
+    // does not keep HTTP connections alive in Settings.
+    let client = navalia_shell::http::Client::new(concat!(
+        "Navalia/",
+        env!("CARGO_PKG_VERSION"),
+        " (wallpapers)"
+    ))
+    .map_err(|error| error.to_string())?
+    .with_https_only(true)
+    .with_max_redirects(0)
+    .with_connect_timeout(Duration::from_secs(5))
+    .with_timeout(Duration::from_secs(30));
     from_first_origin(asset, |url| {
-        let response = client.get(url).send().map_err(|error| error.to_string())?;
-        if response.status() == reqwest::StatusCode::NOT_FOUND {
+        let response = client.get(url, &[]).map_err(|error| error.to_string())?;
+        if response.status() == 404 {
             return Ok(false);
         }
-        if response.status() != reqwest::StatusCode::OK {
+        if response.status() != 200 {
             return Err(format!("Wallpaper download failed ({})", response.status()));
         }
         if response

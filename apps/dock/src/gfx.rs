@@ -4,6 +4,8 @@
 #[path = "gfx/backdrop.rs"]
 mod backdrop;
 
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
+
 use anyhow::{Context, Result};
 use navalia_core::frame::DockEdge;
 use navalia_shell::icons::IconImage;
@@ -58,19 +60,6 @@ fn text_reads_rtl(text: &str) -> bool {
         .is_some_and(|c| matches!(c as u32, 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF))
 }
 
-fn set_text_direction(format: &IDWriteTextFormat, text: &str) -> Result<()> {
-    if text_reads_rtl(text) {
-        // SAFETY: The format is live and belongs to the current drawing thread.
-        unsafe {
-            format.SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT)?;
-            // The brush is cropped to the measured text width. Keep the text
-            // at physical x=0 instead of the far end of its 4096px layout box.
-            format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
-        }
-    }
-    Ok(())
-}
-
 const TRANSPARENT: D2D1_COLOR_F = D2D1_COLOR_F {
     r: 0.0,
     g: 0.0,
@@ -91,10 +80,27 @@ pub(crate) mod network_glyph {
     pub const WIFI_FULL: char = '\u{E701}';
 }
 
+#[derive(Clone)]
 pub struct LabelBrush {
     pub brush: CompositionSurfaceBrush,
     pub width: f32,
     pub height: f32,
+}
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+enum FormatFamily {
+    Text,
+    Icon,
+}
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+struct TextFormatKey {
+    family: FormatFamily,
+    font_ptr: usize,
+    weight: i32,
+    size_tenths: u32,
+    center: bool,
+    rtl: bool,
 }
 
 #[derive(Clone)]
@@ -105,6 +111,7 @@ pub struct Gfx {
     // Surfaces depend on this device, so it must outlive them.
     _d2d: ID2D1Device,
     dwrite: IDWriteFactory,
+    formats: Rc<RefCell<HashMap<TextFormatKey, IDWriteTextFormat>>>,
     on_error: Option<fn(&anyhow::Error)>,
 }
 
@@ -140,8 +147,63 @@ impl Gfx {
             d3d,
             _d2d: d2d,
             dwrite: unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? },
+            formats: Rc::new(RefCell::new(HashMap::new())),
             on_error: None,
         })
+    }
+
+    fn text_format(
+        &self,
+        family: FormatFamily,
+        weight: windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT,
+        size: f32,
+        center: bool,
+        rtl: bool,
+    ) -> Result<IDWriteTextFormat> {
+        let font = match family {
+            FormatFamily::Text => text_font(),
+            FormatFamily::Icon => icon_font(),
+        };
+        let clamped_size = size.max(1.0);
+        let key = TextFormatKey {
+            family,
+            font_ptr: font.as_ptr() as usize,
+            weight: weight.0,
+            size_tenths: (clamped_size * 10.0).round() as u32,
+            center,
+            rtl,
+        };
+        if let Some(format) = self.formats.borrow().get(&key) {
+            return Ok(format.clone());
+        }
+        // SAFETY: `font` is a static null-terminated UTF-16 string.
+        let format = unsafe {
+            let format = self.dwrite.CreateTextFormat(
+                font,
+                None,
+                weight,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                clamped_size,
+                w!(""),
+            )?;
+            if center {
+                format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+                format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            } else if rtl {
+                format.SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT)?;
+                // The brush is cropped to the measured text width. Keep the text
+                // at physical x=0 instead of the far end of its 4096px layout box.
+                format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
+            }
+            format
+        };
+        let mut cache = self.formats.borrow_mut();
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        cache.insert(key, format.clone());
+        Ok(format)
     }
 
     pub fn with_error_handler(mut self, handler: fn(&anyhow::Error)) -> Self {
@@ -372,18 +434,15 @@ impl Gfx {
         };
 
         let utf16: Vec<u16> = text.encode_utf16().collect();
+        let format = self.text_format(
+            FormatFamily::Text,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            13.0 * scale,
+            false,
+            text_reads_rtl(text),
+        )?;
         // SAFETY: Strings and structures passed to each call remain alive for its duration.
         let (layout, metrics) = unsafe {
-            let format = self.dwrite.CreateTextFormat(
-                text_font(),
-                None,
-                DWRITE_FONT_WEIGHT_MEDIUM,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                13.0 * scale,
-                w!(""),
-            )?;
-            set_text_direction(&format, text)?;
             let layout = self
                 .dwrite
                 .CreateTextLayout(&utf16, &format, 4096.0, 256.0)?;
@@ -581,19 +640,15 @@ impl Gfx {
     /// One line centered in a `side` × `side` square, to draw inside an icon.
     fn centered_text(&self, text: &str, font_size: f32, side: f32) -> Result<IDWriteTextLayout> {
         let utf16: Vec<u16> = text.encode_utf16().collect();
+        let format = self.text_format(
+            FormatFamily::Text,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            font_size,
+            true,
+            false,
+        )?;
         // SAFETY: The string and the format live through each call.
         unsafe {
-            let format = self.dwrite.CreateTextFormat(
-                text_font(),
-                None,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                font_size.max(1.0),
-                w!(""),
-            )?;
-            format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-            format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
             Ok(self
                 .dwrite
                 .CreateTextLayout(&utf16, &format, side.max(1.0), side.max(1.0))?)
@@ -617,18 +672,15 @@ impl Gfx {
         };
         let room = (max_width - 2.0 * pad_x).max(1.0);
         let utf16: Vec<u16> = text.encode_utf16().collect();
+        let format = self.text_format(
+            FormatFamily::Text,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            13.0 * scale,
+            false,
+            text_reads_rtl(text),
+        )?;
         // SAFETY: Strings and structures passed to each call remain alive for its duration.
         let (layout, metrics) = unsafe {
-            let format = self.dwrite.CreateTextFormat(
-                text_font(),
-                None,
-                DWRITE_FONT_WEIGHT_MEDIUM,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                13.0 * scale,
-                w!(""),
-            )?;
-            set_text_direction(&format, text)?;
             let layout = self.dwrite.CreateTextLayout(&utf16, &format, room, 256.0)?;
             layout.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
             let ellipsis = self.dwrite.CreateEllipsisTrimmingSign(&format)?;
@@ -772,18 +824,15 @@ impl Gfx {
         } else {
             DWRITE_FONT_WEIGHT_NORMAL
         };
+        let format = self.text_format(
+            FormatFamily::Text,
+            weight,
+            font_size * scale,
+            false,
+            text_reads_rtl(text),
+        )?;
         // SAFETY: Strings and structures passed to each call remain alive for its duration.
         let (layout, metrics) = unsafe {
-            let format = self.dwrite.CreateTextFormat(
-                text_font(),
-                None,
-                weight,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                font_size * scale,
-                w!(""),
-            )?;
-            set_text_direction(&format, text)?;
             let layout = self
                 .dwrite
                 .CreateTextLayout(&utf16, &format, max_width, 256.0)?;
@@ -834,21 +883,13 @@ impl Gfx {
     /// Wi-Fi fan can sit behind the bars actually received.
     pub fn glyph_brush(&self, layers: &[(char, f32)], scale: f32, ink: Ink) -> Result<LabelBrush> {
         let side = (18.0 * scale).round();
-        // SAFETY: The format lives for the drawing below.
-        let format = unsafe {
-            let format = self.dwrite.CreateTextFormat(
-                icon_font(),
-                None,
-                DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                15.0 * scale,
-                w!(""),
-            )?;
-            format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-            format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-            format
-        };
+        let format = self.text_format(
+            FormatFamily::Icon,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            15.0 * scale,
+            true,
+            false,
+        )?;
         let brush = self.draw(side as u32, side as u32, |dc| {
             let area = D2D_RECT_F {
                 left: 0.0,
@@ -898,21 +939,13 @@ impl Gfx {
             (icon_side + 7.0 * scale).round()
         };
         let height = icon_side;
-        // SAFETY: The format lives for the drawing below.
-        let format = unsafe {
-            let format = self.dwrite.CreateTextFormat(
-                icon_font(),
-                None,
-                DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                15.0 * scale,
-                w!(""),
-            )?;
-            format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-            format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-            format
-        };
+        let format = self.text_format(
+            FormatFamily::Icon,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            15.0 * scale,
+            true,
+            false,
+        )?;
         let brush = self.draw(width as u32, height as u32, |dc| {
             let icon_area = D2D_RECT_F {
                 left: 0.0,

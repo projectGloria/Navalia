@@ -262,6 +262,9 @@ impl AudioWatch {
 
     /// Moves the volume callback to the default device if it changed.
     fn follow_default(&mut self) {
+        if !self.take_default_changed() && self.endpoint.is_some() {
+            return;
+        }
         // SAFETY: COM calls on live objects; the id string is freed with
         // CoTaskMemFree as the API requires.
         unsafe {

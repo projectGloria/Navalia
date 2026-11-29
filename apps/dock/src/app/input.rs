@@ -86,6 +86,15 @@ impl App {
             return self.on_mouse_leave();
         }
 
+        let hovering_already = self.hovering;
+        let max_scale = stage.magnifier.max_scale;
+        let static_dock = max_scale <= 1.0 + f32::EPSILON && !self.is_animating();
+        let next_hovered = if static_dock && hovering_already {
+            navalia_core::magnify::Magnified::resting_icon_at(&stage.layout, along, stage.gap)
+        } else {
+            self.hovered
+        };
+
         self.cursor = along;
         if !self.hovering {
             self.hovering = true;
@@ -98,14 +107,23 @@ impl App {
             }
             self.place_windows()?;
         }
-        // Every move, not only on entering: a menu or a drag that captures
-        // the mouse cancels the request, and without it the dock would
-        // never hear the pointer leave and stay magnified.
+        // Only arm leave tracking once per hover/capture cycle instead of on
+        // every pixel move.
         self.track_leave()?;
+        if self.defer_render {
+            self.render_dirty = true;
+            return Ok(());
+        }
+        if static_dock && hovering_already && next_hovered == self.hovered {
+            return Ok(());
+        }
         self.render()
     }
 
-    pub(super) fn track_leave(&self) -> Result<()> {
+    pub(super) fn track_leave(&mut self) -> Result<()> {
+        if self.tracking_leave {
+            return Ok(());
+        }
         let mut track = TRACKMOUSEEVENT {
             cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
             dwFlags: TME_LEAVE,
@@ -114,6 +132,7 @@ impl App {
         };
         // SAFETY: `track` is a valid structure with its size initialized.
         unsafe { TrackMouseEvent(&mut track)? };
+        self.tracking_leave = true;
         Ok(())
     }
 
@@ -121,6 +140,7 @@ impl App {
     /// the pointer went meanwhile. Settle the magnifier on where it is now.
     pub(super) fn after_menu(&mut self) -> Result<()> {
         self.menu_open = false;
+        self.tracking_leave = false;
         if !self.fullscreen {
             let _ = self.raise_above_taskbar();
         }
@@ -138,6 +158,7 @@ impl App {
     }
 
     pub(super) fn on_tracked_mouse_leave(&mut self) -> Result<()> {
+        self.tracking_leave = false;
         let mut point = POINT::default();
         // Moving/resizing the magnified input area can queue a leave before
         // the pointer re-enters. Do not discard a newer hover/dwell on delivery.
@@ -151,6 +172,7 @@ impl App {
     }
 
     pub(super) fn on_mouse_leave(&mut self) -> Result<()> {
+        self.tracking_leave = false;
         if !self.hovering || self.drag.is_some() || self.drag_over || self.menu_open {
             return Ok(());
         }
@@ -191,11 +213,8 @@ impl App {
         let draggable = self.is_draggable(entry);
         self.press = entry.id.clone().map(|id| Press { id, at, draggable });
         if self.press.is_some() {
-            // Capture is best effort: this non-activating window also polls
-            // until release, including when the pointer leaves the dock.
-            // Fixed icons need the same release/cancel path: otherwise a
-            // button-up outside the dock can leave a press holding it open.
-            // SAFETY: Both calls target our window on its owning thread.
+            // Capture cancels prior `TrackMouseEvent` tracking.
+            self.tracking_leave = false;
             unsafe {
                 SetCapture(self.input);
                 SetTimer(Some(self.input), DRAG_TIMER, DRAG_POLL_MS, None);

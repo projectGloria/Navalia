@@ -8,7 +8,10 @@ use std::collections::HashMap;
 
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT, WPARAM},
+        Foundation::{
+            CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, POINT, RECT, WAIT_TIMEOUT,
+            WPARAM,
+        },
         Graphics::{
             Dwm::{
                 DWM_CLOAKED_SHELL, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
@@ -17,7 +20,11 @@ use windows::{
             Gdi::ClientToScreen,
         },
         Storage::EnhancedStorage::PKEY_AppUserModel_ID,
-        System::Threading::{GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+        System::Threading::{
+            GetCurrentProcessId, INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_SYNCHRONIZE, RegisterWaitForSingleObject, UnregisterWaitEx, WT_EXECUTEONLYONCE,
+            WaitForSingleObject,
+        },
         UI::{
             Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow},
             WindowsAndMessaging::{
@@ -64,6 +71,7 @@ pub fn normalize_id(id: &str) -> String {
 #[derive(Debug, Default)]
 pub struct WindowTracker {
     app_ids: HashMap<isize, String>,
+    scratch: Vec<HWND>,
 }
 
 impl WindowTracker {
@@ -81,14 +89,16 @@ impl WindowTracker {
             true.into()
         }
 
-        let mut all: Vec<HWND> = Vec::new();
+        self.scratch.clear();
+        let all = &mut self.scratch;
         // SAFETY: The Vec pointer remains valid until EnumWindows returns.
         unsafe {
-            let _ = EnumWindows(Some(collect), LPARAM(&raw mut all as isize));
+            let _ = EnumWindows(Some(collect), LPARAM((&raw mut *all) as isize));
         }
 
         let windows: Vec<TrackedWindow> = all
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|&hwnd| is_app_window(hwnd, show_other_workspaces))
             .filter_map(|hwnd| {
                 let key = hwnd.0 as isize;
@@ -110,9 +120,11 @@ impl WindowTracker {
             })
             .collect();
 
-        // Remove closed windows because Windows reuses their handles.
+        // Remove destroyed windows (including cloaked windows only when closed,
+        // so virtual-desktop switches keep cached identities).
         self.app_ids
-            .retain(|hwnd, _| windows.iter().any(|window| window.hwnd == *hwnd));
+            // SAFETY: Read-only handle validity check.
+            .retain(|&hwnd, _| unsafe { IsWindow(Some(HWND(hwnd as *mut _))).as_bool() });
         windows
     }
 }
@@ -248,7 +260,16 @@ pub fn is_running(app_id: &str) -> bool {
 /// have at least one running process, using a single process snapshot.
 #[must_use]
 pub fn running_processes(ids: &[String]) -> Vec<String> {
-    use std::collections::HashMap;
+    running_processes_with_pids(ids)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect()
+}
+
+/// Returns `(normalized_id, pid)` pairs for the subset of `ids` that currently
+/// have at least one running process, using a single process snapshot.
+#[must_use]
+pub fn running_processes_with_pids(ids: &[String]) -> Vec<(String, u32)> {
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
@@ -264,7 +285,10 @@ pub fn running_processes(ids: &[String]) -> Vec<String> {
             .map(str::to_lowercase)
             && name != "explorer.exe"
         {
-            by_name.entry(name).or_default().push(id.clone());
+            let candidates = by_name.entry(name).or_default();
+            if !candidates.contains(id) {
+                candidates.push(id.clone());
+            }
         }
     }
     if by_name.is_empty() {
@@ -287,13 +311,38 @@ pub fn running_processes(ids: &[String]) -> Vec<String> {
                 .iter()
                 .position(|&unit| unit == 0)
                 .unwrap_or(entry.szExeFile.len());
-            let exe = String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase();
-            if let Some(candidates) = by_name.get(&exe)
+            let slice = &entry.szExeFile[..len];
+            let matched_key = if slice.iter().all(|&unit| unit < 0x80) {
+                by_name
+                    .keys()
+                    .find(|key| {
+                        key.is_ascii()
+                            && key.len() == slice.len()
+                            && key
+                                .bytes()
+                                .zip(slice.iter())
+                                .all(|(k, &u)| k == (u as u8).to_ascii_lowercase())
+                    })
+                    .cloned()
+            } else {
+                let exe = String::from_utf16_lossy(slice).to_lowercase();
+                by_name.contains_key(&exe).then_some(exe)
+            };
+            if let Some(key) = matched_key
                 && let Some(image) = process_image(entry.th32ProcessID)
             {
                 let norm = normalize_id(&image);
-                if candidates.contains(&norm) && !found.contains(&norm) {
-                    found.push(norm);
+                let remove_key = if let Some(candidates) = by_name.get_mut(&key) {
+                    if let Some(pos) = candidates.iter().position(|candidate| *candidate == norm) {
+                        candidates.swap_remove(pos);
+                        found.push((norm, entry.th32ProcessID));
+                    }
+                    candidates.is_empty()
+                } else {
+                    false
+                };
+                if remove_key {
+                    by_name.remove(&key);
                 }
             }
             more = Process32NextW(snapshot, &mut entry).is_ok();
@@ -301,6 +350,115 @@ pub fn running_processes(ids: &[String]) -> Vec<String> {
         let _ = CloseHandle(snapshot);
     }
     found
+}
+
+/// Event-driven wait handles for windowless pinned processes so idle dock waits
+/// consume 0 Hz CPU until a watched process actually exits.
+#[derive(Default)]
+pub struct ProcessExitWatch {
+    watches: Vec<WatchedProcess>,
+}
+
+struct ExitWaitTarget {
+    window: isize,
+    message: u32,
+}
+
+struct WatchedProcess {
+    pid: u32,
+    process: HANDLE,
+    wait: HANDLE,
+    /// Box keeps the thread-pool context address fixed until `UnregisterWaitEx` completes.
+    _target: Box<ExitWaitTarget>,
+}
+
+impl Drop for WatchedProcess {
+    fn drop(&mut self) {
+        // SAFETY: `UnregisterWaitEx(..., INVALID_HANDLE_VALUE)` waits for any running
+        // callback to finish before `_target` is freed and `process` is closed.
+        unsafe {
+            if !self.wait.is_invalid() {
+                let _ = UnregisterWaitEx(self.wait, Some(INVALID_HANDLE_VALUE));
+            }
+            let _ = CloseHandle(self.process);
+        }
+    }
+}
+
+unsafe extern "system" fn on_watched_process_exit(
+    context: *mut std::ffi::c_void,
+    _timed_out: bool,
+) {
+    // SAFETY: `context` points at `WatchedProcess._target`, alive until `UnregisterWaitEx` returns.
+    let target = unsafe { &*context.cast::<ExitWaitTarget>() };
+    // SAFETY: Asynchronous post; if the dock window is closing, the call fails harmlessly.
+    unsafe {
+        let _ = PostMessageW(
+            Some(HWND(target.window as *mut _)),
+            target.message,
+            WPARAM(0),
+            LPARAM(0),
+        );
+    }
+}
+
+impl ProcessExitWatch {
+    /// Watches every PID in `pids`. Returns `true` if all PIDs are covered by
+    /// kernel wait handles (`0 Hz`), or `false` if any handle could not be opened
+    /// (caller can keep a slow fallback timer only in that case).
+    pub fn sync(&mut self, pids: &[u32], hwnd: isize, message: u32) -> bool {
+        // Keep handles whose process is still listed and still running.
+        self.watches.retain(|watch| {
+            pids.contains(&watch.pid)
+                && unsafe { WaitForSingleObject(watch.process, 0) } == WAIT_TIMEOUT
+        });
+        let mut all_watched = true;
+        for &pid in pids {
+            if self.watches.iter().any(|watch| watch.pid == pid) {
+                continue;
+            }
+            let Some(watch) = WatchedProcess::new(pid, hwnd, message) else {
+                all_watched = false;
+                continue;
+            };
+            self.watches.push(watch);
+        }
+        all_watched
+    }
+
+    pub fn clear(&mut self) {
+        self.watches.clear();
+    }
+}
+
+impl WatchedProcess {
+    fn new(pid: u32, window: isize, message: u32) -> Option<Self> {
+        // SAFETY: `process` is closed on failure or in `Drop` after `UnregisterWaitEx`.
+        unsafe {
+            let process = OpenProcess(PROCESS_SYNCHRONIZE, false, pid).ok()?;
+            let target = Box::new(ExitWaitTarget { window, message });
+            let mut wait = HANDLE::default();
+            if RegisterWaitForSingleObject(
+                &mut wait,
+                process,
+                Some(on_watched_process_exit),
+                Some(std::ptr::from_ref(&*target).cast()),
+                INFINITE,
+                WT_EXECUTEONLYONCE,
+            )
+            .is_err()
+            {
+                let _ = CloseHandle(process);
+                return None;
+            }
+            Some(Self {
+                pid,
+                process,
+                wait,
+                _target: target,
+            })
+        }
+    }
 }
 
 /// The executable a process runs, if it can be queried.
@@ -533,14 +691,7 @@ pub fn foreground_is_fullscreen(screen: RECT) -> bool {
     // SAFETY: Read-only queries on the foreground window.
     unsafe {
         let hwnd = GetForegroundWindow();
-        if hwnd.is_invalid() || is_desktop(hwnd) || is_task_switcher(hwnd) {
-            return false;
-        }
-        // A window that is not on screen covers nothing. Right after signing
-        // in, the foreground is often a shell host (Start, Search, the text
-        // input host) whose screen-sized window is hidden or cloaked; taken
-        // for a full-screen app, it kept the dock and the bar hidden.
-        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() || is_cloaked(hwnd) {
+        if hwnd.is_invalid() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
             return false;
         }
         let mut pid = 0u32;
@@ -548,32 +699,38 @@ pub fn foreground_is_fullscreen(screen: RECT) -> bool {
         if pid == GetCurrentProcessId() {
             return false;
         }
-        // The process is only looked up for a window that does fill the screen.
-        fullscreen_owner_chain(hwnd, screen) && !is_shell_surface(hwnd, pid)
+        fullscreen_owner_chain(hwnd, screen)
     }
 }
 
 fn fullscreen_owner_chain(mut hwnd: HWND, screen: RECT) -> bool {
     // A player's floating playback controls can take focus while their owner
     // stays full screen. Follow only that owner chain, never unrelated windows.
+    // Expensive DWM cloak and OpenProcess checks run only when a window
+    // actually fills `screen`.
     // SAFETY: Read-only queries; bound traversal even if a window changes owners.
     unsafe {
-        for _ in 0..16 {
-            if is_desktop(hwnd) || is_task_switcher(hwnd) {
-                return false;
-            }
-            let mut pid = 0u32;
-            GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            if is_shell_surface(hwnd, pid) {
+        for depth in 0..16 {
+            if is_desktop(hwnd)
+                || is_task_switcher(hwnd)
+                || has_class_in(hwnd, &SHELL_FLYOUT_CLASSES)
+            {
                 return false;
             }
             if !is_menu_window(hwnd)
                 && IsWindowVisible(hwnd).as_bool()
                 && !IsIconic(hwnd).as_bool()
-                && !is_cloaked(hwnd)
                 && fills_screen(hwnd, screen)
+                && !is_cloaked(hwnd)
             {
-                return true;
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                return !is_shell_host_pid(pid);
+            }
+            // If the foreground window itself is cloaked (e.g. suspended/hidden
+            // shell host on sign-in), do not walk an owner chain for it.
+            if depth == 0 && is_cloaked(hwnd) {
+                return false;
             }
             let Ok(owner) = GetWindow(hwnd, GW_OWNER) else {
                 break;
@@ -588,10 +745,7 @@ fn fullscreen_owner_chain(mut hwnd: HWND, screen: RECT) -> bool {
 }
 
 fn is_menu_window(hwnd: HWND) -> bool {
-    matches!(
-        class_name(hwnd).as_str(),
-        "#32768" | "Xaml_WindowedPopupClass"
-    )
+    has_class_in(hwnd, &["#32768", "Xaml_WindowedPopupClass"])
 }
 
 fn fills_screen(hwnd: HWND, screen: RECT) -> bool {
@@ -706,13 +860,26 @@ pub fn caption_button_at(point: POINT, screen: RECT) -> bool {
     }
 }
 
+fn has_class_in(hwnd: HWND, targets: &[&str]) -> bool {
+    let mut buffer = [0u16; 128];
+    // SAFETY: `buffer` lives through `GetClassNameW` and `len <= buffer.len()`.
+    let len = unsafe { GetClassNameW(hwnd, &mut buffer) };
+    if len <= 0 {
+        return false;
+    }
+    let slice = &buffer[..len as usize];
+    targets.iter().any(|target| {
+        target.len() == slice.len() && target.encode_utf16().eq(slice.iter().copied())
+    })
+}
+
 /// The Alt+Tab switcher (and, on Windows 11, Task View and Snap Assist,
 /// which share its window class). It covers the screen but is not a
 /// full-screen app.
 pub fn is_task_switcher(hwnd: HWND) -> bool {
-    matches!(
-        class_name(hwnd).as_str(),
-        "XamlExplorerHostIslandWindow" | "MultitaskingViewFrame"
+    has_class_in(
+        hwnd,
+        &["XamlExplorerHostIslandWindow", "MultitaskingViewFrame"],
     )
 }
 
@@ -736,14 +903,7 @@ const SHELL_FLYOUT_CLASSES: [&str; 5] = [
     "Xaml_WindowedPopupClass",
 ];
 
-/// A shell flyout or overlay (quick settings, the notification center, the
-/// hidden-icons flyout, Start, Search). Some lay a transparent screen-sized
-/// window under the panel to catch outside clicks; taken for a full-screen
-/// app, it hid the dock and the menu bar for as long as the panel was open.
-fn is_shell_surface(hwnd: HWND, pid: u32) -> bool {
-    if SHELL_FLYOUT_CLASSES.contains(&class_name(hwnd).as_str()) {
-        return true;
-    }
+fn is_shell_host_pid(pid: u32) -> bool {
     process_image(pid).is_some_and(|image| is_shell_host_image(&image))
 }
 
@@ -757,7 +917,7 @@ fn is_shell_host_image(image: &str) -> bool {
 /// A window that is briefly in front while Windows switches between two
 /// others (Alt+Tab passes through it), never the user's choice.
 pub fn is_switch_transient(hwnd: HWND) -> bool {
-    is_task_switcher(hwnd) || class_name(hwnd) == "ForegroundStaging"
+    is_task_switcher(hwnd) || has_class_in(hwnd, &["ForegroundStaging"])
 }
 
 /// The task switcher in front: `Some(true)` once on screen, `Some(false)`
@@ -799,9 +959,14 @@ fn workspace_cloak_allowed(cloaked: u32, show_other_workspaces: bool) -> bool {
 
 /// The desktop and the (hidden) taskbars: shell windows, not apps.
 pub fn is_desktop(hwnd: HWND) -> bool {
-    matches!(
-        class_name(hwnd).as_str(),
-        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+    has_class_in(
+        hwnd,
+        &[
+            "Progman",
+            "WorkerW",
+            "Shell_TrayWnd",
+            "Shell_SecondaryTrayWnd",
+        ],
     )
 }
 
@@ -812,7 +977,10 @@ fn covers(window: RECT, screen: RECT) -> bool {
         && window.bottom >= screen.bottom
 }
 
-fn is_app_window(hwnd: HWND, show_other_workspaces: bool) -> bool {
+/// Fast visibility/style filter without DWM cloak IPC, used both by window
+/// enumeration and `EVENT_OBJECT_SHOW` filtering.
+#[must_use]
+pub fn could_be_app_window(hwnd: HWND) -> bool {
     // SAFETY: Read-only queries; calls on a destroyed `hwnd` have no effect.
     unsafe {
         if !IsWindowVisible(hwnd).as_bool() || GetWindowTextLengthW(hwnd) == 0 {
@@ -831,17 +999,18 @@ fn is_app_window(hwnd: HWND, show_other_workspaces: bool) -> bool {
         if (visible_owner || has(WS_EX_NOACTIVATE)) && !has(WS_EX_APPWINDOW) {
             return false;
         }
-        if !workspace_cloak_allowed(cloak_state(hwnd), show_other_workspaces) {
-            return false;
-        }
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
         pid != GetCurrentProcessId()
     }
 }
 
+fn is_app_window(hwnd: HWND, show_other_workspaces: bool) -> bool {
+    could_be_app_window(hwnd) && workspace_cloak_allowed(cloak_state(hwnd), show_other_workspaces)
+}
+
 fn app_id(hwnd: HWND) -> Option<String> {
-    if class_name(hwnd) == FRAME_HOST_CLASS {
+    if has_class_in(hwnd, &[FRAME_HOST_CLASS]) {
         return window_aumid(hwnd)
             .map(|aumid| format!("{APPS_FOLDER}{aumid}"))
             .or_else(|| hosted_uwp_app_id(hwnd));
@@ -1011,8 +1180,12 @@ mod tests {
             "shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"
         ));
         let missing = "c:\\no-such-folder\\navalia-missing.exe".to_owned();
-        let active = running_processes(&[this.clone(), missing]);
-        assert_eq!(active, vec![this]);
+        let active = running_processes(&[this.clone(), this.clone(), missing]);
+        assert_eq!(active, vec![this.clone()]);
+        let with_pids = running_processes_with_pids(std::slice::from_ref(&this));
+        assert_eq!(with_pids.len(), 1);
+        assert_eq!(with_pids[0].0, this);
+        assert_ne!(with_pids[0].1, 0);
         Ok(())
     }
 

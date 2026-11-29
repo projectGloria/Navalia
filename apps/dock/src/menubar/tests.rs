@@ -994,7 +994,7 @@ mod island_tests {
                 label: None,
                 minutes,
                 used_percent: 15,
-                resets_at: Some(chrono::Utc::now() + chrono::Duration::hours(2)),
+                resets_at: Some(crate::usage::now_unix_secs() + 2 * 3600),
             })
             .collect();
         for style in [IslandStyle::Notch, IslandStyle::Bubble] {
@@ -1290,7 +1290,7 @@ mod island_tests {
             bar.pointer_left_at(&gfx, point)?;
             assert!(unsafe { IsWindowVisible(bar.hwnd) }.as_bool());
             let surface = bar.surface.clone();
-            bar.set_app_name(&gfx, "Navalia regression test")?;
+            bar.refresh(&gfx)?;
             assert_eq!(
                 bar.surface, surface,
                 "redraws must preserve the animation parent"
@@ -1369,7 +1369,6 @@ mod island_tests {
         };
         let gfx = Gfx::new()?;
         let mut bar = MenuBar::create(&gfx, false, true, true, MenuBarWidgets::default())?;
-        bar.set_app_name(&gfx, "Navalia animation test")?;
         bar.set_auto_hide(true)?;
         let inside = POINT {
             x: bar.bounds.left + 100,

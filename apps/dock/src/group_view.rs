@@ -362,6 +362,7 @@ pub struct GroupView {
     /// that changes what it shows, so a tick that finds it the same touches
     /// nothing: no composition batch and no DWM work while the view rests.
     drawn: Option<Option<usize>>,
+    timer_ms: u32,
 }
 
 impl GroupView {
@@ -434,6 +435,7 @@ impl GroupView {
             theme: place.theme,
             opened: Instant::now(),
             drawn: None,
+            timer_ms: 16,
             animated: animations_enabled(),
             pressed: None,
             mouse_was_down: false,
@@ -632,8 +634,13 @@ impl GroupView {
     /// Moves the apps along their opening animation and lights the one
     /// under the pointer.
     pub fn update(&mut self) -> Result<()> {
+        let cursor = self.local_cursor()?;
+        self.update_at(cursor)
+    }
+
+    fn update_at(&mut self, cursor: POINT) -> Result<()> {
         let elapsed = self.opened.elapsed().as_secs_f32();
-        let hovered = self.hit(self.local_cursor()?);
+        let hovered = self.hit(cursor);
         let lit = self.pressed.map(|(index, _)| index).or(hovered);
         let start = (
             ((self.anchor.left + self.anchor.right) / 2 - self.layout.bounds.left) as f32,
@@ -646,20 +653,19 @@ impl GroupView {
             self.draw(elapsed, start, lit)?;
         }
         self.drawn = (!moving).then_some(lit);
-        // Quick while unfolding; then just often enough to follow the pointer.
-        // SAFETY: Our own timer; setting it again replaces it.
-        unsafe {
-            SetTimer(
-                Some(self.hwnd),
-                TIMER,
-                if moving || self.pressed.is_some() {
-                    16
-                } else {
-                    50
-                },
-                None,
-            )
+        // Switch timer interval only when transitioning between unfolding/drag and hover.
+        let next_ms = if moving || self.pressed.is_some() {
+            16
+        } else {
+            50
         };
+        if self.timer_ms != next_ms {
+            self.timer_ms = next_ms;
+            // SAFETY: Our own timer; setting it replaces the previous interval.
+            unsafe {
+                SetTimer(Some(self.hwnd), TIMER, next_ms, None);
+            }
+        }
         Ok(())
     }
 
@@ -738,7 +744,7 @@ impl GroupView {
         if self.pressed.is_some() && !app::primary_button_down() {
             self.cancel_press();
         }
-        self.update()?;
+        self.update_at(self.to_local(point))?;
         Ok(true)
     }
 

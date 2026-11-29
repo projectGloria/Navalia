@@ -75,15 +75,18 @@ impl App {
             .unwrap_or_default();
         let mut items = Vec::with_capacity(apps.len());
         for app in apps {
+            let cached_icon = self.assets.get(&app).and_then(|asset| asset.icon.clone());
             let visual = self.icons.get(&app, "");
-            let icon = visual
-                .and_then(|visual| {
-                    self.gfx
-                        .icon_brush(&visual.icon, side.min(visual.icon.width))
-                        .inspect_err(|error| {
-                            navalia_shell::log::line(&format!("icon `{app}`: {error:#}"));
-                        })
-                        .ok()
+            let icon = cached_icon
+                .or_else(|| {
+                    visual.and_then(|visual| {
+                        self.gfx
+                            .icon_brush(&visual.icon, side.min(visual.icon.width))
+                            .inspect_err(|error| {
+                                navalia_shell::log::line(&format!("icon `{app}`: {error:#}"));
+                            })
+                            .ok()
+                    })
                 })
                 .or_else(|| self.placeholder.clone());
             let name = visual.map_or_else(|| fallback_name(&app), |visual| visual.name.clone());

@@ -172,12 +172,6 @@ impl<T: Send + 'static> Queue<T> {
     }
 }
 
-struct Workers {
-    fast_launches: Queue<Action>,
-    launches: Queue<Action>,
-    files: Queue<Action>,
-}
-
 fn run_fast_launch(action: Action) {
     thread_local! {
         static COM_INIT: bool = {
@@ -209,34 +203,36 @@ fn run_fast_launch(action: Action) {
     }
 }
 
-impl Workers {
-    fn new() -> Result<Self> {
-        let execute = |action| {
-            if let Err(error) = start_helper(action) {
-                navalia_shell::log::line(&format!("shell operation: {error:#}"));
-            }
-        };
-        Ok(Self {
-            fast_launches: Queue::new(2, 16, run_fast_launch)?,
-            launches: Queue::new(2, 16, execute)?,
-            // Preserve file-operation order and avoid competing transfers.
-            files: Queue::new(1, 4, execute)?,
-        })
+fn run_helper_action(action: Action) {
+    if let Err(error) = start_helper(action) {
+        navalia_shell::log::line(&format!("shell operation: {error:#}"));
     }
 }
 
+fn submit_to(
+    slot: &OnceLock<Result<Queue<Action>, String>>,
+    build: fn() -> Result<Queue<Action>>,
+    action: Action,
+) -> Result<()> {
+    let queue = slot.get_or_init(|| build().map_err(|error| error.to_string()));
+    let queue = queue.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
+    queue.submit(action)
+}
+
 pub fn dispatch(action: Action) -> Result<()> {
-    static WORKERS: OnceLock<Result<Workers, String>> = OnceLock::new();
-    let workers = WORKERS.get_or_init(|| Workers::new().map_err(|error| error.to_string()));
-    let workers = workers
-        .as_ref()
-        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    static FAST_LAUNCHES: OnceLock<Result<Queue<Action>, String>> = OnceLock::new();
+    static LAUNCHES: OnceLock<Result<Queue<Action>, String>> = OnceLock::new();
+    static FILES: OnceLock<Result<Queue<Action>, String>> = OnceLock::new();
     if matches!(action, Action::Open { .. } | Action::OpenAsAdmin { .. }) {
-        workers.fast_launches.submit(action)
+        submit_to(
+            &FAST_LAUNCHES,
+            || Queue::new(2, 16, run_fast_launch),
+            action,
+        )
     } else if action.modifies_files() {
-        workers.files.submit(action)
+        submit_to(&FILES, || Queue::new(1, 4, run_helper_action), action)
     } else {
-        workers.launches.submit(action)
+        submit_to(&LAUNCHES, || Queue::new(2, 16, run_helper_action), action)
     }
 }
 

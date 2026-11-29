@@ -285,6 +285,8 @@ impl App {
             if let Err(error) = bar.set_visible(!bar_fullscreen) {
                 crate::recovery::graphics_error(&error);
                 navalia_shell::log::line(&format!("menu bar visibility: {error:#}"));
+            } else if let Err(error) = bar.flush_if_dirty(&self.gfx) {
+                navalia_shell::log::line(&format!("menu bar refresh: {error:#}"));
             }
             // Intelligent hiding (issue #61): the same test as the dock's,
             // against the bar's strip.
@@ -298,11 +300,11 @@ impl App {
         }
         // Windows sometimes omits the shell event when a full-screen app
         // closes or switches desktops. Poll only while our UI is hidden.
-        // SAFETY: `self.input` is a live window on this UI thread.
+        // SAFETY: `self.visual` (`main_window()`) owns `FULLSCREEN_TIMER`.
         unsafe {
             if fullscreen || (bar_fullscreen && self.menubar.is_some()) {
                 SetTimer(
-                    Some(self.input),
+                    Some(self.visual),
                     FULLSCREEN_TIMER,
                     FULLSCREEN_RECHECK_MS,
                     None,
@@ -333,18 +335,36 @@ impl App {
             }
         }
         if !fullscreen && (!bar_fullscreen || self.menubar.is_none()) {
-            // SAFETY: This UI thread owns the timer.
+            // SAFETY: This UI thread owns the timer on `self.visual`.
             unsafe {
-                let _ = KillTimer(Some(self.input), FULLSCREEN_TIMER);
+                let _ = KillTimer(Some(self.visual), FULLSCREEN_TIMER);
             }
         }
-        self.update_smart_hiding()?;
-        // Updating an app name can fail transiently; it must never prevent
-        // the dock or bar from returning after full-screen mode.
-        if let Err(error) = self.update_menu_bar_app() {
-            navalia_shell::log::line(&format!("menu bar title: {error:#}"));
+        self.update_smart_hiding()
+    }
+
+    pub(super) fn set_session_locked(&mut self, locked: bool) -> Result<()> {
+        if self.session_locked == locked {
+            return Ok(());
         }
-        Ok(())
+        self.session_locked = locked;
+        edge_watch::set_paused(locked);
+        self.sync_break_timer();
+        if let Some(bar) = &mut self.menubar {
+            bar.set_session_locked(&self.gfx, locked)?;
+        }
+        if locked {
+            self.process_watch.clear();
+            // SAFETY: Both timers live on this UI thread's windows.
+            unsafe {
+                let _ = KillTimer(Some(self.input), super::PROCESS_WATCH_TIMER);
+                let _ = KillTimer(Some(self.visual), FULLSCREEN_TIMER);
+            }
+            navalia_shell::power::trim_memory();
+            return Ok(());
+        }
+        self.arm_welcome();
+        self.sync()
     }
 
     pub(super) fn on_appbar_notice(&mut self, notice: usize) -> Result<()> {

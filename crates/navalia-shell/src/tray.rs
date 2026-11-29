@@ -41,7 +41,7 @@ use windows::{
             KillTimer, MSG, MSGFLT_ALLOW, PostMessageW, PostQuitMessage, RegisterClassW,
             RegisterWindowMessageW, RemovePropW, SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOMOVE,
             SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SendNotifyMessageW,
-            SetPropW, SetTimer, SetWindowPos, TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE,
+            SetPropW, SetTimer, SetWindowPos, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_CLOSE,
             WM_COMMAND, WM_CONTEXTMENU, WM_COPYDATA, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK,
             WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WM_USER,
             WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
@@ -92,9 +92,10 @@ const NIS_HIDDEN: u32 = 0x01;
 const NIN_SELECT: u32 = WM_USER;
 
 const HOST_TIMER: usize = 1;
+const SET_PAUSED: u32 = WM_APP + 1;
 /// How often the host checks it is still in front of Explorer's taskbar,
 /// and drops icons whose app died without removing them.
-const HOST_TICK_MS: u32 = 1_000;
+const HOST_TICK_MS: u32 = 5_000;
 /// How long Explorer may take to answer a forwarded message.
 const FORWARD_TIMEOUT_MS: u32 = 1_000;
 
@@ -105,7 +106,7 @@ pub enum IconKey {
     Window { hwnd: isize, uid: u32 },
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct TrayIcon {
     pub key: IconKey,
     /// The window that gets the icon's clicks.
@@ -128,7 +129,36 @@ pub struct TrayIcon {
     pub serial: u64,
 }
 
+impl PartialEq for TrayIcon {
+    fn eq(&self, other: &Self) -> bool {
+        self.tip == other.tip && self.same_visual(other)
+    }
+}
+
 impl TrayIcon {
+    /// True when everything affecting how the icon renders in the bar matches.
+    #[must_use]
+    pub fn same_visual(&self, other: &Self) -> bool {
+        let same_image = if self.serial != 0 && other.serial != 0 {
+            self.serial == other.serial && self.image.is_some() == other.image.is_some()
+        } else {
+            match (self.image.as_ref(), other.image.as_ref()) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
+                (None, None) => true,
+                _ => false,
+            }
+        };
+        self.key == other.key
+            && self.owner == other.owner
+            && self.owner_pid == other.owner_pid
+            && self.program == other.program
+            && self.uid == other.uid
+            && self.callback == other.callback
+            && self.version == other.version
+            && self.hidden == other.hidden
+            && same_image
+    }
+
     /// A stable text id for caches.
     pub fn id(&self) -> String {
         match self.key {
@@ -327,29 +357,56 @@ fn update(
     image: Option<Arc<IconImage>>,
     serial: &AtomicU64,
 ) -> bool {
-    let before = icon.clone();
+    let mut changed = false;
     if notify.hwnd != 0 {
         if icon.owner != notify.hwnd || icon.owner_pid == 0 {
-            icon.owner_pid = window_pid(notify.hwnd);
-            icon.program = process_program(icon.owner_pid);
+            let pid = window_pid(notify.hwnd);
+            if icon.owner_pid != pid {
+                icon.owner_pid = pid;
+                icon.program = process_program(pid);
+                changed = true;
+            }
         }
-        icon.owner = notify.hwnd;
-        icon.uid = notify.uid;
+        if icon.owner != notify.hwnd {
+            icon.owner = notify.hwnd;
+            changed = true;
+        }
+        if icon.uid != notify.uid {
+            icon.uid = notify.uid;
+            changed = true;
+        }
     }
-    if notify.flags & NIF_MESSAGE != 0 {
+    if notify.flags & NIF_MESSAGE != 0 && icon.callback != notify.callback {
         icon.callback = notify.callback;
+        changed = true;
     }
-    if let Some(tip) = &notify.tip {
+    if let Some(tip) = &notify.tip
+        && icon.tip != *tip
+    {
         icon.tip.clone_from(tip);
+        changed = true;
     }
     if notify.flags & NIF_STATE != 0 && notify.state_mask & NIS_HIDDEN != 0 {
-        icon.hidden = notify.state & NIS_HIDDEN != 0;
+        let hidden = notify.state & NIS_HIDDEN != 0;
+        if icon.hidden != hidden {
+            icon.hidden = hidden;
+            changed = true;
+        }
     }
-    if notify.flags & NIF_ICON != 0 && image.is_some() && icon.image != image {
-        icon.image = image;
-        icon.serial = serial.fetch_add(1, Ordering::Relaxed) + 1;
+    if notify.flags & NIF_ICON != 0
+        && let Some(new_image) = image
+    {
+        let same = icon
+            .image
+            .as_ref()
+            .is_some_and(|old| Arc::ptr_eq(old, &new_image) || **old == *new_image);
+        if !same {
+            icon.image = Some(new_image);
+            icon.serial = serial.fetch_add(1, Ordering::Relaxed) + 1;
+            changed = true;
+        }
     }
-    *icon != before
+    changed
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -528,6 +585,19 @@ impl TrayHost {
     pub fn drop_dead_icons(&self) {
         drop_orphans(&self.shared);
     }
+
+    /// Pauses or resumes the periodic orphan/z-order timer (e.g. on session lock).
+    pub fn set_paused(&self, paused: bool) {
+        // SAFETY: Posts a scalar flag to the live host window.
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(self.window as *mut _)),
+                SET_PAUSED,
+                WPARAM(usize::from(paused)),
+                LPARAM(0),
+            );
+        }
+    }
 }
 
 impl Drop for TrayHost {
@@ -611,6 +681,7 @@ pub(crate) fn with_explorer_in_front<T>(f: impl FnOnce() -> T) -> T {
 }
 
 fn run_host(shared: Arc<Shared>, ready: &mpsc::Sender<Option<isize>>) {
+    crate::power::set_thread_efficiency(true);
     HOST.with(|host| *host.borrow_mut() = Some(shared));
     let Some(window) = create_host_window() else {
         let _ = ready.send(None);
@@ -918,6 +989,23 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         // own `TaskbarCreated` broadcast is not sent back to it.
         WM_COMMAND | WM_HOTKEY | WM_USER.. if !is_taskbar_created(msg) => {
             forward(msg, w, l).unwrap_or(LRESULT(0))
+        }
+        SET_PAUSED => {
+            let paused = w.0 != 0;
+            // SAFETY: The host's own window on its owning thread.
+            unsafe {
+                if paused {
+                    let _ = KillTimer(Some(hwnd), HOST_TIMER);
+                } else {
+                    SetTimer(Some(hwnd), HOST_TIMER, HOST_TICK_MS, None);
+                    keep_in_front(hwnd);
+                    if let Some(shared) = host_shared() {
+                        drop_orphans(&shared);
+                        shared.repost_unseen();
+                    }
+                }
+            }
+            LRESULT(0)
         }
         WM_TIMER if w.0 == HOST_TIMER => {
             keep_in_front(hwnd);

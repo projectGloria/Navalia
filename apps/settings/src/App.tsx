@@ -41,7 +41,7 @@ import { DockDensityPreview, DockPreview, IslandPreview, MascotPreview, SettingI
 import { type SectionId, SectionIcon } from "./icons";
 import { UpdateBanner } from "./UpdateBanner";
 import { WallpaperGallery } from "./WallpaperGallery";
-import { type Texts, LANGUAGE_OPTIONS, resolveLanguage, textsFor } from "./i18n";
+import { type Texts, LANGUAGE_OPTIONS, isTextsLoaded, loadTexts, resolveLanguage, textsFor } from "./i18n";
 
 type UpdateState =
   | { kind: "off" }
@@ -66,8 +66,9 @@ interface ProgressEvent {
   total: number | null;
 }
 
-/** Dragging a slider saves at most this often; the dock redraws on each save. */
+/** Dragging a slider saves at most this often; discrete clicks save quickly. */
 const SAVE_DELAY_MS = 60;
+const SLIDER_SAVE_DELAY_MS = 150;
 /** How long the reset button stays armed after the first click. */
 const RESET_CONFIRM_MS = 4000;
 
@@ -91,10 +92,12 @@ export function App() {
   }, []);
   /** "Later" hides the banner until Settings is opened again. */
   const [bannerDismissed, setBannerDismissed] = useState(false);
+  const [, setLocaleTick] = useState(0);
   const pending = useRef<Partial<Config> | null>(null);
   const writes = useRef(Promise.resolve(true));
   const timer = useRef<number | undefined>(undefined);
   const resetTimer = useRef<number | undefined>(undefined);
+  const sliderDragging = useRef(false);
 
   const flushSettings = useCallback(() => {
     window.clearTimeout(timer.current);
@@ -142,11 +145,10 @@ export function App() {
     const onFocus = () => { void refreshOnFocus().catch(() => { }); };
     readWindowsPreferences();
     window.addEventListener("focus", onFocus);
-    Promise.all([loadConfig(), getAutostart()])
-      .then(([loaded, starts]) => {
+    loadConfig()
+      .then((loaded) => {
         if (!alive) return;
         setConfig(loaded);
-        setAutostartState(starts);
         // The update check; the user can turn it off. (The dock's AI usage
         // and the wallpaper downloads are the other network uses.)
         if (!loaded.checkUpdates) {
@@ -158,6 +160,10 @@ export function App() {
           .catch(() => alive && setUpdateState({ kind: "error" }));
       })
       .catch(() => alive && setFailed(true));
+    // Autostart queries Task Scheduler/registry off the config critical path so first paint isn't delayed.
+    getAutostart()
+      .then((starts) => alive && setAutostartState(starts))
+      .catch(() => { });
     getVersion()
       .then((current) => alive && setVersion(current))
       .catch(() => { });
@@ -210,7 +216,17 @@ export function App() {
     });
     pending.current = { ...pending.current, ...patch };
     window.clearTimeout(timer.current);
-    timer.current = window.setTimeout(() => void flushSettings(), SAVE_DELAY_MS);
+    const delay = sliderDragging.current ? SLIDER_SAVE_DELAY_MS : SAVE_DELAY_MS;
+    timer.current = window.setTimeout(() => void flushSettings(), delay);
+  }, [flushSettings]);
+
+  const startSliderDrag = useCallback(() => {
+    sliderDragging.current = true;
+  }, []);
+
+  const commitSlider = useCallback(() => {
+    sliderDragging.current = false;
+    void flushSettings();
   }, [flushSettings]);
 
   const changeAutostart = useCallback((enabled: boolean) => {
@@ -223,7 +239,7 @@ export function App() {
 
   const recheck = useCallback(() => {
     setUpdateState({ kind: "checking" });
-    checkUpdate()
+    checkUpdate(true)
       .then((found) => setUpdateState(toUpdateState(found)))
       .catch(() => setUpdateState({ kind: "error" }));
   }, []);
@@ -264,8 +280,20 @@ export function App() {
     getCurrentWindow().setTheme(windowTheme(appearance)).catch(() => { });
   }, [appearance]);
 
+  const activeLanguage = config
+    ? resolveLanguage(config.language, config.language === "auto" ? navigator.language : "")
+    : "en";
+  useEffect(() => {
+    if (isTextsLoaded(activeLanguage)) return;
+    let alive = true;
+    void loadTexts(activeLanguage).then(() => {
+      if (alive) setLocaleTick((tick) => tick + 1);
+    });
+    return () => { alive = false; };
+  }, [activeLanguage]);
+
   if (!config) return <div className="window" />;
-  const language = resolveLanguage(config.language, config.language === "auto" ? navigator.language : "");
+  const language = activeLanguage;
   const t = textsFor(language);
   const durationFormat = new Intl.NumberFormat(config.language === "auto" ? navigator.language : config.language);
   const chooseFolder = () => {
@@ -297,12 +325,12 @@ export function App() {
   const ownMenuBarTheme = config.menuBarAppearance != null;
   const autoHideOn = config.autoHide || (config.smartHide ?? false);
   const taskbarStyle: TaskbarStyle = config.taskbarStyle ?? "clear";
-  const themeChoices = THEMES.map((theme) => ({
+  const themeChoices = section === "appearance" ? THEMES.map((theme) => ({
     value: theme,
     label: themeName(t, theme),
     detail: theme === "auto" || theme === "frosted" || theme === "liquidGlass" ? t.themeAutoDetail : undefined,
     preview: <ThemePreview appearance={theme} wallpaper={wallpaper} />,
-  }));
+  })) : [];
   const appWindow = getCurrentWindow();
   const waiting = pendingUpdate(updateState);
   // An update the user asked for keeps its banner even after "Later".
@@ -451,6 +479,8 @@ export function App() {
                     min={ICON_SIZE.min}
                     max={ICON_SIZE.max}
                     onChange={(iconSize) => update({ iconSize })}
+                    onDragStart={startSliderDrag}
+                    onCommit={commitSlider}
                   />
                 </Row>
                 <VisualChoices<DockDensity>
@@ -477,6 +507,8 @@ export function App() {
                     min={config.iconSize}
                     max={MAX_MAGNIFIED_SIZE}
                     onChange={(magnifiedSize) => update({ magnifiedSize })}
+                    onDragStart={startSliderDrag}
+                    onCommit={commitSlider}
                   />
                 </SubRow>
               </Card>
@@ -603,6 +635,8 @@ export function App() {
                     max={2000}
                     unit="ms"
                     onChange={(hoverLabelDelayMs) => update({ hoverLabelDelayMs })}
+                    onDragStart={startSliderDrag}
+                    onCommit={commitSlider}
                   />
                 </SubRow>
                 <Row icon={<SettingIcon name="recents" />} label={t.showRecents} hint={t.showRecentsHint}>
@@ -855,6 +889,8 @@ export function App() {
                     max={AI_USAGE_INTERVAL.max}
                     unit="min"
                     onChange={(aiUsageIntervalMinutes) => update({ aiUsageIntervalMinutes })}
+                    onDragStart={startSliderDrag}
+                    onCommit={commitSlider}
                   />
                 </SubRow>
                 <SubRow label={t.aiUsageOnlyRunning} hint={t.aiUsageOnlyRunningHint} open={config.aiUsage}>

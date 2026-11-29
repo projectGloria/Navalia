@@ -161,12 +161,80 @@ pub(super) fn add_panel_text_right(
     Ok(label)
 }
 
+fn cached_static_brush(
+    cache: &mut HashMap<StaticBrushKey, LabelBrush>,
+    key: StaticBrushKey,
+    build: impl FnOnce() -> Result<LabelBrush>,
+) -> Result<LabelBrush> {
+    if let Some(brush) = cache.get(&key) {
+        return Ok(brush.clone());
+    }
+    let brush = build()?;
+    if cache.len() >= 128 {
+        cache.clear();
+    }
+    cache.insert(key, brush.clone());
+    Ok(brush)
+}
+
+fn cached_glyph_brush(
+    cache: &mut HashMap<StaticBrushKey, LabelBrush>,
+    gfx: &Gfx,
+    glyph: char,
+    scale: f32,
+    ink: Ink,
+) -> Result<LabelBrush> {
+    let dark_ink = matches!(ink, Ink::Dark);
+    let key = StaticBrushKey::Glyph {
+        glyph: glyph as u32,
+        scale_tenths: (scale * 10.0).round() as u32,
+        dark_ink,
+    };
+    cached_static_brush(cache, key, || gfx.glyph_brush(&[(glyph, 1.0)], scale, ink))
+}
+
+fn cached_logo_brush(
+    cache: &mut HashMap<(Provider, bool, u32), CompositionBrush>,
+    gfx: &Gfx,
+    c: &Compositor,
+    provider: Provider,
+    light: bool,
+    size: u32,
+) -> Result<Option<CompositionBrush>> {
+    let tinted_dark = !matches!(
+        provider,
+        Provider::Claude | Provider::Antigravity | Provider::Gemini
+    ) && light;
+    let key = (provider, tinted_dark, size);
+    if let Some(brush) = cache.get(&key) {
+        return Ok(Some(brush.clone()));
+    }
+    let Some(image) = usage::logo(provider) else {
+        return Ok(None);
+    };
+    let image_brush = gfx.icon_brush(image, size)?;
+    let brush: CompositionBrush = if tinted_dark {
+        let tinted = c.CreateMaskBrush()?;
+        tinted.SetMask(&image_brush)?;
+        tinted.SetSource(&c.CreateColorBrushWithColor(rgba(27, 34, 45, 255))?)?;
+        tinted.cast()?
+    } else {
+        image_brush.cast()?
+    };
+    if cache.len() >= 64 {
+        cache.clear();
+    }
+    cache.insert(key, brush.clone());
+    Ok(Some(brush))
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Each provider row draws its own colors, data and measured rectangle"
 )]
 pub(super) fn draw_usage_row(
     gfx: &Gfx,
+    logo_brushes: &mut HashMap<(Provider, bool, u32), CompositionBrush>,
     layers: &VisualCollection,
     provider: Provider,
     usage: &ProviderUsage,
@@ -195,21 +263,8 @@ pub(super) fn draw_usage_row(
         rgba(accent.R, accent.G, accent.B, if light { 31 } else { 41 }),
         None,
     )?;
-    if let Some(image) = usage::logo(provider) {
-        let icon_size = px(20.0) as u32;
-        let image_brush = gfx.icon_brush(image, icon_size)?;
-        let brush: CompositionBrush = if !matches!(
-            provider,
-            Provider::Claude | Provider::Antigravity | Provider::Gemini
-        ) && light
-        {
-            let tinted = c.CreateMaskBrush()?;
-            tinted.SetMask(&image_brush)?;
-            tinted.SetSource(&c.CreateColorBrushWithColor(rgba(27, 34, 45, 255))?)?;
-            tinted.cast()?
-        } else {
-            image_brush.cast()?
-        };
+    let icon_size = px(20.0) as u32;
+    if let Some(brush) = cached_logo_brush(logo_brushes, gfx, c, provider, light, icon_size)? {
         add_visual(
             c,
             layers,
@@ -234,7 +289,7 @@ pub(super) fn draw_usage_row(
     )?;
     if let Some(main) = usage.five_hour_window() {
         let left_pct = main.left_percent();
-        let now = chrono::Utc::now();
+        let now = usage::now_unix_secs();
         let exhausted_countdown = (left_pct == 0).then(|| main.reset_countdown(now)).flatten();
         let big_value = exhausted_countdown
             .clone()
@@ -559,6 +614,8 @@ impl MenuBar {
 
         self.zones.clear();
         self.sound_trigger_span = Span::default();
+        self.monitor_slot = None;
+        self.clock_slot = None;
         let left_wing_start = px(SIDE_MARGIN);
         let left_wing_max = cutout.map_or(
             (width * 0.5 - px(12.0)).max(left_wing_start),
@@ -570,134 +627,204 @@ impl MenuBar {
 
         // Right wing, from the right edge inward, stopping before the centered dock.
         let slop = px(HIT_SLOP);
+        let item_gap = px(ITEM_GAP);
+        let label_gap = px(6.0);
         let mut right = width - px(SIDE_MARGIN);
         let status = look.status;
-        let symbol = |layers: &[(char, f32)]| gfx.glyph_brush(layers, scale, ink);
-        let mut items: Vec<(LabelBrush, Action)> = Vec::new();
-        // The notification bell, when chosen, takes the very end of the bar.
-        if look.widgets.notifications {
-            items.push((
-                symbol(&[(glyph::NOTIFICATIONS, 1.0)])?,
-                Action::Notifications,
-            ));
-        }
-        items.push((
-            gfx.text_brush(&look.clock, scale, false, ink)?,
-            Action::Clock,
-        ));
-        items.push((gfx.control_center_brush(scale, ink)?, Action::QuickSettings));
-        // Privacy indicators, as the Windows tray shows them: something is
-        // using the microphone or camera right now.
-        let privacy = status.privacy;
-        for (on, glyph, action) in [
-            (privacy.microphone, glyph::MICROPHONE, Action::Microphone),
-            (privacy.camera, glyph::CAMERA, Action::Camera),
-        ] {
-            if on {
-                items.push((symbol(&[(glyph, 1.0)])?, action));
-            }
-        }
-        if status.buttons.search {
-            items.push((symbol(&[(glyph::SEARCH, 1.0)])?, Action::Search));
-        }
-        if status.bluetooth_on {
-            items.push((symbol(&[(glyph::BLUETOOTH, 1.0)])?, Action::Bluetooth));
-        }
-        // The control center already opens all of quick settings: the network
-        // icon goes straight to the list of networks (issue #55).
-        match status.network {
-            Network::Wifi { bars, has_internet } => {
-                items.push((
-                    gfx.wifi_brush(bars, has_internet, scale, ink)?,
-                    Action::Network,
-                ));
-            }
-            Network::Ethernet => {
-                items.push((symbol(&[(glyph::ETHERNET, 1.0)])?, Action::Network));
-            }
-            Network::Offline => {
-                items.push((symbol(&[(glyph::OFFLINE, 1.0)])?, Action::Network));
-            }
-        }
-        if let Some(volume) = status.volume {
-            let speaker = if volume.muted {
-                glyph::MUTE
-            } else {
-                glyph::VOLUME[usize::from(volume.level.min(3))]
-            };
-            items.push((symbol(&[(speaker, 1.0)])?, Action::Sound));
-        }
-        let mut battery_label = None;
-        if let Some(battery) = look.battery {
-            if status.battery_percentage {
-                battery_label = Some((
-                    items.len(),
-                    gfx.text_brush(&format!("{}%", battery.percent), scale, false, ink)?,
-                ));
-            }
-            items.push((
-                gfx.battery_brush(battery.percent, battery.charging, battery.saver, scale, ink)?,
-                Action::Power,
-            ));
-        }
-        let mut accessory_labels = Vec::new();
-        for device in look.accessories.into_iter().flatten().rev() {
-            let value = device
-                .percent
-                .map_or_else(|| "—".to_owned(), |percent| format!("{percent}%"));
-            accessory_labels.push((items.len(), gfx.text_brush(&value, scale, false, ink)?));
-            let icon = match device.kind {
-                AccessoryKind::Mouse => glyph::MOUSE,
-                AccessoryKind::Headset => glyph::HEADSET,
-            };
-            items.push((symbol(&[(icon, 1.0)])?, Action::AccessoryIndicator));
-        }
-        if let Some(language) = &look.input {
-            items.push((
-                gfx.text_brush(language, scale, false, ink)?,
-                Action::InputLanguage,
-            ));
-        }
-        if status.buttons.task_view {
-            items.push((symbol(&[(glyph::TASK_VIEW, 1.0)])?, Action::TaskView));
-        }
-        let hidden = |action: Action| {
+        let scale_tenths = (scale * 10.0).round() as u32;
+        let dark_ink = matches!(ink, Ink::Dark);
+        let is_hidden = |action: Action| {
             action
                 .preference_key()
                 .is_some_and(|key| look.hidden.iter().any(|item| item == key))
         };
-        for (index, (item, action)) in items.iter().enumerate() {
-            if hidden(*action) {
-                continue;
-            }
-            let label = battery_label
-                .iter()
-                .chain(accessory_labels.iter())
-                .find(|(item_index, _)| *item_index == index)
-                .map(|(_, label)| label);
-            let total_width = item.width + label.map_or(0.0, |l| px(6.0) + l.width);
+        let zones = &mut self.zones;
+        let sound_trigger_span = &mut self.sound_trigger_span;
+        let static_brushes = &mut self.static_brushes;
+        let mut place_right = |item: &LabelBrush,
+                               label: Option<&LabelBrush>,
+                               action: Action|
+         -> Result<Option<(SpriteVisual, f32)>> {
+            let total_width = item.width + label.map_or(0.0, |l| label_gap + l.width);
             if right - total_width < right_wing_min {
-                break;
+                return Ok(None);
             }
             let zone_right = right;
             if let Some(label) = label {
                 right -= label.width;
                 place(&layers, label, right)?;
-                right -= px(6.0);
+                right -= label_gap;
             }
             let left = right - item.width;
-            place(&layers, item, left)?;
-            // The battery icon and its percentage form one control.
-            // Accessory readings do nothing on a click; their zone is there
-            // for the right-click menu that hides them.
-            if *action == Action::Sound {
-                self.sound_trigger_span = Span {
+            let visual = place(&layers, item, left)?;
+            if action == Action::Sound {
+                *sound_trigger_span = Span {
                     left: left - slop,
                     right: zone_right + slop,
                 };
             }
-            self.zones.push((left - slop, zone_right + slop, *action));
-            right = left - px(ITEM_GAP);
+            zones.push((left - slop, zone_right + slop, action));
+            right = left - item_gap;
+            Ok(Some((visual, zone_right)))
+        };
+
+        'right_wing: {
+            if look.widgets.notifications && !is_hidden(Action::Notifications) {
+                let bell =
+                    cached_glyph_brush(static_brushes, gfx, glyph::NOTIFICATIONS, scale, ink)?;
+                if place_right(&bell, None, Action::Notifications)?.is_none() {
+                    break 'right_wing;
+                }
+            }
+            if !is_hidden(Action::Clock) {
+                let clock = gfx.text_brush(&look.clock, scale, false, ink)?;
+                let Some((visual, zone_right)) = place_right(&clock, None, Action::Clock)? else {
+                    break 'right_wing;
+                };
+                self.clock_slot = Some(ClockSlot {
+                    visual,
+                    right: zone_right,
+                    width: clock.width,
+                    bar_y,
+                    height,
+                    scale,
+                    dark_ink,
+                });
+            }
+            if !is_hidden(Action::QuickSettings) {
+                let cc = cached_static_brush(
+                    static_brushes,
+                    StaticBrushKey::ControlCenter {
+                        scale_tenths,
+                        dark_ink,
+                    },
+                    || gfx.control_center_brush(scale, ink),
+                )?;
+                if place_right(&cc, None, Action::QuickSettings)?.is_none() {
+                    break 'right_wing;
+                }
+            }
+            for (on, glyph_ch, action) in [
+                (
+                    status.privacy.microphone,
+                    glyph::MICROPHONE,
+                    Action::Microphone,
+                ),
+                (status.privacy.camera, glyph::CAMERA, Action::Camera),
+            ] {
+                if on && !is_hidden(action) {
+                    let icon = cached_glyph_brush(static_brushes, gfx, glyph_ch, scale, ink)?;
+                    if place_right(&icon, None, action)?.is_none() {
+                        break 'right_wing;
+                    }
+                }
+            }
+            if status.buttons.search && !is_hidden(Action::Search) {
+                let icon = cached_glyph_brush(static_brushes, gfx, glyph::SEARCH, scale, ink)?;
+                if place_right(&icon, None, Action::Search)?.is_none() {
+                    break 'right_wing;
+                }
+            }
+            if status.bluetooth_on && !is_hidden(Action::Bluetooth) {
+                let icon = cached_glyph_brush(static_brushes, gfx, glyph::BLUETOOTH, scale, ink)?;
+                if place_right(&icon, None, Action::Bluetooth)?.is_none() {
+                    break 'right_wing;
+                }
+            }
+            if !is_hidden(Action::Network) {
+                let icon = match status.network {
+                    Network::Wifi { bars, has_internet } => cached_static_brush(
+                        static_brushes,
+                        StaticBrushKey::Wifi {
+                            bars,
+                            has_internet,
+                            scale_tenths,
+                            dark_ink,
+                        },
+                        || gfx.wifi_brush(bars, has_internet, scale, ink),
+                    )?,
+                    Network::Ethernet => {
+                        cached_glyph_brush(static_brushes, gfx, glyph::ETHERNET, scale, ink)?
+                    }
+                    Network::Offline => {
+                        cached_glyph_brush(static_brushes, gfx, glyph::OFFLINE, scale, ink)?
+                    }
+                };
+                if place_right(&icon, None, Action::Network)?.is_none() {
+                    break 'right_wing;
+                }
+            }
+            if let Some(volume) = status.volume
+                && !is_hidden(Action::Sound)
+            {
+                let speaker = if volume.muted {
+                    glyph::MUTE
+                } else {
+                    glyph::VOLUME[usize::from(volume.level.min(3))]
+                };
+                let icon = cached_glyph_brush(static_brushes, gfx, speaker, scale, ink)?;
+                if place_right(&icon, None, Action::Sound)?.is_none() {
+                    break 'right_wing;
+                }
+            }
+            if let Some(battery) = look.battery
+                && !is_hidden(Action::Power)
+            {
+                let icon = cached_static_brush(
+                    static_brushes,
+                    StaticBrushKey::Battery {
+                        percent: battery.percent,
+                        charging: battery.charging,
+                        saver: battery.saver,
+                        scale_tenths,
+                        dark_ink,
+                    },
+                    || {
+                        gfx.battery_brush(
+                            battery.percent,
+                            battery.charging,
+                            battery.saver,
+                            scale,
+                            ink,
+                        )
+                    },
+                )?;
+                let pct = status
+                    .battery_percentage
+                    .then(|| gfx.text_brush(&format!("{}%", battery.percent), scale, false, ink))
+                    .transpose()?;
+                if place_right(&icon, pct.as_ref(), Action::Power)?.is_none() {
+                    break 'right_wing;
+                }
+            }
+            if !is_hidden(Action::AccessoryIndicator) {
+                for device in look.accessories.into_iter().flatten().rev() {
+                    let glyph_ch = match device.kind {
+                        AccessoryKind::Mouse => glyph::MOUSE,
+                        AccessoryKind::Headset => glyph::HEADSET,
+                    };
+                    let icon = cached_glyph_brush(static_brushes, gfx, glyph_ch, scale, ink)?;
+                    let value = device
+                        .percent
+                        .map_or_else(|| "—".to_owned(), |percent| format!("{percent}%"));
+                    let pct = gfx.text_brush(&value, scale, false, ink)?;
+                    if place_right(&icon, Some(&pct), Action::AccessoryIndicator)?.is_none() {
+                        break 'right_wing;
+                    }
+                }
+            }
+            if let Some(language) = &look.input
+                && !is_hidden(Action::InputLanguage)
+            {
+                let icon = gfx.text_brush(language, scale, false, ink)?;
+                if place_right(&icon, None, Action::InputLanguage)?.is_none() {
+                    break 'right_wing;
+                }
+            }
+            if status.buttons.task_view && !is_hidden(Action::TaskView) {
+                let icon = cached_glyph_brush(static_brushes, gfx, glyph::TASK_VIEW, scale, ink)?;
+                let _ = place_right(&icon, None, Action::TaskView)?;
+            }
         }
 
         // Live third-party tray icons (such as Antigravity, Discord, Steam)
@@ -706,9 +833,9 @@ impl MenuBar {
         let tray_side = px(16.0).max(12.0);
         let tray_gap = px(10.0);
         let tray_slop = px(4.0);
-        let arrow = symbol(&[(glyph::HIDDEN_ICONS, 1.0)])?;
-        let tray_start =
-            if !hidden(Action::HiddenIcons) && left_wing_start + arrow.width <= left_wing_max {
+        let tray_start = if !is_hidden(Action::HiddenIcons) {
+            let arrow = cached_glyph_brush(static_brushes, gfx, glyph::HIDDEN_ICONS, scale, ink)?;
+            if left_wing_start + arrow.width <= left_wing_max {
                 place(&layers, &arrow, left_wing_start)?;
                 self.zones.push((
                     left_wing_start - tray_slop,
@@ -718,7 +845,10 @@ impl MenuBar {
                 left_wing_start + arrow.width + tray_gap
             } else {
                 left_wing_start
-            };
+            }
+        } else {
+            left_wing_start
+        };
         let tray_spans = tray_item_spans(
             tray_start,
             left_wing_max,
@@ -759,7 +889,7 @@ impl MenuBar {
                 visual.SetBrush(&brush)?;
                 layers.InsertAtTop(&visual)?;
             } else {
-                let fallback = symbol(&[('\u{E73A}', 1.0)])?;
+                let fallback = cached_glyph_brush(static_brushes, gfx, '\u{E73A}', scale, ink)?;
                 place(
                     &layers,
                     &fallback,
@@ -795,6 +925,7 @@ impl MenuBar {
             if right - needed >= right_wing_min {
                 let zone_right = right;
                 let mut left = right;
+                let mut placed_visuals: [Option<SpriteVisual>; 4] = [None, None, None, None];
                 for column in [1, 0] {
                     left -= widths[column];
                     for (row, brush) in brushes[column * 2..column * 2 + 2].iter().enumerate() {
@@ -815,10 +946,22 @@ impl MenuBar {
                         })?;
                         visual.SetBrush(&brush.brush)?;
                         layers.InsertAtTop(&visual)?;
+                        placed_visuals[column * 2 + row] = Some(visual);
                     }
                     if column == 1 {
                         left -= px(MONITOR_COLUMN_GAP);
                     }
+                }
+                if let [Some(v0), Some(v1), Some(v2), Some(v3)] = placed_visuals {
+                    self.monitor_slot = Some(MonitorSlot {
+                        visuals: [v0, v1, v2, v3],
+                        max_widths: widths,
+                        right: zone_right,
+                        bar_y,
+                        height,
+                        scale,
+                        dark_ink,
+                    });
                 }
                 self.zones
                     .push((left - slop, zone_right + slop, Action::SystemMonitor));
@@ -1113,6 +1256,7 @@ impl MenuBar {
         {
             let anchors = draw_usage_strip(
                 gfx,
+                &mut self.logo_brushes,
                 c,
                 layers,
                 strip,
@@ -1311,6 +1455,7 @@ impl MenuBar {
             )?;
             if let Some((bx, by, bw, bh)) = draw_usage_row(
                 gfx,
+                &mut self.logo_brushes,
                 &rows,
                 *provider,
                 usage,
@@ -2198,6 +2343,7 @@ fn prepare_usage_strip(
 )]
 fn draw_usage_strip(
     gfx: &Gfx,
+    logo_brushes: &mut HashMap<(Provider, bool, u32), CompositionBrush>,
     c: &Compositor,
     layers: &VisualCollection,
     strip: &UsageStrip,
@@ -2230,21 +2376,15 @@ fn draw_usage_strip(
             )?;
         }
         anchors.push((item.provider, x + item.width / 2.0));
-        if let Some(image) = usage::logo(item.provider) {
-            let icon_px = strip.icon_size as u32;
-            let image_brush = gfx.icon_brush(image, icon_px)?;
-            let brush: CompositionBrush = if !matches!(
-                item.provider,
-                Provider::Claude | Provider::Antigravity | Provider::Gemini
-            ) && effective_light
-            {
-                let tinted = c.CreateMaskBrush()?;
-                tinted.SetMask(&image_brush)?;
-                tinted.SetSource(&c.CreateColorBrushWithColor(rgba(27, 34, 45, 255))?)?;
-                tinted.cast()?
-            } else {
-                image_brush.cast()?
-            };
+        let icon_px = strip.icon_size as u32;
+        if let Some(brush) = cached_logo_brush(
+            logo_brushes,
+            gfx,
+            c,
+            item.provider,
+            effective_light,
+            icon_px,
+        )? {
             add_visual(
                 c,
                 layers,

@@ -7,7 +7,7 @@ use navalia_core::{
     bounce,
     frame::{DockEdge, Frame as DockFrame},
     layout::{ItemKind, Metrics, layout},
-    magnify::{Magnifier, magnify},
+    magnify::{Magnifier, magnify, magnify_into},
 };
 use navalia_shell::{
     appbar::Edge,
@@ -607,11 +607,14 @@ impl App {
         let Some(stage) = &mut self.stage else {
             return Ok(());
         };
-        let mut state = magnify(
+        self.render_dirty = false;
+        let mut state = std::mem::take(&mut self.magnified_scratch);
+        magnify_into(
             &stage.layout,
             self.cursor,
             self.amount.value,
             &stage.magnifier,
+            &mut state,
         );
         let now = Instant::now();
         if let Some(motion) = &stage.reorder {
@@ -630,10 +633,12 @@ impl App {
             .then(|| state.icon_at(&stage.layout, self.cursor, stage.gap))
             .flatten();
 
+        let bounces = &self.bounces;
+        let bounce_peak = stage.icon * BOUNCE_HEIGHT;
         let lift_of = |id: &str| {
-            self.bounces.get(id).map_or(0.0, |bounce| {
+            bounces.get(id).map_or(0.0, |bounce| {
                 let elapsed = now.duration_since(bounce.start).as_secs_f32();
-                bounce::lift(elapsed, stage.icon * BOUNCE_HEIGHT)
+                bounce::lift(elapsed, bounce_peak)
             })
         };
         // A group bounces for any of its apps (opening, asking for attention).
@@ -762,6 +767,7 @@ impl App {
                 }
             }
         }
+        self.magnified_scratch = state;
         Ok(())
     }
 }

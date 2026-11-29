@@ -226,6 +226,16 @@ fn icon_at(path: &str, index: i32, size: u32) -> Option<IconImage> {
 /// red and green icons at runtime).
 #[must_use]
 pub fn dynamic_window_icon(hwnd: isize) -> Option<(isize, IconImage)> {
+    dynamic_window_icon_if_changed(hwnd, None)
+}
+
+/// Returns the window's runtime `WM_SETICON` icon only when its handle is
+/// different from `cached_hicon`, avoiding GDI bitmap reads when unchanged.
+#[must_use]
+pub fn dynamic_window_icon_if_changed(
+    hwnd: isize,
+    cached_hicon: Option<isize>,
+) -> Option<(isize, IconImage)> {
     let window = HWND(hwnd as *mut _);
     // SAFETY: Read-only window/class queries and a bounded-timeout WM_GETICON.
     unsafe {
@@ -249,6 +259,9 @@ pub fn dynamic_window_icon(hwnd: isize) -> Option<(isize, IconImage)> {
         let small = if big == 0 { query(ICON_SMALL) } else { 0 };
         let hicon = if big != 0 { big } else { small };
         if hicon == 0 {
+            return None;
+        }
+        if Some(hicon as isize) == cached_hicon {
             return None;
         }
         let class_big = GetClassLongPtrW(window, GCLP_HICON);

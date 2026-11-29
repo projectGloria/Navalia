@@ -29,9 +29,9 @@ pub const FLAG: &str = "--guard";
 /// terminal does not also terminate the watchdog.
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-const HEALTH_INTERVAL_MS: u32 = 5_000;
+const HEALTH_INTERVAL_MS: u32 = 10_000;
 const PING_TIMEOUT_MS: u32 = 250;
-const MISSES_BEFORE_RESTORE: u8 = 4;
+const MISSES_BEFORE_RESTORE: u8 = 3;
 const CLOSE_TIMEOUT_MS: u32 = 8_000;
 
 fn recovery_event(pid: u32) -> HSTRING {
@@ -228,6 +228,7 @@ pub fn run(pid: u32) -> Result<()> {
 
 fn watch(pid: u32, process: HANDLE, recovery: HANDLE) -> Result<bool> {
     let mut health = Health::default();
+    let mut cached_window = None;
     loop {
         // Reuse the existing health wait. A recovery request wakes immediately;
         // no new polling thread, timer or periodic allocation is needed.
@@ -244,7 +245,7 @@ fn watch(pid: u32, process: HANDLE, recovery: HANDLE) -> Result<bool> {
         if wait != WAIT_TIMEOUT {
             anyhow::bail!("watchdog could not wait on the dock: {wait:?}");
         }
-        if health.observe(ui_responds(pid)) {
+        if health.observe(ui_responds(pid, &mut cached_window)) {
             navalia_shell::log::line("UI stopped responding; restoring the Windows taskbar");
             // Keep monitoring this process. An unrelated hung app must not
             // hold the guard in window enumeration while it repairs the shell.
@@ -280,13 +281,20 @@ fn stop_dock(pid: u32, process: HANDLE, timeout: u32) -> Result<bool> {
     }
 }
 
-fn ui_responds(pid: u32) -> bool {
+fn ui_responds(pid: u32, cached_window: &mut Option<HWND>) -> bool {
     // SAFETY: The scalar-only health message runs on the dock's UI thread.
     // The timeout bounds an unresponsive peer; no COM call crosses threads.
-    let Some(window) = find_dock_window(Some(pid)) else {
+    let window = cached_window
+        .filter(|&w| unsafe { IsWindow(Some(w)).as_bool() })
+        .or_else(|| {
+            let found = find_dock_window(Some(pid));
+            *cached_window = found;
+            found
+        });
+    let Some(window) = window else {
         return false;
     };
-    unsafe {
+    let ok = unsafe {
         SendMessageTimeoutW(
             window,
             crate::app::HEALTH_CHECK,
@@ -297,7 +305,11 @@ fn ui_responds(pid: u32) -> bool {
             None,
         )
         .0 != 0
+    };
+    if !ok && !unsafe { IsWindow(Some(window)).as_bool() } {
+        *cached_window = None;
     }
+    ok
 }
 
 fn restore_desktop() {
@@ -446,11 +458,11 @@ mod tests {
     #[test]
     fn intermittent_delay_does_not_restore_the_taskbar() {
         let mut health = Health::default();
-        for _ in 0..3 {
+        for _ in 0..MISSES_BEFORE_RESTORE - 1 {
             assert!(!health.observe(false));
         }
         assert!(!health.observe(true));
-        for _ in 0..3 {
+        for _ in 0..MISSES_BEFORE_RESTORE - 1 {
             assert!(!health.observe(false));
         }
     }
@@ -458,13 +470,13 @@ mod tests {
     #[test]
     fn sustained_hang_restores_once_until_recovery() {
         let mut health = Health::default();
-        for _ in 0..3 {
+        for _ in 0..MISSES_BEFORE_RESTORE - 1 {
             assert!(!health.observe(false));
         }
         assert!(health.observe(false));
         assert!(!health.observe(false));
         assert!(!health.observe(true));
-        for _ in 0..3 {
+        for _ in 0..MISSES_BEFORE_RESTORE - 1 {
             assert!(!health.observe(false));
         }
         assert!(health.observe(false));

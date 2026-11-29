@@ -1,6 +1,6 @@
 //! Persisted dock preferences, pinned apps and menu-bar coordination.
 
-use std::{env, path::Path};
+use std::{env, path::Path, sync::OnceLock};
 
 use anyhow::{Context, Result};
 use navalia_config::{Config, DockGroup};
@@ -15,7 +15,6 @@ use navalia_shell::{
 };
 
 use crate::{
-    assets::fallback_name,
     menubar::{AiUsageSettings, MenuBar, MenuBarWidgets},
     strings,
 };
@@ -23,10 +22,15 @@ use crate::{
 use super::{App, Role};
 
 pub(super) fn explorer_id() -> String {
-    normalize_id(&format!(
-        "{}\\explorer.exe",
-        env::var("WINDIR").unwrap_or_default()
-    ))
+    static EXPLORER: OnceLock<String> = OnceLock::new();
+    EXPLORER
+        .get_or_init(|| {
+            normalize_id(&format!(
+                "{}\\explorer.exe",
+                env::var("WINDIR").unwrap_or_default()
+            ))
+        })
+        .clone()
 }
 
 /// Saved settings or, on first launch, the defaults with the apps pinned to
@@ -224,7 +228,7 @@ impl App {
         if config.language != self.config.language {
             strings::set_language(config.language);
             // Labels are drawn text: redraw them in the new language.
-            self.assets_for = (0.0, false, 0, DockEdge::Bottom);
+            self.assets_for = (0.0, false, 0, DockEdge::Bottom, false);
         }
         // The dock and the menu bar key their looks on it: `refresh` redraws both.
         crate::appearance::set(config.appearance);
@@ -253,7 +257,6 @@ impl App {
         }
         self.sync_thumbnails();
         self.apply_menu_bar_setting();
-        self.update_menu_bar_app()?;
         self.calm_windows();
         self.refresh()?;
         if hiding_changed {
@@ -384,6 +387,8 @@ impl App {
             }
         }
         if let Some(bar) = &mut self.menubar {
+            bar.set_defer_hidden_builds(true);
+            bar.begin_batch();
             bar.set_clock_target(self.config.menu_bar_clock_target.as_deref());
             let usage_settings = AiUsageSettings {
                 position: self.config.ai_usage_position,
@@ -391,6 +396,8 @@ impl App {
                 only_running: self.config.ai_usage_only_running,
                 providers: self.config.ai_usage_providers.clone(),
             };
+            let covered = primary_monitor()
+                .is_some_and(|monitor| tracker::foreground_is_fullscreen(monitor.screen));
             let applied = bar
                 .set_auto_hide(self.config.menu_bar_auto_hide)
                 .and_then(|()| bar.set_smart_hide(self.config.menu_bar_smart_hide))
@@ -402,43 +409,15 @@ impl App {
                 .and_then(|()| bar.set_hidden_items(&self.gfx, &self.config.menu_bar_hidden_items))
                 .and_then(|()| bar.set_shelf(&self.gfx, &self.config.menu_bar_shelf))
                 .and_then(|()| {
-                    let covered = primary_monitor()
-                        .is_some_and(|monitor| tracker::foreground_is_fullscreen(monitor.screen));
-                    bar.set_visible(!covered)
-                })
-                .and_then(|()| {
                     bar.set_accessories_enabled(&self.gfx, self.config.accessory_battery)
-                });
+                })
+                .and_then(|()| bar.set_visible(!covered))
+                .and_then(|()| bar.end_batch(&self.gfx));
             if let Err(error) = applied {
                 navalia_shell::log::line(&format!("menu bar: {error:#}"));
             }
         }
         self.apply_edge_settings();
-    }
-
-    /// Shows the name of the app in front, as the macOS menu bar does.
-    pub(super) fn update_menu_bar_app(&mut self) -> Result<()> {
-        if self.menubar.is_none() {
-            return Ok(());
-        }
-        let front = tracker::foreground_window();
-        let id = self
-            .windows
-            .iter()
-            .find(|window| window.hwnd == front)
-            .map_or_else(explorer_id, |window| window.app_id.clone());
-        if !self.names.contains_key(&id) {
-            let name = self
-                .icons
-                .get(&id, "")
-                .map_or_else(|| fallback_name(&id), |visual| visual.name.clone());
-            self.names.insert(id.clone(), name);
-        }
-        let name = self.names.get(&id).map_or("", String::as_str);
-        match &mut self.menubar {
-            Some(bar) => bar.set_app_name(&self.gfx, name),
-            None => Ok(()),
-        }
     }
 }
 

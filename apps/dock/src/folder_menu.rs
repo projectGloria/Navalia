@@ -150,7 +150,7 @@ pub fn init_popup(menu: HMENU) -> bool {
 fn fill(menu: HMENU, folder: &str) {
     // Listing asks the shell for names and icons, which may dispatch
     // messages: the menu state is not borrowed meanwhile.
-    match folder::list(folder) {
+    match folder::list_limited(folder, MAX_ITEMS) {
         Err(_) => add_note(menu, text().folder_unavailable),
         Ok(items) if items.is_empty() => add_note(menu, text().folder_empty),
         Ok(items) => {

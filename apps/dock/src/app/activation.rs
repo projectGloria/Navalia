@@ -23,10 +23,10 @@ use windows::Win32::{
 use crate::flight::Flight;
 
 use super::{
-    App, HIDE_TIMER, LAST_FRONT, Outside, PROCESS_WATCH_FAST_MS, PROCESS_WATCH_SLOW_MS,
-    PROCESS_WATCH_TIMER, Role, SWITCHER_APPEAR, SWITCHER_ECHO, SWITCHER_POLL_MS, SWITCHER_TIMER,
-    SwitcherFollow,
+    App, HIDE_TIMER, LAST_FRONT, Outside, PROCESS_WATCH_SLOW_MS, PROCESS_WATCH_TIMER, Role,
+    SWITCHER_APPEAR, SWITCHER_ECHO, SWITCHER_POLL_MS, SWITCHER_TIMER, SYNC_NOW, SwitcherFollow,
     feedback::active_attention_window,
+    lifecycle::main_window,
     preferences::{explorer_id, save_settings},
     window_id,
 };
@@ -517,7 +517,7 @@ impl App {
             .collect()
     }
 
-    fn running_app_ids(&self) -> (Vec<String>, Vec<String>) {
+    fn running_app_ids(&self) -> (Vec<String>, Vec<String>, Vec<u32>) {
         let mut running: Vec<String> = self
             .windows
             .iter()
@@ -530,9 +530,15 @@ impl App {
             .into_iter()
             .filter(|id| *id != explorer && !running.contains(id))
             .collect();
-        let windowless = tracker::running_processes(&candidates);
-        running.extend(windowless.iter().cloned());
-        (running, windowless)
+        let pairs = tracker::running_processes_with_pids(&candidates);
+        let mut windowless = Vec::with_capacity(pairs.len());
+        let mut pids = Vec::with_capacity(pairs.len());
+        for (id, pid) in pairs {
+            running.push(id.clone());
+            windowless.push(id);
+            pids.push(pid);
+        }
+        (running, windowless, pids)
     }
 
     /// Refreshes open windows and recomposes the dock if anything changed.
@@ -541,6 +547,8 @@ impl App {
         let attention_changed = self.read_windows();
         let windows = &self.windows;
         self.last_rects
+            .retain(|hwnd, _| windows.iter().any(|window| window.hwnd == *hwnd));
+        self.live_icon_checked
             .retain(|hwnd, _| windows.iter().any(|window| window.hwnd == *hwnd));
         let mut live_pruned = false;
         self.live_icons.retain(|id, _| {
@@ -555,12 +563,14 @@ impl App {
         for hwnd in tracked {
             self.remember_rect(hwnd);
             if !prev_hwnds.contains(&hwnd)
-                && let Some((hicon, image)) = navalia_shell::icons::dynamic_window_icon(hwnd)
                 && let Some(app_id) = self
                     .windows
                     .iter()
                     .find(|window| window.hwnd == hwnd)
                     .map(|window| window.app_id.clone())
+                && let cached = self.live_icons.get(&app_id).map(|(hicon, _)| *hicon)
+                && let Some((hicon, image)) =
+                    navalia_shell::icons::dynamic_window_icon_if_changed(hwnd, cached)
                 && !self
                     .live_icons
                     .get(&app_id)
@@ -573,8 +583,7 @@ impl App {
         }
         self.calm_windows();
         let recent_before = self.roster.recent().to_vec();
-        let had_windowless = !self.windowless_apps.is_empty();
-        let (running, windowless) = self.running_app_ids();
+        let (running, windowless, windowless_pids) = self.running_app_ids();
         self.windowless_apps = windowless;
         let has_windowless = !self.windowless_apps.is_empty();
         let changed = self.roster.sync(running.iter().map(String::as_str));
@@ -622,17 +631,23 @@ impl App {
         if changed || self.minimized != minimized_before || live_pruned {
             self.refresh()?;
         }
+        let all_watched = if self.session_locked || !has_windowless {
+            self.process_watch.clear();
+            true
+        } else {
+            self.process_watch
+                .sync(&windowless_pids, main_window().0 as isize, SYNC_NOW)
+        };
         // SAFETY: `self.input` is our live window on this UI thread.
         unsafe {
-            if has_windowless {
-                if !had_windowless || changed {
-                    SetTimer(
-                        Some(self.input),
-                        PROCESS_WATCH_TIMER,
-                        PROCESS_WATCH_FAST_MS,
-                        None,
-                    );
-                }
+            if has_windowless && !all_watched && !self.session_locked {
+                // Fallback timer only when an elevated/protected process denied SYNCHRONIZE.
+                SetTimer(
+                    Some(self.input),
+                    PROCESS_WATCH_TIMER,
+                    PROCESS_WATCH_SLOW_MS,
+                    None,
+                );
             } else {
                 let _ = KillTimer(Some(self.input), PROCESS_WATCH_TIMER);
             }
@@ -656,32 +671,25 @@ impl App {
     }
 
     pub(super) fn check_windowless_processes(&mut self) -> Result<()> {
-        if self.windowless_apps.is_empty() {
+        if self.session_locked || self.windowless_apps.is_empty() {
             // SAFETY: `self.input` is our live window on this UI thread.
             unsafe {
                 let _ = KillTimer(Some(self.input), PROCESS_WATCH_TIMER);
             }
             return Ok(());
         }
-        self.sync()?;
-        // SAFETY: `self.input` is our live window on this UI thread.
-        unsafe {
-            if !self.windowless_apps.is_empty() {
-                SetTimer(
-                    Some(self.input),
-                    PROCESS_WATCH_TIMER,
-                    PROCESS_WATCH_SLOW_MS,
-                    None,
-                );
-            } else {
-                let _ = KillTimer(Some(self.input), PROCESS_WATCH_TIMER);
-            }
-        }
-        Ok(())
+        self.sync()
     }
 
     pub(super) fn on_foreground_changed(&mut self) -> Result<()> {
         let foreground = tracker::foreground_window();
+        if let Some((last, at)) = self.last_foreground_handled
+            && last == foreground
+            && at.elapsed() < std::time::Duration::from_millis(30)
+        {
+            return Ok(());
+        }
+        self.last_foreground_handled = Some((foreground, Instant::now()));
         self.flights.retain(|flight| flight.is_current(foreground));
         // The app roster can stay identical while its windows change z-order.
         // Refresh their order so the next dock activation selects the actual

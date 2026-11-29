@@ -1,4 +1,4 @@
-import type { CSSProperties, ReactNode } from "react";
+import { memo, type CSSProperties, type ReactNode } from "react";
 import type { Appearance, DockDensity, DockPosition, GenieSpeed, IslandStyle, MascotCharacter } from "./config";
 import { MASCOT_PALETTE, MASCOT_SPRITES } from "./mascots";
 
@@ -39,15 +39,15 @@ const DENSITY_PREVIEW_SPACING = {
 } satisfies Record<DockDensity, CSSProperties>;
 
 /** A closer view for comparing spacing, independent of the desktop layout. */
-export function DockDensityPreview({ density }: { density: DockDensity }) {
+export const DockDensityPreview = memo(function DockDensityPreview({ density }: { density: DockDensity }) {
   return <span className="preview-density">
     <span className="preview-dock" data-density={density}
       style={DENSITY_PREVIEW_SPACING[density]}>{MINI_ICONS}</span>
   </span>;
-}
+});
 
 /** Illustrations only: no window capture, network, timers or animation loop. */
-export function DockPreview({ position, iconSize, wallpaper, density = "normal" }: { position: DockPosition; iconSize: number; wallpaper: string | null; density?: DockDensity }) {
+export const DockPreview = memo(function DockPreview({ position, iconSize, wallpaper, density = "normal" }: { position: DockPosition; iconSize: number; wallpaper: string | null; density?: DockDensity }) {
   return <span className="preview-screen">
     {wallpaper ? <img className="preview-wallpaper" src={wallpaper} alt="" /> : null}
     <span className="preview-topbar"><i /><i /><i /></span>
@@ -55,7 +55,7 @@ export function DockPreview({ position, iconSize, wallpaper, density = "normal" 
     <span className="preview-dock" data-position={position} data-density={density}
       style={{ "--mini-icon": `${6 + (iconSize - 32) / 16}px` } as CSSProperties}>{MINI_ICONS}</span>
   </span>;
-}
+});
 
 type Theme = Exclude<Appearance, "auto">;
 
@@ -70,7 +70,7 @@ function ThemeLayer({ theme, wallpaper, half, dark }: { theme: Theme; wallpaper:
 }
 
 /** CSS material previews. Adaptive choices show both Windows palettes. */
-export function ThemePreview({ appearance, wallpaper }: { appearance: Appearance; wallpaper: string | null }) {
+export const ThemePreview = memo(function ThemePreview({ appearance, wallpaper }: { appearance: Appearance; wallpaper: string | null }) {
   return <span className="preview-screen preview-theme">
     {appearance === "auto"
       ? <><ThemeLayer theme="light" wallpaper={wallpaper} /><ThemeLayer theme="dark" wallpaper={wallpaper} half /></>
@@ -78,16 +78,15 @@ export function ThemePreview({ appearance, wallpaper }: { appearance: Appearance
       ? <><ThemeLayer theme={appearance} wallpaper={wallpaper} /><ThemeLayer theme={appearance} wallpaper={wallpaper} half dark /></>
       : <ThemeLayer theme={appearance} wallpaper={wallpaper} />}
   </span>;
-}
+});
 
 /** Preview pixels per sprite cell: every mascot at the same scale, as in the dock. */
 const MASCOT_CELL = 2.8;
 
-/** The dock's own mascot sprite, cell for cell, over a backdrop of its own world. */
-export function MascotPreview({ character }: { character: MascotCharacter }) {
+function buildMascotSvg(character: MascotCharacter): ReactNode {
   const rows = MASCOT_SPRITES[character];
   const width = rows[0].length;
-  // One rect per run of equal cells keeps the SVG small.
+  // One rect per run of equal cells keeps the SVG small, built once per sprite.
   const runs: { x: number; y: number; length: number; fill: string }[] = [];
   rows.forEach((row, y) => {
     for (let x = 0; x < row.length;) {
@@ -98,15 +97,29 @@ export function MascotPreview({ character }: { character: MascotCharacter }) {
       x = end;
     }
   });
-  return <span className="preview-screen preview-screen-mascot" data-character={character}>
-    <svg className="preview-mascot" viewBox={`0 0 ${width} ${rows.length}`} shapeRendering="crispEdges"
-      style={{ height: `${rows.length * MASCOT_CELL}px` }}>
-      {runs.map((run) => <rect key={`${run.x}-${run.y}`} x={run.x} y={run.y} width={run.length} height={1} fill={run.fill} />)}
-    </svg>
-  </span>;
+  return <svg className="preview-mascot" viewBox={`0 0 ${width} ${rows.length}`} shapeRendering="crispEdges"
+    style={{ height: `${rows.length * MASCOT_CELL}px` }}>
+    {runs.map((run) => <rect key={`${run.x}-${run.y}`} x={run.x} y={run.y} width={run.length} height={1} fill={run.fill} />)}
+  </svg>;
 }
 
-export function IslandPreview({ style, wallpaper }: { style: IslandStyle; wallpaper: string | null }) {
+const MASCOT_SVG: Record<MascotCharacter, ReactNode> = {
+  crab: buildMascotSvg("crab"),
+  cat: buildMascotSvg("cat"),
+  fox: buildMascotSvg("fox"),
+  capybara: buildMascotSvg("capybara"),
+  mochi: buildMascotSvg("mochi"),
+  girl: buildMascotSvg("girl"),
+};
+
+/** The dock's own mascot sprite, cell for cell, over a backdrop of its own world. */
+export const MascotPreview = memo(function MascotPreview({ character }: { character: MascotCharacter }) {
+  return <span className="preview-screen preview-screen-mascot" data-character={character}>
+    {MASCOT_SVG[character]}
+  </span>;
+});
+
+export const IslandPreview = memo(function IslandPreview({ style, wallpaper }: { style: IslandStyle; wallpaper: string | null }) {
   return <span className="preview-screen preview-screen-island">
     {wallpaper ? <img className="preview-wallpaper" src={wallpaper} alt="" /> : null}
     <span className="preview-topbar"><i /><i /><i /></span>
@@ -120,9 +133,9 @@ export function IslandPreview({ style, wallpaper }: { style: IslandStyle; wallpa
     </span>
     <span className="preview-window"><i /><i /><i /></span>
   </span>;
-}
+});
 
-export function SpeedPreview({ speed }: { speed: GenieSpeed }) {
+export const SpeedPreview = memo(function SpeedPreview({ speed }: { speed: GenieSpeed }) {
   return <svg className="preview-speed" viewBox="0 0 120 48" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
     <rect x="20" y="4" width="36" height="24" rx="4" opacity=".65" /><path d="M20 11h36" opacity=".35" />
     <path d="M63 16c17 0 7 23 23 23m-5-4 5 4-5 3" stroke="var(--accent)" />
@@ -130,4 +143,4 @@ export function SpeedPreview({ speed }: { speed: GenieSpeed }) {
     {speed === "faster" ? <path d="M8 6H3m5 24H3" opacity=".25" /> : null}
     <rect x="88" y="34" width="16" height="10" rx="2" fill="var(--accent)" stroke="none" />
   </svg>;
-}
+});

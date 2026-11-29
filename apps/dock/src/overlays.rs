@@ -99,6 +99,13 @@ fn set(hwnd: isize, image: Option<IconImage>) {
     let notify = STATE.with_borrow_mut(|state| {
         match image {
             Some(image) => {
+                if state
+                    .images
+                    .get(&hwnd)
+                    .is_some_and(|existing| existing.as_ref() == &image)
+                {
+                    return None;
+                }
                 state.images.insert(hwnd, Rc::new(image));
             }
             None => {

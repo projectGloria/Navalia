@@ -81,7 +81,7 @@ export const AI_USAGE_INTERVAL = { min: 1, max: 60 } as const;
 
 export const loadConfig = () => invoke<Config>("get_config");
 export const defaultConfig = () => invoke<Config>("default_config");
-export const saveConfig = (patch: Partial<Config>) => invoke<Config>("set_config", { patch });
+export const saveConfig = (patch: Partial<Config>) => invoke<void>("set_config", { patch });
 export const getAutostart = () => invoke<boolean>("get_autostart");
 /** Current Windows values for display only; never merge these into Config. */
 export interface WindowsPreferences {
@@ -110,7 +110,8 @@ export interface UpdateInfo {
 }
 
 /** Resolves to the newer version available, or null when up to date. */
-export const checkUpdate = () => invoke<UpdateInfo | null>("check_update");
+export const checkUpdate = (force = false) =>
+  invoke<UpdateInfo | null>("check_update", force ? { force: true } : undefined);
 export const openReleaseNotes = (url: string) => invoke<void>("open_release_notes", { url });
 /** Fixed project URL, opened only when the user asks. */
 export const openRepository = () => invoke<void>("open_repository");

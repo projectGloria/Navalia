@@ -16,6 +16,8 @@ pub const CURRENT_VERSION: u32 = 1;
 
 /// How long a writer waits for another one to finish.
 const LOCK_WAIT: Duration = Duration::from_millis(500);
+/// Minimum interval between overwriting the sibling `.json.bak` file.
+const BACKUP_MIN_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Error reading or saving the configuration.
 #[derive(Debug, Error)]
@@ -603,7 +605,14 @@ pub fn load(path: &Path) -> Result<Option<Config>, ConfigError> {
 /// Replaces the configuration under the same lock used by incremental edits.
 pub fn save(path: &Path, config: &Config) -> Result<(), ConfigError> {
     let _lock = lock_for_write(path)?;
-    write_config(path, config)
+    write_config_with_state(path, config, None)
+}
+
+#[derive(Clone, Copy)]
+enum ExistingFile {
+    Healthy,
+    Damaged,
+    Missing,
 }
 
 /// Reads, changes and publishes one version while other writers wait. Readers
@@ -613,14 +622,22 @@ pub fn update(
     edit: impl FnOnce(Option<Config>) -> Result<Config, ConfigError>,
 ) -> Result<Config, ConfigError> {
     let _lock = lock_for_write(path)?;
-    // A damaged file starts from the last backup (or the defaults) instead of
-    // blocking every later change; `write_config` keeps the damaged copy.
-    let saved = match load_or_recover(path) {
-        Err(ConfigError::Parse { .. }) => None,
-        other => other?,
+    // Read and classify in a single pass so healthy saves never parse twice.
+    // A damaged file starts from the last backup (or defaults) and keeps the damaged copy.
+    let (saved, existing) = match load(path) {
+        Ok(Some(config)) => (Some(config), ExistingFile::Healthy),
+        Ok(None) => (None, ExistingFile::Missing),
+        Err(ConfigError::Parse { .. }) => {
+            let recovered = match load(&backup_path(path)) {
+                Ok(Some(backup)) => Some(backup),
+                _ => None,
+            };
+            (recovered, ExistingFile::Damaged)
+        }
+        Err(error) => return Err(error),
     };
     let config = edit(saved)?.sanitized();
-    write_config(path, &config)?;
+    write_config_with_state(path, &config, Some(existing))?;
     Ok(config)
 }
 
@@ -704,7 +721,22 @@ pub fn load_or_recover(path: &Path) -> Result<Option<Config>, ConfigError> {
     }
 }
 
-fn write_config(path: &Path, config: &Config) -> Result<(), ConfigError> {
+fn should_refresh_backup(backup: &Path) -> bool {
+    let Ok(metadata) = fs::metadata(backup) else {
+        return true;
+    };
+    metadata
+        .modified()
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_none_or(|elapsed| elapsed >= BACKUP_MIN_INTERVAL)
+}
+
+fn write_config_with_state(
+    path: &Path,
+    config: &Config,
+    known_state: Option<ExistingFile>,
+) -> Result<(), ConfigError> {
     let io_error = |source| ConfigError::Io {
         path: path.to_owned(),
         source,
@@ -718,16 +750,27 @@ fn write_config(path: &Path, config: &Config) -> Result<(), ConfigError> {
         // old file or the new one, never an empty or partial one.
         file.sync_all().map_err(io_error)?;
     }
-    // Keep the previous version when it still reads correctly; a damaged one
-    // is kept aside instead of being lost.
-    match load(path) {
-        Ok(Some(_)) => {
-            let _ = fs::copy(path, backup_path(path));
+    let state = match known_state {
+        Some(state) => state,
+        None => match load(path) {
+            Ok(Some(_)) => ExistingFile::Healthy,
+            Err(ConfigError::Parse { .. }) => ExistingFile::Damaged,
+            _ => ExistingFile::Missing,
+        },
+    };
+    // Keep a healthy prior copy when missing or older than BACKUP_MIN_INTERVAL;
+    // damaged files are always preserved aside before overwriting.
+    match state {
+        ExistingFile::Healthy => {
+            let backup = backup_path(path);
+            if should_refresh_backup(&backup) {
+                let _ = fs::copy(path, backup);
+            }
         }
-        Err(ConfigError::Parse { .. }) => {
+        ExistingFile::Damaged => {
             let _ = fs::copy(path, path.with_extension("json.damaged"));
         }
-        _ => {}
+        ExistingFile::Missing => {}
     }
     fs::rename(&temporary, path).map_err(io_error)
 }
@@ -1301,6 +1344,32 @@ mod tests {
             fs::read_to_string(path.with_extension("json.damaged")).map_err(io)?,
             "not json"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn rapid_updates_throttle_backup_copies_within_ten_seconds() -> Result<(), ConfigError> {
+        let path = scratch("backup-throttle");
+        save(
+            &path,
+            &Config {
+                icon_size: 40,
+                ..Config::default()
+            },
+        )?;
+        // First overwrite creates `.json.bak`.
+        update_preferences(
+            &path,
+            serde_json::Map::from_iter([("iconSize".into(), 44.into())]),
+        )?;
+        assert_eq!(load(&backup_path(&path))?.map(|c| c.icon_size), Some(40));
+        // Immediate follow-up overwrites stay within BACKUP_MIN_INTERVAL and skip copying `.bak`.
+        update_preferences(
+            &path,
+            serde_json::Map::from_iter([("iconSize".into(), 52.into())]),
+        )?;
+        assert_eq!(load(&path)?.map(|c| c.icon_size), Some(52));
+        assert_eq!(load(&backup_path(&path))?.map(|c| c.icon_size), Some(40));
         Ok(())
     }
 

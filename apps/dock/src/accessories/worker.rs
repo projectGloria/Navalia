@@ -267,6 +267,7 @@ impl Drop for Apartment {
 }
 
 pub fn run(visibility: Option<&str>) -> Result<()> {
+    navalia_shell::power::run_as_background_process();
     emit(&Frame::Busy)?;
     // SAFETY: This worker owns its MTA and exits independently of the UI.
     unsafe { RoInitialize(RO_INIT_MULTITHREADED) }?;

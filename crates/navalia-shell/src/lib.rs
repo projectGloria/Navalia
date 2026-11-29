@@ -6,6 +6,7 @@ pub mod dock_link;
 pub mod end_task;
 pub mod files;
 pub mod folder;
+pub mod http;
 pub mod icon_cache;
 pub mod icons;
 pub mod imagery;

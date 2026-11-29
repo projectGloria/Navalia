@@ -44,7 +44,7 @@ use navalia_core::{
     attention::Attention,
     frame::{DockEdge, Frame as DockFrame},
     layout::{ItemKind, Layout, Rect},
-    magnify::Magnifier,
+    magnify::{Magnified, Magnifier},
     roster::Roster,
     spring::Spring,
 };
@@ -180,7 +180,7 @@ const TASKBAR_TIMER: usize = 3;
 const TASKBAR_DELAY_MS: u32 = 600;
 const TASKBAR_MAX_ATTEMPTS: u8 = 50;
 const TRIM_TIMER: usize = 4;
-const TRIM_DELAY_MS: u32 = 3000;
+const TRIM_DELAY_MS: u32 = 15_000;
 const BIN_TIMER: usize = 5;
 const BIN_DELAY_MS: u32 = 300;
 const HIDE_TIMER: usize = 6;
@@ -245,8 +245,7 @@ const BREAK_CHECK_MS: u32 = 60_000;
 const RAISE_TIMER: usize = 19;
 const RAISE_DELAY_MS: u32 = 16;
 const PROCESS_WATCH_TIMER: usize = 20;
-const PROCESS_WATCH_FAST_MS: u32 = 350;
-const PROCESS_WATCH_SLOW_MS: u32 = 1_500;
+const PROCESS_WATCH_SLOW_MS: u32 = 5_000;
 const HOVER_LABEL_TIMER: usize = 21;
 const DRAG_POLL_MS: u32 = 16;
 
@@ -385,8 +384,21 @@ fn window_of(id: &str) -> Option<isize> {
 /// Work deferred until the app state is released. These calls may open a modal
 /// loop (a menu, shell error dialog, or recycle bin confirmation) that dispatches
 /// messages back to the dock.
+pub(crate) enum MenuBarLaunch {
+    QuickSettings,
+    Notifications,
+    Clock { target: Option<String> },
+    Power,
+    Network,
+    Search,
+    TaskView,
+    Bluetooth,
+    HiddenIcons { anchor: (i32, i32) },
+}
+
 pub(crate) enum Outside {
     Open(String),
+    MenuBar(MenuBarLaunch),
     OpenStart,
     Activate(Vec<isize>),
     Minimize(Vec<isize>),
@@ -669,6 +681,9 @@ pub(crate) struct App {
     tracker: WindowTracker,
     windows: Vec<TrackedWindow>,
     windowless_apps: Vec<String>,
+    process_watch: navalia_shell::tracker::ProcessExitWatch,
+    session_locked: bool,
+    last_foreground_handled: Option<(isize, Instant)>,
     /// Where each window was last seen on screen while not maximized, for
     /// the genie of snapped windows (see `tracker::rect_before_minimize`).
     last_rects: HashMap<isize, RECT>,
@@ -687,10 +702,9 @@ pub(crate) struct App {
     assets: HashMap<String, Asset>,
     /// Live runtime window icons (e.g. ThrottleStop red/green) keyed by app_id.
     live_icons: HashMap<String, (isize, navalia_shell::icons::IconImage)>,
-    /// Scale, theme and icon pixel size the cached assets were drawn for.
-    /// Scale, theme, icon size and dock edge the assets were drawn for
-    /// (labels point at their icon, so they depend on the edge).
-    assets_for: (f32, bool, u32, DockEdge),
+    /// Scale, theme, icon size, dock edge, and label visibility the cached
+    /// assets were drawn for (labels point at their icon, so they depend on the edge).
+    assets_for: (f32, bool, u32, DockEdge, bool),
     placeholder: Option<CompositionSurfaceBrush>,
     remove_label: Option<LabelBrush>,
     config: Config,
@@ -733,8 +747,6 @@ pub(crate) struct App {
     edge_watch: Option<EdgeWatch>,
     /// Screen point identifying the last display chosen by a bottom-edge dwell.
     dock_display: Option<POINT>,
-    /// Display names already looked up, by app id.
-    names: HashMap<String, String>,
     /// Windows whose system transitions are turned off (see `calm_windows`).
     calmed: Vec<isize>,
     /// Windows already minimized when the dock starts get no animation.
@@ -744,7 +756,12 @@ pub(crate) struct App {
     hovered: Option<usize>,
     hover_label_for: Option<usize>,
     hover_label_ready: bool,
+    tracking_leave: bool,
+    defer_render: bool,
+    render_dirty: bool,
     lift_scratch: Vec<f32>,
+    magnified_scratch: Magnified,
+    live_icon_checked: HashMap<isize, Instant>,
     /// A group's apps, unfolded above it after a click.
     group_view: Option<GroupView>,
     /// The group whose view a press on the dock closed: releasing on that

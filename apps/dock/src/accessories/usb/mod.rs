@@ -44,6 +44,7 @@ struct Request {
 }
 
 pub fn query_main() -> Result<()> {
+    navalia_shell::power::run_as_background_process();
     let mut input = String::new();
     std::io::stdin().take(4097).read_to_string(&mut input)?;
     ensure!(input.len() <= 4096, "USB request too large");

@@ -115,34 +115,31 @@ fn find_release_update(release: &Release, current_version: &str) -> Option<Avail
     })
 }
 
-fn build_client(timeout: Duration) -> Result<reqwest::blocking::Client, String> {
-    reqwest::blocking::Client::builder()
-        .https_only(true)
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() >= 5 || attempt.url().scheme() != "https" {
-                attempt.stop()
-            } else {
-                attempt.follow()
-            }
-        }))
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(timeout)
-        .user_agent(concat!("Navalia/", env!("CARGO_PKG_VERSION"), " (updater)"))
-        .build()
-        .map_err(|error| error.to_string())
+fn build_client(timeout: Duration) -> Result<navalia_shell::http::Client, String> {
+    Ok(navalia_shell::http::Client::new(concat!(
+        "Navalia/",
+        env!("CARGO_PKG_VERSION"),
+        " (updater)"
+    ))
+    .map_err(|error| error.to_string())?
+    .with_https_only(true)
+    .with_max_redirects(5)
+    .with_connect_timeout(Duration::from_secs(10))
+    .with_timeout(timeout))
 }
 
 pub fn check() -> Result<Option<AvailableUpdate>, String> {
     let client = build_client(Duration::from_secs(20))?;
     let response = client
-        .get(LATEST_RELEASE_URL)
-        .header("Accept", "application/vnd.github+json")
-        .send()
+        .get(
+            LATEST_RELEASE_URL,
+            &[("Accept", "application/vnd.github+json")],
+        )
         .map_err(|error| error.to_string())?;
-    if response.status() == reqwest::StatusCode::NOT_FOUND {
+    if response.status() == 404 {
         return Ok(None);
     }
-    if !response.status().is_success() {
+    if !response.is_success() {
         return Err(format!("update check failed ({})", response.status()));
     }
     let body = response.text().map_err(|error| error.to_string())?;
@@ -161,10 +158,9 @@ fn download_and_verify(
     }
     let client = build_client(Duration::from_secs(120))?;
     let sums_resp = client
-        .get(&update.sums_url)
-        .send()
+        .get(&update.sums_url, &[])
         .map_err(|error| error.to_string())?;
-    if !sums_resp.status().is_success() {
+    if !sums_resp.is_success() {
         return Err(format!(
             "could not fetch SHA256SUMS.txt ({})",
             sums_resp.status()
@@ -180,10 +176,9 @@ fn download_and_verify(
         .ok_or_else(|| format!("missing checksum for {}", update.installer_name))?;
 
     let mut resp = client
-        .get(&update.installer_url)
-        .send()
+        .get(&update.installer_url, &[])
         .map_err(|error| error.to_string())?;
-    if !resp.status().is_success() {
+    if !resp.is_success() {
         return Err(format!("installer download failed ({})", resp.status()));
     }
     let total = resp.content_length();

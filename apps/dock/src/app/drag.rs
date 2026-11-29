@@ -476,6 +476,7 @@ impl App {
         };
         let drag = self.drag.take();
         self.ghost = None;
+        self.tracking_leave = false;
         self.stop_drag_input();
         positioned?;
         let Some(drag) = drag else {
@@ -507,6 +508,7 @@ impl App {
         self.press = None;
         self.group_was_open = None;
         self.ghost = None;
+        self.tracking_leave = false;
         self.stop_drag_input();
         let Some(drag) = self.drag.take() else {
             return Ok(());

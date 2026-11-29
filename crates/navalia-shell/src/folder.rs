@@ -1,7 +1,7 @@
 //! A folder's contents as Explorer lists them, for the dock's folder menu,
 //! and the standard dialog to choose that folder.
 
-use std::{cmp::Ordering, fs, io, os::windows::fs::MetadataExt};
+use std::{fs, io, os::windows::fs::MetadataExt};
 
 use windows::{
     Win32::{
@@ -28,6 +28,7 @@ use crate::icons::{IconImage, icon_image};
 
 const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
 const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
 /// An item of a folder, as Explorer shows it.
 #[derive(Clone, Debug)]
@@ -41,42 +42,94 @@ pub struct FolderItem {
     pub icon: Option<IconImage>,
 }
 
+struct Candidate {
+    path: String,
+    fallback_name: String,
+    sort_key: HSTRING,
+    is_folder: bool,
+}
+
 /// The items of `folder`: folders first, then files, each in Explorer's
 /// order ("2" before "10"). Hidden and system items are left out, as in
 /// Explorer by default (`desktop.ini`).
 ///
 /// Requires COM to be initialized on the calling thread.
 pub fn list(folder: &str) -> io::Result<Vec<FolderItem>> {
-    let mut items: Vec<FolderItem> = fs::read_dir(folder)?
+    list_limited(folder, usize::MAX)
+}
+
+/// Like [`list`], but keeps at most `limit` sorted entries before querying
+/// shell display names and icons.
+///
+/// Requires COM to be initialized on the calling thread.
+pub fn list_limited(folder: &str, limit: usize) -> io::Result<Vec<FolderItem>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut candidates: Vec<Candidate> = fs::read_dir(folder)?
         .filter_map(Result::ok)
-        .filter(|entry| {
-            entry.metadata().is_ok_and(|meta| {
-                meta.file_attributes() & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) == 0
+        .filter_map(|entry| {
+            let meta = entry.metadata().ok()?;
+            let attrs = meta.file_attributes();
+            if attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) != 0 {
+                return None;
+            }
+            let path = entry.path();
+            // Follow junctions/symlinks via `fs::metadata` only when needed.
+            let is_folder = if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                fs::metadata(&path).is_ok_and(|target| target.is_dir())
+            } else {
+                meta.is_dir()
+            };
+            let fallback_name = entry.file_name().to_string_lossy().into_owned();
+            let sort_key = HSTRING::from(&fallback_name);
+            Some(Candidate {
+                path: path.to_string_lossy().into_owned(),
+                fallback_name,
+                sort_key,
+                is_folder,
             })
         })
-        .map(|entry| {
-            let path = entry.path();
-            // Through links too: a junction to a folder opens like one.
-            let is_folder = fs::metadata(&path).is_ok_and(|meta| meta.is_dir());
-            let path = path.to_string_lossy().into_owned();
-            let (name, icon) = shell_info(&path);
+        .collect();
+    candidates.sort_by(|a, b| {
+        b.is_folder.cmp(&a.is_folder).then_with(|| {
+            // SAFETY: Both `HSTRING` buffers live across the comparison.
+            unsafe { StrCmpLogicalW(&a.sort_key, &b.sort_key) }.cmp(&0)
+        })
+    });
+    candidates.truncate(limit);
+    let mut items: Vec<FolderItem> = candidates
+        .into_iter()
+        .map(|candidate| {
+            let (name, icon) = shell_info(&candidate.path);
+            let name = name.unwrap_or(candidate.fallback_name);
             FolderItem {
-                name: name.unwrap_or_else(|| entry.file_name().to_string_lossy().into_owned()),
-                path,
-                is_folder,
+                path: candidate.path,
+                name,
+                is_folder: candidate.is_folder,
                 icon,
             }
         })
         .collect();
-    items.sort_by(explorer_order);
+    if items.len() > 1 {
+        let keys: Vec<HSTRING> = items.iter().map(|item| HSTRING::from(&item.name)).collect();
+        let mut order: Vec<usize> = (0..items.len()).collect();
+        order.sort_by(|&a, &b| {
+            items[b].is_folder.cmp(&items[a].is_folder).then_with(|| {
+                // SAFETY: Both pre-encoded strings live for the comparison.
+                unsafe { StrCmpLogicalW(&keys[a], &keys[b]) }.cmp(&0)
+            })
+        });
+        let mut sorted = Vec::with_capacity(items.len());
+        let mut slots: Vec<Option<FolderItem>> = items.into_iter().map(Some).collect();
+        for index in order {
+            if let Some(item) = slots[index].take() {
+                sorted.push(item);
+            }
+        }
+        items = sorted;
+    }
     Ok(items)
-}
-
-fn explorer_order(a: &FolderItem, b: &FolderItem) -> Ordering {
-    b.is_folder.cmp(&a.is_folder).then_with(|| {
-        // SAFETY: Both strings live for the call.
-        unsafe { StrCmpLogicalW(&HSTRING::from(&a.name), &HSTRING::from(&b.name)) }.cmp(&0)
-    })
 }
 
 /// The display name and small icon the shell gives `path`.
@@ -240,6 +293,13 @@ mod tests {
             start_folder(r"D:\Racc", Pick::Folder).as_deref(),
             Some(r"D:\Racc")
         );
+    }
+
+    fn explorer_order(a: &FolderItem, b: &FolderItem) -> std::cmp::Ordering {
+        b.is_folder.cmp(&a.is_folder).then_with(|| {
+            // SAFETY: Both strings live for the call.
+            unsafe { StrCmpLogicalW(&HSTRING::from(&a.name), &HSTRING::from(&b.name)) }.cmp(&0)
+        })
     }
 
     #[test]

@@ -10,19 +10,15 @@ impl MenuBar {
             return Ok(());
         };
         let items: Vec<TrayIcon> = host.icons().into_iter().filter(TrayIcon::shown).collect();
-        if self.tray_items == items {
-            return Ok(());
-        }
         // Apps rewrite their tooltips often (a download's progress every
-        // second); the bar does not show them, so that needs no redraw.
-        let same_but_tips = self.tray_items.len() == items.len()
-            && self.tray_items.iter().zip(&items).all(|(old, new)| {
-                TrayIcon {
-                    tip: new.tip.clone(),
-                    ..old.clone()
-                } == *new
-            });
-        if same_but_tips {
+        // second); the bar does not show them, so update in place with no redraw.
+        if self.tray_items.len() == items.len()
+            && self
+                .tray_items
+                .iter()
+                .zip(&items)
+                .all(|(old, new)| old.same_visual(new))
+        {
             self.tray_items = items;
             return Ok(());
         }
@@ -127,7 +123,15 @@ impl MenuBar {
     }
 
     pub fn tick(&mut self, gfx: &Gfx) -> Result<()> {
-        self.update_status();
+        if self.session_locked {
+            return Ok(());
+        }
+        self.status.bluetooth_on = self
+            .bluetooth
+            .as_ref()
+            .is_some_and(bluetooth::Monitor::is_on);
+        self.status.network = status::network();
+        self.status.volume = self.audio.as_mut().and_then(AudioWatch::volume);
         self.watch_network();
         let audio_changed = self
             .audio
@@ -141,6 +145,10 @@ impl MenuBar {
             self.restart_accessories(gfx)?;
         }
         self.schedule_next_minute();
+        if !self.shown() && self.hide_until.is_none() && self.look.is_some() {
+            self.dirty = true;
+            return Ok(());
+        }
         self.refresh(gfx)
     }
 
@@ -215,18 +223,33 @@ impl MenuBar {
     }
 
     /// One wake-up per minute, aligned to the minute, instead of polling.
-    pub(super) fn schedule_next_minute(&self) {
+    pub(super) fn schedule_next_minute(&mut self) {
         // SAFETY: Read-only query, then a timer on our own window (setting an
         // existing timer id replaces it).
         unsafe {
+            if !self.shown() && self.look.is_some() {
+                self.kill_clock_timer();
+                self.dirty = true;
+                return;
+            }
             let now: SYSTEMTIME = GetLocalTime();
             let elapsed = u32::from(now.wSecond) * 1000 + u32::from(now.wMilliseconds);
-            SetTimer(
+            self.clock_timer = SetTimer(
                 Some(self.hwnd),
                 CLOCK_TIMER,
                 60_000 - elapsed.min(59_900) + 50,
                 None,
-            );
+            ) != 0;
+        }
+    }
+
+    pub(super) fn kill_clock_timer(&mut self) {
+        if self.clock_timer {
+            // SAFETY: Timer belongs to this live window on the UI thread.
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), CLOCK_TIMER);
+            }
+            self.clock_timer = false;
         }
     }
 
@@ -235,11 +258,29 @@ impl MenuBar {
         Ok(())
     }
 
+    pub fn defer_if_hidden(&mut self) -> bool {
+        if self.batch_updates
+            || ((self.defer_hidden_builds || self.session_locked)
+                && self.look.is_some()
+                && !self.shown()
+                && self.hide_until.is_none())
+        {
+            self.dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Redraws the bar if anything it shows has changed.
     pub fn refresh(&mut self, gfx: &Gfx) -> Result<()> {
+        if self.defer_if_hidden() {
+            return Ok(());
+        }
         let Some(monitor) = system::primary_monitor() else {
             return Ok(());
         };
+        self.dirty = false;
         let active_providers = self.target_providers();
         let track = self.media.as_ref().and_then(media::Watch::snapshot);
         self.panel = available_panel(
@@ -252,8 +293,7 @@ impl MenuBar {
             if let Some(usage) = &mut self.usage {
                 usage.mark_inactive();
             }
-        } else if self.visible
-            && (!self.auto_hide || self.revealed)
+        } else if self.shown()
             && let Some(usage) = &mut self.usage
         {
             usage.refresh(active_providers, false);
@@ -276,7 +316,6 @@ impl MenuBar {
             material: appearance.material,
             light: appearance.light,
             glass: appearance.glass,
-            app_name: self.app_name.clone(),
             clock: system::clock_text(),
             input: system::input_language(),
             battery: system::battery(),
@@ -351,10 +390,60 @@ impl MenuBar {
         unsafe {
             SetTimer(Some(self.hwnd), MONITOR_TIMER, MONITOR_EVERY_MS, None);
         }
+        let next = self.monitor_lines();
+        if self.look.as_ref().is_some_and(|look| look.monitor == next) {
+            return Ok(());
+        }
+        if self.shown()
+            && !self.batch_updates
+            && let (Some(slot), Some(lines)) = (&mut self.monitor_slot, &next)
+        {
+            let ink = if slot.dark_ink { Ink::Dark } else { Ink::Light };
+            let px = |logical: f32| (logical * slot.scale).round();
+            let brushes = [
+                gfx.text_brush_sized(&lines[0], slot.scale, MONITOR_FONT, false, ink)?,
+                gfx.text_brush_sized(&lines[1], slot.scale, MONITOR_FONT, false, ink)?,
+                gfx.text_brush_sized(&lines[2], slot.scale, MONITOR_FONT, false, ink)?,
+                gfx.text_brush_sized(&lines[3], slot.scale, MONITOR_FONT, false, ink)?,
+            ];
+            let w0 = brushes[0].width.max(brushes[1].width);
+            let w1 = brushes[2].width.max(brushes[3].width);
+            if w0 <= slot.max_widths[0] && w1 <= slot.max_widths[1] {
+                let mut left = slot.right;
+                for column in [1, 0] {
+                    left -= slot.max_widths[column];
+                    for (row, brush) in brushes[column * 2..column * 2 + 2].iter().enumerate() {
+                        let top = if row == 0 {
+                            slot.bar_y + slot.height / 2.0 - brush.height + px(MONITOR_TUCK)
+                        } else {
+                            slot.bar_y + slot.height / 2.0 - px(MONITOR_TUCK)
+                        };
+                        let visual = &slot.visuals[column * 2 + row];
+                        visual.SetSize(Vector2 {
+                            X: brush.width,
+                            Y: brush.height,
+                        })?;
+                        visual.SetOffset(Vector3 {
+                            X: left.round(),
+                            Y: top.round(),
+                            Z: 0.0,
+                        })?;
+                        visual.SetBrush(&brush.brush)?;
+                    }
+                    if column == 1 {
+                        left -= px(MONITOR_COLUMN_GAP);
+                    }
+                }
+                if let Some(look) = &mut self.look {
+                    look.monitor = next;
+                }
+                return Ok(());
+            }
+        }
         let Some(mut look) = self.look.clone() else {
             return self.refresh(gfx);
         };
-        look.monitor = self.monitor_lines();
+        look.monitor = next;
         self.apply_look(gfx, look)
     }
 
@@ -419,6 +508,10 @@ impl MenuBar {
     }
 
     pub(super) fn apply_look(&mut self, gfx: &Gfx, mut look: Look) -> Result<()> {
+        if self.defer_if_hidden() {
+            return Ok(());
+        }
+        self.dirty = false;
         look.active_providers = look
             .usage
             .visible_providers(look.active_providers, look.usage_only_running);
@@ -442,6 +535,34 @@ impl MenuBar {
         }
         if self.look.as_ref() == Some(&look) {
             return Ok(());
+        }
+        let clock_only = self.look.as_ref().is_some_and(|old| {
+            old.clock != look.clock && {
+                let mut probe = look.clock.clone();
+                std::mem::swap(&mut probe, &mut look.clock);
+                let eq = *old == look;
+                std::mem::swap(&mut probe, &mut look.clock);
+                eq
+            }
+        });
+        if clock_only && let Some(slot) = &mut self.clock_slot {
+            let ink = if slot.dark_ink { Ink::Dark } else { Ink::Light };
+            let next_clock = gfx.text_brush(&look.clock, slot.scale, false, ink)?;
+            if (next_clock.width - slot.width).abs() <= 0.5 {
+                slot.visual.SetSize(Vector2 {
+                    X: next_clock.width,
+                    Y: next_clock.height,
+                })?;
+                slot.visual.SetOffset(Vector3 {
+                    X: (slot.right - next_clock.width).round(),
+                    Y: (slot.bar_y + (slot.height - next_clock.height) / 2.0).round(),
+                    Z: 0.0,
+                })?;
+                slot.visual.SetBrush(&next_clock.brush)?;
+                slot.width = next_clock.width;
+                self.look = Some(look);
+                return Ok(());
+            }
         }
         let moment = self
             .look

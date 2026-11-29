@@ -1,4 +1,4 @@
-import { useId, type ReactNode } from "react";
+import { useEffect, useId, useState, type ReactNode } from "react";
 
 interface CardProps {
   /** Heading above the group, as macOS System Settings labels its groups. */
@@ -44,14 +44,28 @@ interface SubRowProps extends Omit<RowProps, "icon"> {
 
 /**
  * An option that only makes sense while the row above it is on. It stays
- * mounted so it can fold open and shut, and is `inert` while folded so the
- * keyboard and screen readers skip it.
+ * mounted only while open or closing so hidden previews and backdrops cost zero layout.
  */
 export function SubRow({ open, ...row }: SubRowProps) {
+  const [rendered, setRendered] = useState(open);
+  useEffect(() => {
+    if (open) {
+      setRendered(true);
+    } else if (typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
+      setRendered(false);
+    }
+  }, [open]);
   return (
-    <div className="row-sub" data-open={open} inert={!open}>
+    <div
+      className="row-sub"
+      data-open={open}
+      inert={!open}
+      onTransitionEnd={(event) => {
+        if (event.target === event.currentTarget && !open) setRendered(false);
+      }}
+    >
       <div className="row-sub-clip">
-        <Row {...row} />
+        {rendered ? <Row {...row} /> : null}
       </div>
     </div>
   );
@@ -91,9 +105,11 @@ interface SliderProps {
   unit?: string;
   disabled?: boolean;
   onChange: (value: number) => void;
+  onDragStart?: () => void;
+  onCommit?: () => void;
 }
 
-export function Slider({ value, min, max, label, unit = "px", disabled, onChange }: SliderProps) {
+export function Slider({ value, min, max, label, unit = "px", disabled, onChange, onDragStart, onCommit }: SliderProps) {
   const filled = ((value - min) / (max - min)) * 100;
   return (
     <div className="slider">
@@ -106,6 +122,10 @@ export function Slider({ value, min, max, label, unit = "px", disabled, onChange
         aria-valuetext={`${value} ${unit}`}
         disabled={disabled}
         style={{ "--filled": `${filled}%` } as React.CSSProperties}
+        onPointerDown={onDragStart}
+        onPointerUp={onCommit}
+        onPointerCancel={onCommit}
+        onBlur={onCommit}
         onChange={(event) => onChange(Number(event.target.value))}
       />
       <output className="slider-value" aria-hidden="true">{value} {unit}</output>

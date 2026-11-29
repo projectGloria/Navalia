@@ -335,11 +335,20 @@ impl MenuBar {
             self.hide_until = None;
             self.exit_animation = None;
         }
-        let on_screen = self.visible && (!hidden || self.hide_until.is_some());
+        let on_screen =
+            !self.session_locked && self.visible && (!hidden || self.hide_until.is_some());
+        let effective_shown = !self.session_locked && self.visible && !hidden;
         if let Some(monitor) = &self.accessories {
-            monitor.set_visible(on_screen && !hidden);
+            monitor.set_visible(effective_shown);
         }
-        self.sync_monitor(self.visible && !hidden);
+        self.sync_monitor(effective_shown);
+        if effective_shown {
+            if !self.clock_timer {
+                self.schedule_next_minute();
+            }
+        } else {
+            self.kill_clock_timer();
+        }
         if !on_screen {
             // Keep the hidden tree transparent. Restoring opacity here races
             // HWND hiding and flashes its last opaque frame on the next show.

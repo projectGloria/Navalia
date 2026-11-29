@@ -346,13 +346,14 @@ pub fn link_target(link: &Path) -> Option<String> {
 /// Requires COM to be initialized on the calling thread.
 #[must_use]
 pub fn shortcut_id(link: &Path) -> Option<String> {
-    let (target, arguments) = read_link(link)?;
-    let target = target.filter(|target| Path::new(target).exists())?;
+    let details = read_link_details(link)?;
+    let target = details.target.filter(|target| Path::new(target).exists())?;
     // A web app's shortcut opens a launcher (`msedge_proxy.exe`), but the
     // app's windows carry its own identity: pinned by it, they gather under
     // the pin, as on the taskbar.
-    if let Some(app) = link_app_id(link)
-        .filter(|app| arguments.contains("--app-id=") || is_separate_app(app, &target))
+    if let Some(app) = details
+        .app_id
+        .filter(|app| details.arguments.contains("--app-id=") || is_separate_app(app, &target))
         .filter(|app| app_exists(&format!("{APPS_FOLDER}{app}")))
     {
         return Some(format!("{APPS_FOLDER}{app}"));
@@ -380,6 +381,16 @@ pub fn shortcut_target(link: &Path) -> Option<String> {
 /// Requires COM to be initialized on the calling thread.
 #[must_use]
 pub fn is_separate_app(app_id: &str, program: &str) -> bool {
+    static TARGETS: std::sync::Mutex<Option<std::collections::HashMap<String, Option<String>>>> =
+        std::sync::Mutex::new(None);
+    if let Ok(guard) = TARGETS.lock()
+        && let Some(map) = guard.as_ref()
+        && let Some(cached) = map.get(app_id)
+    {
+        return cached
+            .as_deref()
+            .is_none_or(|target| target != normalize_id(program));
+    }
     // SAFETY: Only resolves the app's shell item and reads one property.
     let target = unsafe {
         let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem2>(
@@ -391,8 +402,19 @@ pub fn is_separate_app(app_id: &str, program: &str) -> bool {
         item.GetString(&PKEY_Link_TargetParsingPath)
             .ok()
             .and_then(|target| take_string(target))
+            .map(|target| normalize_id(&target))
     };
-    target.is_none_or(|target| normalize_id(&target) != normalize_id(program))
+    let result = target
+        .as_deref()
+        .is_none_or(|target| target != normalize_id(program));
+    if let Ok(mut guard) = TARGETS.lock() {
+        let map = guard.get_or_insert_with(std::collections::HashMap::new);
+        if map.len() >= 256 {
+            map.clear();
+        }
+        map.insert(app_id.to_owned(), target);
+    }
+    result
 }
 
 /// The identity a shortcut gives the app it opens (`AppUserModelID`), when
@@ -443,6 +465,107 @@ unsafe fn take_string(text: PWSTR) -> Option<String> {
     }
 }
 
+#[derive(PartialEq, Eq)]
+struct FolderStamp {
+    modified: Option<std::time::SystemTime>,
+    entries: Vec<(std::ffi::OsString, Option<std::time::SystemTime>, u64)>,
+}
+
+struct IndexedShortcut {
+    path: String,
+    norm_target: Option<String>,
+    has_arguments: bool,
+    app_id: Option<String>,
+    from_taskbar: bool,
+}
+
+struct ShortcutIndex {
+    kept_stamp: Option<FolderStamp>,
+    taskbar_stamp: Option<FolderStamp>,
+    items: Vec<IndexedShortcut>,
+}
+
+static SHORTCUT_INDEX: std::sync::Mutex<Option<ShortcutIndex>> = std::sync::Mutex::new(None);
+
+fn invalidate_shortcut_index() {
+    if let Ok(mut guard) = SHORTCUT_INDEX.lock() {
+        *guard = None;
+    }
+}
+
+fn folder_stamp(folder: &Option<PathBuf>) -> Option<FolderStamp> {
+    let folder = folder.as_ref()?;
+    let modified = fs::metadata(folder).and_then(|meta| meta.modified()).ok();
+    let Ok(read) = fs::read_dir(folder) else {
+        return None;
+    };
+    let mut entries = Vec::new();
+    for entry in read.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !crate::tracker::is_shortcut(&name_str) {
+            continue;
+        }
+        let (mtime, len) = entry
+            .metadata()
+            .map_or((None, 0), |meta| (meta.modified().ok(), meta.len()));
+        entries.push((name, mtime, len));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    Some(FolderStamp { modified, entries })
+}
+
+fn index_folder(folder: Option<&Path>, from_taskbar: bool, out: &mut Vec<IndexedShortcut>) {
+    let Some(folder) = folder else { return };
+    let Ok(read) = fs::read_dir(folder) else {
+        return;
+    };
+    for entry in read.flatten() {
+        let link = entry.path();
+        let path_str = link.to_string_lossy();
+        if !crate::tracker::is_shortcut(&path_str) {
+            continue;
+        }
+        if let Some(details) = read_link_details(&link) {
+            out.push(IndexedShortcut {
+                path: path_str.into_owned(),
+                norm_target: details.target.as_deref().map(normalize_id),
+                has_arguments: !details.arguments.is_empty(),
+                app_id: details.app_id,
+                from_taskbar,
+            });
+        }
+    }
+}
+
+fn with_shortcut_index<R>(f: impl FnOnce(&[IndexedShortcut]) -> R) -> R {
+    let kept = kept_folder();
+    let taskbar = taskbar_folder();
+    let kept_stamp = folder_stamp(&kept);
+    let taskbar_stamp = folder_stamp(&taskbar);
+
+    if let Ok(guard) = SHORTCUT_INDEX.lock()
+        && let Some(cached) = guard.as_ref()
+        && cached.kept_stamp == kept_stamp
+        && cached.taskbar_stamp == taskbar_stamp
+    {
+        return f(&cached.items);
+    }
+
+    let mut items = Vec::new();
+    index_folder(kept.as_deref(), false, &mut items);
+    index_folder(taskbar.as_deref(), true, &mut items);
+    let result = f(&items);
+    if let Ok(mut guard) = SHORTCUT_INDEX.lock() {
+        *guard = Some(ShortcutIndex {
+            kept_stamp,
+            taskbar_stamp,
+            items,
+        });
+    }
+    result
+}
+
 /// The shortcut to open `id` with, when one carries more than the program:
 /// `wscript.exe "script.vbs"`, a browser profile, a web app. Searched among
 /// the shortcuts Navalia keeps and those pinned to the Windows taskbar, only
@@ -454,19 +577,12 @@ pub fn launch_target(id: &str) -> Option<String> {
     if crate::tracker::is_shortcut(id) || id.starts_with("shell:") {
         return None;
     }
-    [kept_folder(), taskbar_folder()]
-        .into_iter()
-        .flatten()
-        .filter_map(|folder| fs::read_dir(folder).ok())
-        .flatten()
-        .filter_map(|entry| Some(entry.ok()?.path()))
-        .filter(|link| crate::tracker::is_shortcut(&link.to_string_lossy()))
-        .find(|link| {
-            read_link(link).is_some_and(|(target, arguments)| {
-                !arguments.is_empty() && target.is_some_and(|target| normalize_id(&target) == id)
-            })
-        })
-        .map(|link| link.to_string_lossy().into_owned())
+    with_shortcut_index(|items| {
+        items
+            .iter()
+            .find(|item| item.has_arguments && item.norm_target.as_deref() == Some(id))
+            .map(|item| item.path.clone())
+    })
 }
 
 /// Any shortcut, kept by Navalia or pinned to the Windows taskbar, that opens
@@ -479,19 +595,12 @@ pub fn shortcut_for_program(id: &str) -> Option<String> {
     if crate::tracker::is_shortcut(id) || id.starts_with("shell:") {
         return None;
     }
-    [kept_folder(), taskbar_folder()]
-        .into_iter()
-        .flatten()
-        .filter_map(|folder| fs::read_dir(folder).ok())
-        .flatten()
-        .filter_map(|entry| Some(entry.ok()?.path()))
-        .filter(|link| crate::tracker::is_shortcut(&link.to_string_lossy()))
-        .find(|link| {
-            read_link(link)
-                .and_then(|(target, _)| target)
-                .is_some_and(|target| normalize_id(&target) == id)
-        })
-        .map(|link| link.to_string_lossy().into_owned())
+    with_shortcut_index(|items| {
+        items
+            .iter()
+            .find(|item| item.norm_target.as_deref() == Some(id))
+            .map(|item| item.path.clone())
+    })
 }
 
 /// The shortcut Navalia keeps for the program `id` (see [`keep_shortcut`]),
@@ -506,22 +615,23 @@ pub fn kept_shortcut_for(id: &str) -> Option<String> {
     if crate::tracker::is_shortcut(id) {
         return None;
     }
-    let folders = if id.starts_with(APPS_FOLDER) {
-        [kept_folder(), taskbar_folder()]
-    } else if id.starts_with("shell:") {
+    if let Some(app_id) = id.strip_prefix(APPS_FOLDER) {
+        return with_shortcut_index(|items| {
+            items
+                .iter()
+                .find(|item| item.app_id.as_deref() == Some(app_id))
+                .map(|item| item.path.clone())
+        });
+    }
+    if id.starts_with("shell:") {
         return None;
-    } else {
-        [kept_folder(), None]
-    };
-    folders
-        .into_iter()
-        .flatten()
-        .filter_map(|folder| fs::read_dir(folder).ok())
-        .flatten()
-        .filter_map(|entry| Some(entry.ok()?.path()))
-        .filter(|link| crate::tracker::is_shortcut(&link.to_string_lossy()))
-        .find(|link| opens(link, id))
-        .map(|link| link.to_string_lossy().into_owned())
+    }
+    with_shortcut_index(|items| {
+        items
+            .iter()
+            .find(|item| !item.from_taskbar && item.norm_target.as_deref() == Some(id))
+            .map(|item| item.path.clone())
+    })
 }
 
 /// The folder where Navalia keeps its own copy of shortcuts pinned from
@@ -545,10 +655,21 @@ fn taskbar_folder() -> Option<PathBuf> {
 /// program, as on the taskbar: the newest replaces the older one.
 #[must_use]
 pub fn keep_shortcut(link: &Path) -> Option<String> {
-    let id = shortcut_id(link)?;
-    let (_, arguments) = read_link(link)?;
+    let details = read_link_details(link)?;
+    let target = details.target.filter(|target| Path::new(target).exists())?;
+    let id = if let Some(app) = details
+        .app_id
+        .filter(|app| details.arguments.contains("--app-id=") || is_separate_app(app, &target))
+        .filter(|app| app_exists(&format!("{APPS_FOLDER}{app}")))
+    {
+        format!("{APPS_FOLDER}{app}")
+    } else if is_program(&target) {
+        normalize_id(&target)
+    } else {
+        normalize_id(&link.to_string_lossy())
+    };
     let is_link = crate::tracker::is_shortcut(&id);
-    if !is_link && arguments.is_empty() {
+    if !is_link && details.arguments.is_empty() {
         return Some(id);
     }
     let folder = kept_folder()?;
@@ -576,7 +697,10 @@ pub fn keep_shortcut(link: &Path) -> Option<String> {
         match fs::read(&kept) {
             Ok(existing) if existing == contents => {}
             Ok(_) => continue,
-            Err(_) => fs::write(&kept, &contents).ok()?,
+            Err(_) => {
+                fs::write(&kept, &contents).ok()?;
+                invalidate_shortcut_index();
+            }
         }
         return Some(if is_link {
             normalize_id(&kept.to_string_lossy())
@@ -601,19 +725,24 @@ pub fn forget_shortcut(id: &str) {
         if path
             .parent()
             .is_some_and(|parent| same_path(parent, &folder))
+            && fs::remove_file(path).is_ok()
         {
-            let _ = fs::remove_file(path);
+            invalidate_shortcut_index();
         }
         return;
     }
+    let mut removed = false;
     for link in fs::read_dir(&folder)
         .into_iter()
         .flatten()
         .filter_map(|entry| Some(entry.ok()?.path()))
     {
-        if opens(&link, id) {
-            let _ = fs::remove_file(link);
+        if opens(&link, id) && fs::remove_file(link).is_ok() {
+            removed = true;
         }
+    }
+    if removed {
+        invalidate_shortcut_index();
     }
 }
 
@@ -621,10 +750,16 @@ fn same_path(a: &Path, b: &Path) -> bool {
     a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
 }
 
-/// The program a shortcut opens (`None` when it points at no file, such as
-/// a Control Panel item) and its arguments.
-fn read_link(link: &Path) -> Option<(Option<String>, String)> {
-    // SAFETY: COM calls use buffers and strings that remain alive for the duration of each call.
+struct LinkDetails {
+    target: Option<String>,
+    arguments: String,
+    app_id: Option<String>,
+}
+
+/// Reads a shortcut's target path, arguments, and optional `AppUserModelID`
+/// using a single `IShellLinkW` load and stack UTF-16 buffers.
+fn read_link_details(link: &Path) -> Option<LinkDetails> {
+    // SAFETY: COM calls use stack buffers and strings that live through each call.
     unsafe {
         let shell_link: IShellLinkW =
             CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
@@ -634,22 +769,41 @@ fn read_link(link: &Path) -> Option<(Option<String>, String)> {
             .Load(&HSTRING::from(link.as_os_str()), STGM_READ)
             .ok()?;
         let text = |buffer: &[u16]| {
-            let len = buffer.iter().position(|&unit| unit == 0).unwrap_or(0);
+            let len = buffer
+                .iter()
+                .position(|&unit| unit == 0)
+                .unwrap_or(buffer.len());
             String::from_utf16_lossy(&buffer[..len])
         };
-        let mut path = vec![0u16; 32_768];
+        let mut path = [0u16; 1024];
         let target = shell_link
             .GetPath(&mut path, std::ptr::null_mut(), 0)
             .ok()
             .map(|()| text(&path))
             .filter(|target| !target.is_empty());
-        // Up to 32 767 characters, the longest command line Windows takes.
-        let mut arguments = vec![0u16; 32_768];
+        let mut arguments = [0u16; 1024];
         let arguments = shell_link
             .GetArguments(&mut arguments)
             .map_or_else(|_| String::new(), |()| text(&arguments));
-        Some((target, arguments.trim().to_owned()))
+        let app_id = shell_link
+            .cast::<IPropertyStore>()
+            .ok()
+            .and_then(|store| store.GetValue(&PKEY_AppUserModel_ID).ok())
+            .map(|value| value.to_string())
+            .filter(|app_id| !app_id.is_empty());
+        Some(LinkDetails {
+            target,
+            arguments: arguments.trim().to_owned(),
+            app_id,
+        })
     }
+}
+
+/// The program a shortcut opens (`None` when it points at no file, such as
+/// a Control Panel item) and its arguments.
+fn read_link(link: &Path) -> Option<(Option<String>, String)> {
+    let details = read_link_details(link)?;
+    Some((details.target, details.arguments))
 }
 
 #[cfg(test)]

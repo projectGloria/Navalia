@@ -460,6 +460,7 @@ pub const BADGE_INSIDE: f32 = 0.85;
 pub(crate) struct AttentionBadge {
     pub(crate) visual: ShapeVisual,
     visible: bool,
+    last_place: Option<(f32, f32, f32, f32, f32)>,
 }
 
 impl AttentionBadge {
@@ -487,6 +488,7 @@ impl AttentionBadge {
         Ok(Self {
             visual,
             visible: false,
+            last_place: None,
         })
     }
 
@@ -498,16 +500,26 @@ impl AttentionBadge {
         Ok(())
     }
 
-    pub(crate) fn place(&self, icon: Rect, scale: f32, opacity: f32, snap: bool) -> Result<()> {
+    pub(crate) fn place(&mut self, icon: Rect, scale: f32, opacity: f32, snap: bool) -> Result<()> {
         if !self.visible {
             return Ok(());
         }
         let rect = attention_rect(icon, scale);
         let fit = |value: f32| if snap { value.round() } else { value };
-        self.visual
-            .SetScale(Vector3::new(fit(rect.width), fit(rect.height), 1.0))?;
-        self.visual.SetOffset(v3(fit(rect.x), fit(rect.y)))?;
+        let key = (
+            fit(rect.x),
+            fit(rect.y),
+            fit(rect.width),
+            fit(rect.height),
+            opacity,
+        );
+        if self.last_place == Some(key) {
+            return Ok(());
+        }
+        self.visual.SetScale(Vector3::new(key.2, key.3, 1.0))?;
+        self.visual.SetOffset(v3(key.0, key.1))?;
         self.visual.SetOpacity(opacity)?;
+        self.last_place = Some(key);
         Ok(())
     }
 }
@@ -818,6 +830,15 @@ impl Label {
     }
 }
 
+#[derive(Default)]
+struct SlotCache {
+    slot: Option<(f32, f32, f32, f32, f32)>,
+    badge: Option<(f32, f32, f32)>,
+    overlay: Option<(f32, f32, f32, f32, f32)>,
+    indicator: Option<(bool, f32, f32)>,
+    label_pos: Option<(f32, f32)>,
+}
+
 pub struct Scene {
     pub root: ContainerVisual,
     frame: DockFrame,
@@ -843,6 +864,13 @@ pub struct Scene {
     indicators: Vec<Option<ShapeVisual>>,
     labels: Vec<Option<Label>>,
     remove_label: Option<Label>,
+    slot_cache: Vec<SlotCache>,
+    last_slide: Option<(f32, f32)>,
+    merge_visible: bool,
+    last_merge: Option<(f32, f32, f32, f32)>,
+    shown_label: Option<usize>,
+    remove_label_visible: bool,
+    remove_label_pos: Option<(f32, f32)>,
 }
 
 impl Scene {
@@ -983,7 +1011,30 @@ impl Scene {
             indicators,
             labels,
             remove_label,
+            slot_cache: (0..layout.slots.len())
+                .map(|_| SlotCache::default())
+                .collect(),
+            last_slide: None,
+            merge_visible: false,
+            last_merge: None,
+            shown_label: None,
+            remove_label_visible: false,
+            remove_label_pos: None,
         })
+    }
+
+    /// Swaps a single slot's icon brush without rebuilding the visual tree.
+    pub fn set_slot_icon(
+        &mut self,
+        index: usize,
+        brush: Option<&CompositionSurfaceBrush>,
+    ) -> Result<()> {
+        if let Some(visual) = self.slots.get(index)
+            && let Some(brush) = brush
+        {
+            visual.SetBrush(brush)?;
+        }
+        Ok(())
     }
 
     /// Changes only badge visuals: notifications never rebuild the layout or
@@ -995,7 +1046,7 @@ impl Scene {
         gfx: &Gfx,
         images: impl Iterator<Item = Option<Rc<IconImage>>>,
     ) -> Result<()> {
-        for (slot, image) in self.overlays.iter_mut().zip(images) {
+        for (index, (slot, image)) in self.overlays.iter_mut().zip(images).enumerate() {
             let same = match (slot.as_ref(), image.as_ref()) {
                 (Some((old, _)), Some(new)) => Rc::ptr_eq(old, new),
                 (None, None) => true,
@@ -1006,6 +1057,9 @@ impl Scene {
             }
             if let Some((_, visual)) = slot.take() {
                 self.content.Children()?.Remove(&visual)?;
+            }
+            if let Some(cache) = self.slot_cache.get_mut(index) {
+                cache.overlay = None;
             }
             if let Some(image) = image {
                 let c = &gfx.compositor;
@@ -1037,7 +1091,7 @@ impl Scene {
     /// - `lifts`: how far each slot rises above its resting position (bounce).
     /// - `snap`: whether to align to pixels. Used at rest for sharpness; fractional
     ///   positions are retained during movement for smooth animation.
-    pub fn apply(&self, frame: &Frame<'_>) -> Result<()> {
+    pub fn apply(&mut self, frame: &Frame<'_>) -> Result<()> {
         let Frame {
             state,
             hovered,
@@ -1048,17 +1102,36 @@ impl Scene {
             snap,
         } = *frame;
         let fit = |value: f32| if snap { value.round() } else { value };
-        let place = |rect: Rect| self.frame.rect(rect);
         let (slide_x, slide_y) = self.frame.outward(slide);
-        self.root.SetOffset(v3(slide_x, slide_y))?;
+        if self.last_slide != Some((slide_x, slide_y)) {
+            self.root.SetOffset(v3(slide_x, slide_y))?;
+            self.last_slide = Some((slide_x, slide_y));
+        }
         self.raise(drag.map(|drag| drag.index))?;
-        self.place_merge(target.and_then(|index| {
+        let merge_target = target.and_then(|index| {
             Some((
                 *state.rects.get(index)?,
                 lifts.get(index).copied().unwrap_or(0.0),
             ))
-        }))?;
+        });
+        self.place_merge(merge_target)?;
 
+        let next_shown = hovered.filter(|_| drag.is_none());
+        if self.shown_label != next_shown {
+            if let Some(prev) = self.shown_label
+                && let Some(Some(label)) = self.labels.get(prev)
+            {
+                label.visual.SetIsVisible(false)?;
+            }
+            if let Some(curr) = next_shown
+                && let Some(Some(label)) = self.labels.get(curr)
+            {
+                label.visual.SetIsVisible(true)?;
+            }
+            self.shown_label = next_shown;
+        }
+
+        let mut removing_label_rect = None;
         for (index, rect) in state.rects.iter().enumerate() {
             let Rect {
                 x,
@@ -1072,7 +1145,7 @@ impl Scene {
                 None => (x, y - lifts.get(index).copied().unwrap_or(0.0)),
             };
             // In dock coordinates up to here; from here on, in the window.
-            let dot = place(Rect {
+            let dot = self.frame.rect(Rect {
                 x: x + (width - self.indicator_size) / 2.0,
                 y: self.indicator_y,
                 width: self.indicator_size,
@@ -1083,30 +1156,61 @@ impl Scene {
                 y,
                 width,
                 height,
-            } = place(Rect {
+            } = self.frame.rect(Rect {
                 x,
                 y,
                 width,
                 height,
             });
+            let opacity = match dragged {
+                Some(drag) if drag.removing => 0.55,
+                Some(drag) if drag.ghost => 0.35,
+                _ => 1.0,
+            };
+            let Some(cache) = self.slot_cache.get_mut(index) else {
+                continue;
+            };
 
             if let Some(visual) = self.slots.get(index) {
-                visual.SetOffset(v3(fit(x), fit(y)))?;
-                visual.SetSize(v2(fit(width), fit(height)))?;
-                let opacity = match dragged {
-                    Some(drag) if drag.removing => 0.55,
-                    Some(drag) if drag.ghost => 0.35,
-                    _ => 1.0,
-                };
-                visual.SetOpacity(opacity)?;
+                let next = (fit(x), fit(y), fit(width), fit(height), opacity);
+                if cache.slot != Some(next) {
+                    if cache
+                        .slot
+                        .is_none_or(|prev| prev.0 != next.0 || prev.1 != next.1)
+                    {
+                        visual.SetOffset(v3(next.0, next.1))?;
+                    }
+                    if cache
+                        .slot
+                        .is_none_or(|prev| prev.2 != next.2 || prev.3 != next.3)
+                    {
+                        visual.SetSize(v2(next.2, next.3))?;
+                    }
+                    if cache.slot.is_none_or(|prev| prev.4 != next.4) {
+                        visual.SetOpacity(opacity)?;
+                    }
+                    cache.slot = Some(next);
+                }
             }
             if let Some(Some(badge)) = self.badges.get(index) {
-                let side = width * BADGE_SIZE;
-                badge.SetSize(v2(fit(side), fit(side)))?;
-                badge.SetOffset(v3(
-                    fit(x + width - side * BADGE_INSIDE),
-                    fit(y + height - side * BADGE_INSIDE),
-                ))?;
+                let side = fit(width * BADGE_SIZE);
+                let next = (
+                    fit(x + width - width * BADGE_SIZE * BADGE_INSIDE),
+                    fit(y + height - width * BADGE_SIZE * BADGE_INSIDE),
+                    side,
+                );
+                if cache.badge != Some(next) {
+                    if cache.badge.is_none_or(|prev| prev.2 != next.2) {
+                        badge.SetSize(v2(next.2, next.2))?;
+                    }
+                    if cache
+                        .badge
+                        .is_none_or(|prev| prev.0 != next.0 || prev.1 != next.1)
+                    {
+                        badge.SetOffset(v3(next.0, next.1))?;
+                    }
+                    cache.badge = Some(next);
+                }
             }
             if let Some(Some((_, overlay))) = self.overlays.get(index) {
                 let badge = overlay_rect(Rect {
@@ -1115,17 +1219,33 @@ impl Scene {
                     width,
                     height,
                 });
-                overlay.SetSize(v2(fit(badge.width), fit(badge.height)))?;
-                overlay.SetOffset(v3(fit(badge.x), fit(badge.y)))?;
-                overlay.SetOpacity(if dragged.is_some_and(|drag| drag.ghost) {
-                    0.35
-                } else if dragged.is_some_and(|drag| drag.removing) {
-                    0.55
-                } else {
-                    1.0
-                })?;
+                let next = (
+                    fit(badge.x),
+                    fit(badge.y),
+                    fit(badge.width),
+                    fit(badge.height),
+                    opacity,
+                );
+                if cache.overlay != Some(next) {
+                    if cache
+                        .overlay
+                        .is_none_or(|prev| prev.2 != next.2 || prev.3 != next.3)
+                    {
+                        overlay.SetSize(v2(next.2, next.3))?;
+                    }
+                    if cache
+                        .overlay
+                        .is_none_or(|prev| prev.0 != next.0 || prev.1 != next.1)
+                    {
+                        overlay.SetOffset(v3(next.0, next.1))?;
+                    }
+                    if cache.overlay.is_none_or(|prev| prev.4 != next.4) {
+                        overlay.SetOpacity(opacity)?;
+                    }
+                    cache.overlay = Some(next);
+                }
             }
-            if let Some(Some(notice)) = self.attention.get(index) {
+            if let Some(Some(notice)) = self.attention.get_mut(index) {
                 notice.place(
                     Rect {
                         x,
@@ -1134,54 +1254,67 @@ impl Scene {
                         height,
                     },
                     self.scale,
-                    if dragged.is_some_and(|drag| drag.ghost) {
-                        0.35
-                    } else if dragged.is_some_and(|drag| drag.removing) {
-                        0.55
-                    } else {
-                        1.0
-                    },
+                    opacity,
                     snap,
                 )?;
             }
             if let Some(Some(indicator)) = self.indicators.get(index) {
-                indicator.SetIsVisible(dragged.is_none())?;
-                indicator.SetOffset(v3(fit(dot.x), fit(dot.y)))?;
-            }
-            if let Some(Some(label)) = self.labels.get(index) {
-                let shown = hovered == Some(index) && drag.is_none();
-                label.visual.SetIsVisible(shown)?;
-                if shown {
-                    self.place_label(
-                        label,
-                        Rect {
-                            x,
-                            y,
-                            width,
-                            height,
-                        },
-                    )?;
+                let next = (dragged.is_none(), fit(dot.x), fit(dot.y));
+                if cache.indicator != Some(next) {
+                    if cache.indicator.is_none_or(|prev| prev.0 != next.0) {
+                        indicator.SetIsVisible(next.0)?;
+                    }
+                    if cache
+                        .indicator
+                        .is_none_or(|prev| prev.1 != next.1 || prev.2 != next.2)
+                    {
+                        indicator.SetOffset(v3(next.1, next.2))?;
+                    }
+                    cache.indicator = Some(next);
                 }
             }
-            if let (Some(label), Some(drag)) = (&self.remove_label, dragged) {
-                label.visual.SetIsVisible(drag.removing)?;
-                if drag.removing {
-                    self.place_label(
-                        label,
-                        Rect {
-                            x,
-                            y,
-                            width,
-                            height,
-                        },
-                    )?;
-                }
+            if next_shown == Some(index)
+                && let Some(Some(label)) = self.labels.get(index)
+            {
+                place_label(
+                    &self.frame,
+                    self.label_gap,
+                    label,
+                    &mut cache.label_pos,
+                    Rect {
+                        x,
+                        y,
+                        width,
+                        height,
+                    },
+                )?;
+            }
+            if let Some(drag) = dragged
+                && drag.removing
+            {
+                removing_label_rect = Some(Rect {
+                    x,
+                    y,
+                    width,
+                    height,
+                });
             }
         }
-        if drag.is_none()
-            && let Some(label) = &self.remove_label
-        {
-            label.visual.SetIsVisible(false)?;
+        if let Some(label) = &self.remove_label {
+            let show = removing_label_rect.is_some();
+            if self.remove_label_visible != show {
+                label.visual.SetIsVisible(show)?;
+                self.remove_label_visible = show;
+            }
+            if let Some(rect) = removing_label_rect {
+                place_label(
+                    &self.frame,
+                    self.label_gap,
+                    label,
+                    &mut self.remove_label_pos,
+                    rect,
+                )?;
+            }
         }
         Ok(())
     }
@@ -1215,9 +1348,12 @@ impl Scene {
 
     /// Frames `target` (its rectangle and how far it is lifted), or hides
     /// the frame.
-    fn place_merge(&self, target: Option<(Rect, f32)>) -> Result<()> {
+    fn place_merge(&mut self, target: Option<(Rect, f32)>) -> Result<()> {
         let Some((rect, lift)) = target else {
-            self.merge.SetIsVisible(false)?;
+            if self.merge_visible {
+                self.merge.SetIsVisible(false)?;
+                self.merge_visible = false;
+            }
             return Ok(());
         };
         let rect = self.frame.rect(Rect {
@@ -1225,36 +1361,58 @@ impl Scene {
             ..rect
         });
         let pad = (rect.width * 0.1).round();
-        let size = v2(rect.width + 2.0 * pad, rect.height + 2.0 * pad);
-        self.merge.SetOffset(v3(rect.x - pad, rect.y - pad))?;
-        self.merge.SetSize(size)?;
-        self.merge_geometry
-            .SetSize(v2(size.X - self.merge_stroke, size.Y - self.merge_stroke))?;
-        let radius = size.X * 0.26;
-        self.merge_geometry.SetCornerRadius(v2(radius, radius))?;
-        self.merge.SetIsVisible(true)?;
+        let next = (
+            rect.x - pad,
+            rect.y - pad,
+            rect.width + 2.0 * pad,
+            rect.height + 2.0 * pad,
+        );
+        if self.last_merge != Some(next) {
+            let size = v2(next.2, next.3);
+            self.merge.SetOffset(v3(next.0, next.1))?;
+            self.merge.SetSize(size)?;
+            self.merge_geometry
+                .SetSize(v2(size.X - self.merge_stroke, size.Y - self.merge_stroke))?;
+            let radius = size.X * 0.26;
+            self.merge_geometry.SetCornerRadius(v2(radius, radius))?;
+            self.last_merge = Some(next);
+        }
+        if !self.merge_visible {
+            self.merge.SetIsVisible(true)?;
+            self.merge_visible = true;
+        }
         Ok(())
     }
+}
 
-    /// Beside the icon, on the side away from the screen edge: above it on
-    /// a bottom dock, to its right on a left dock, to its left on a right one.
-    fn place_label(&self, label: &Label, icon: Rect) -> Result<()> {
-        let Rect {
-            x,
-            y,
-            width,
-            height,
-        } = icon;
-        let middle = y + (height - label.height) / 2.0;
-        let (left, top) = match self.frame.edge {
-            DockEdge::Bottom => (
-                x + (width - label.width) / 2.0,
-                y - self.label_gap - label.height,
-            ),
-            DockEdge::Left => (x + width + self.label_gap, middle),
-            DockEdge::Right => (x - self.label_gap - label.width, middle),
-        };
-        label.visual.SetOffset(v3(left.round(), top.round()))?;
-        Ok(())
+/// Beside the icon, on the side away from the screen edge: above it on
+/// a bottom dock, to its right on a left dock, to its left on a right one.
+fn place_label(
+    frame: &DockFrame,
+    label_gap: f32,
+    label: &Label,
+    cached_pos: &mut Option<(f32, f32)>,
+    icon: Rect,
+) -> Result<()> {
+    let Rect {
+        x,
+        y,
+        width,
+        height,
+    } = icon;
+    let middle = y + (height - label.height) / 2.0;
+    let (left, top) = match frame.edge {
+        DockEdge::Bottom => (
+            x + (width - label.width) / 2.0,
+            y - label_gap - label.height,
+        ),
+        DockEdge::Left => (x + width + label_gap, middle),
+        DockEdge::Right => (x - label_gap - label.width, middle),
+    };
+    let pos = (left.round(), top.round());
+    if *cached_pos != Some(pos) {
+        label.visual.SetOffset(v3(pos.0, pos.1))?;
+        *cached_pos = Some(pos);
     }
+    Ok(())
 }

@@ -22,7 +22,7 @@ try {
 
     $stage = Join-Path $root 'stage'
     New-Item -ItemType Directory -Force $stage -ErrorAction Stop | Out-Null
-    Copy-Item (Join-Path $target 'release/navalia.exe') (Join-Path $stage 'navalia.exe') -Force -ErrorAction Stop
+    Copy-Item (Join-Path $target 'release/Navalia.exe') (Join-Path $stage 'Navalia.exe') -Force -ErrorAction Stop
     Copy-Item (Join-Path $target 'release/navalia-settings.exe') (Join-Path $stage 'navalia-settings.exe') -Force -ErrorAction Stop
 
     npx --yes gloria-setup@latest --app $stage --manifest (Join-Path $root 'gloria.toml') --version $version --out (Join-Path $root 'dist')

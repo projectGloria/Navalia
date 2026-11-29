@@ -58,7 +58,7 @@ use super::{
     events::{on_win_event, wndproc},
     feedback::query_bin_in_background,
     millis,
-    preferences::{load_config, roster_from, save_settings},
+    preferences::{load_config, roster_from},
     with_app, with_app_then,
 };
 
@@ -115,6 +115,14 @@ pub(super) fn is_animating() -> bool {
     APP.with_borrow(|app| app.as_ref().is_some_and(App::is_animating))
 }
 
+fn set_defer_render(defer: bool) {
+    APP.with_borrow_mut(|app| {
+        if let Some(app) = app.as_mut() {
+            app.defer_render = defer;
+        }
+    });
+}
+
 /// Main loop. Sleeps while idle (0% CPU) and advances one frame per display
 /// refresh while an animation is running.
 ///
@@ -137,15 +145,26 @@ pub(super) fn message_loop() {
                 was_animating = Some(animating);
             }
             if animating {
-                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                    if msg.message == WM_QUIT {
-                        return;
+                if PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    set_defer_render(true);
+                    loop {
+                        if msg.message == WM_QUIT {
+                            set_defer_render(false);
+                            return;
+                        }
+                        DispatchMessageW(&msg);
+                        if !PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                            break;
+                        }
                     }
-                    DispatchMessageW(&msg);
+                    set_defer_render(false);
                 }
                 with_app_then("animation", App::tick);
-                // Wait for the next refresh to pace animation without timers.
-                let _ = DwmFlush();
+                // Wait for the next refresh to pace animation without timers;
+                // fall back briefly if DWM composition is unavailable (lock/RDP).
+                if DwmFlush().is_err() {
+                    std::thread::sleep(std::time::Duration::from_millis(16));
+                }
             } else {
                 let status = GetMessageW(&mut msg, None, 0, 0);
                 if status.0 <= 0 {
@@ -238,6 +257,9 @@ pub fn run() -> Result<()> {
             tracker: WindowTracker::default(),
             windows: Vec::new(),
             windowless_apps: Vec::new(),
+            process_watch: tracker::ProcessExitWatch::default(),
+            session_locked: false,
+            last_foreground_handled: None,
             last_rects: HashMap::new(),
             entries: Vec::new(),
             icons: Visuals::new(visual, ASSETS_READY)?,
@@ -251,7 +273,8 @@ pub fn run() -> Result<()> {
             attention_enabled: status::taskbar_badges_enabled(),
             assets: HashMap::new(),
             live_icons: HashMap::new(),
-            assets_for: (0.0, false, 0, DockEdge::Bottom),
+            live_icon_checked: HashMap::new(),
+            assets_for: (0.0, false, 0, DockEdge::Bottom, false),
             placeholder: None,
             remove_label: None,
             config,
@@ -279,7 +302,6 @@ pub fn run() -> Result<()> {
             menubar: None,
             edge_watch: None,
             dock_display: None,
-            names: HashMap::new(),
             calmed: Vec::new(),
             started: false,
             stage: None,
@@ -287,7 +309,11 @@ pub fn run() -> Result<()> {
             hovered: None,
             hover_label_for: None,
             hover_label_ready: false,
+            tracking_leave: false,
+            defer_render: false,
+            render_dirty: false,
             lift_scratch: Vec::new(),
+            magnified_scratch: navalia_core::magnify::Magnified::default(),
             group_view: None,
             group_was_open: None,
             ghost: None,
@@ -313,11 +339,8 @@ pub fn run() -> Result<()> {
         let _ = SetConsoleCtrlHandler(None, false);
         let _ = SetConsoleCtrlHandler(Some(on_console_ctrl), true);
 
-        // Apps uninstalled while Navalia was closed leave the dock.
-        if app.prune_missing_apps() {
-            save_settings(&app.roster, &app.config);
-        }
-        // Pins and unpins made on the Windows taskbar while Navalia was closed.
+        // Apps uninstalled while Navalia was closed leave the dock, and pins
+        // changed on the Windows taskbar sync once before the first frame.
         if let Err(error) = app.sync_taskbar_pins() {
             navalia_shell::log::line(&format!("Windows taskbar pins: {error:#}"));
         }
@@ -329,10 +352,6 @@ pub fn run() -> Result<()> {
         // After the dock: creating the bar and reserving its strip take
         // 60-130 ms, which the dock no longer waits for.
         app.apply_menu_bar_setting();
-        // Otherwise the bar shows no app name until the user switches windows.
-        if let Err(error) = app.update_menu_bar_app() {
-            navalia_shell::log::line(&format!("menu bar: {error:#}"));
-        }
 
         // The shell notifies this window when a window is created, closed,
         // activated, or requests attention.
@@ -544,17 +563,23 @@ impl App {
                 restore = Some(flight.hwnd);
             }
             if !going && let Some(snapshot) = flight.take_snapshot_for_restore() {
-                if snapshots.len() >= MAX_SNAPSHOTS {
-                    snapshots.remove(0);
-                }
+                const MAX_SNAPSHOT_BYTES: usize = 12 * 1024 * 1024;
                 snapshots.push((flight.hwnd, snapshot));
+                let mut total_bytes: usize =
+                    snapshots.iter().map(|(_, shot)| shot.byte_len()).sum();
+                while snapshots.len() > MAX_SNAPSHOTS
+                    || (snapshots.len() > 1 && total_bytes > MAX_SNAPSHOT_BYTES)
+                {
+                    let removed = snapshots.remove(0);
+                    total_bytes = total_bytes.saturating_sub(removed.1.byte_len());
+                }
             }
             going
         });
         if self.flights.len() != flying {
             // Confirm the windows really are minimized, or restored.
-            // SAFETY: Timer on our own window.
-            unsafe { SetTimer(Some(self.input), SYNC_TIMER, SYNC_DELAY_MS, None) };
+            // SAFETY: Timer on our own main UI window.
+            unsafe { SetTimer(Some(main_window()), SYNC_TIMER, SYNC_DELAY_MS, None) };
         }
         let dt = now.duration_since(self.last_frame).as_secs_f32();
         self.amount.step(dt);

@@ -392,7 +392,6 @@ struct Look {
     light: bool,
     /// See `system::transparency_enabled`.
     glass: bool,
-    app_name: String,
     clock: String,
     /// The input language indicator, when more than one is installed.
     input: Option<String>,
@@ -667,8 +666,11 @@ pub struct MenuBar {
     /// Stable parent: content refreshes must not restart reveal animations.
     surface: ContainerVisual,
     appbar: Option<AppBar>,
-    app_name: String,
     look: Option<Look>,
+    dirty: bool,
+    defer_hidden_builds: bool,
+    batch_updates: bool,
+    session_locked: bool,
     /// Clickable spans, in window pixels.
     zones: Vec<(f32, f32, Action)>,
     visible: bool,
@@ -724,6 +726,7 @@ pub struct MenuBar {
     volume_controls: Option<VolumeControls>,
     progress_controls: Option<ProgressControls>,
     progress_timer: bool,
+    clock_timer: bool,
     usage_scroll: f32,
     usage_viewport: Option<UsageViewport>,
     suppress_volume_release: bool,
@@ -744,8 +747,6 @@ pub struct MenuBar {
     settings_watch: Option<RegistryWatch>,
     /// Search uses its own Windows preference key.
     search_watch: Option<RegistryWatch>,
-    /// Energy saver on or off arrives as `WM_POWERBROADCAST`; glass follows.
-    _saver_watch: navalia_shell::power::SaverWatch,
     audio: Option<AudioWatch>,
     /// Other apps' notification-area icons, received while the bar lives.
     tray_host: Option<TrayHost>,
@@ -760,6 +761,60 @@ pub struct MenuBar {
     shelf: Vec<ShelfItem>,
     /// Drawn shelf icons by path, with the side and live tray serial they were drawn at.
     shelf_brushes: HashMap<String, (u32, u64, CompositionSurfaceBrush)>,
+    /// Static status glyphs and bar icons cached across rebuilds.
+    static_brushes: HashMap<StaticBrushKey, LabelBrush>,
+    /// AI provider logo brushes keyed by `(provider, dark_tint, icon_px)`.
+    logo_brushes: HashMap<(Provider, bool, u32), CompositionBrush>,
+    /// Retained visuals for 1Hz system monitor updates without full bar rebuilds.
+    monitor_slot: Option<MonitorSlot>,
+    /// Retained visual for minute clock updates when width stays constant.
+    clock_slot: Option<ClockSlot>,
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+pub(super) enum StaticBrushKey {
+    Glyph {
+        glyph: u32,
+        scale_tenths: u32,
+        dark_ink: bool,
+    },
+    ControlCenter {
+        scale_tenths: u32,
+        dark_ink: bool,
+    },
+    Wifi {
+        bars: u8,
+        has_internet: bool,
+        scale_tenths: u32,
+        dark_ink: bool,
+    },
+    Battery {
+        percent: u8,
+        charging: bool,
+        saver: bool,
+        scale_tenths: u32,
+        dark_ink: bool,
+    },
+}
+
+pub(super) struct MonitorSlot {
+    pub(super) visuals: [SpriteVisual; 4],
+    pub(super) max_widths: [f32; 2],
+    pub(super) right: f32,
+    pub(super) bar_y: f32,
+    pub(super) height: f32,
+    pub(super) scale: f32,
+    pub(super) dark_ink: bool,
+}
+
+pub(super) struct ClockSlot {
+    pub(super) visual: SpriteVisual,
+    pub(super) right: f32,
+    pub(super) width: f32,
+    pub(super) bar_y: f32,
+    pub(super) height: f32,
+    pub(super) scale: f32,
+    pub(super) dark_ink: bool,
 }
 
 unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -1033,8 +1088,11 @@ impl MenuBar {
             _target: target,
             surface,
             appbar: None,
-            app_name: String::new(),
             look: None,
+            dirty: false,
+            defer_hidden_builds: false,
+            batch_updates: false,
+            session_locked: false,
             zones: Vec::new(),
             visible: true,
             auto_hide,
@@ -1076,6 +1134,7 @@ impl MenuBar {
             volume_controls: None,
             progress_controls: None,
             progress_timer: false,
+            clock_timer: false,
             usage_scroll: 0.0,
             usage_viewport: None,
             suppress_volume_release: false,
@@ -1093,7 +1152,6 @@ impl MenuBar {
             privacy_watch: status::watch_privacy(hwnd.0 as isize, REGISTRY_CHANGED),
             settings_watch: status::watch_taskbar_settings(hwnd.0 as isize, REGISTRY_CHANGED),
             search_watch: status::watch_search_settings(hwnd.0 as isize, REGISTRY_CHANGED),
-            _saver_watch: navalia_shell::power::SaverWatch::new(hwnd.0 as isize),
             audio: AudioWatch::new(hwnd.0 as isize, AUDIO_CHANGED),
             tray_host: TrayHost::start(hwnd.0 as isize, TRAY_ICONS_CHANGED),
             tray_items: Vec::new(),
@@ -1102,20 +1160,16 @@ impl MenuBar {
             hidden: Vec::new(),
             shelf: Vec::new(),
             shelf_brushes: HashMap::new(),
+            static_brushes: HashMap::new(),
+            logo_brushes: HashMap::new(),
+            monitor_slot: None,
+            clock_slot: None,
         };
         AUDIO_TICK_PENDING.store(false, Ordering::Relaxed);
         bar.update_status();
         bar.refresh(gfx)?;
         bar.schedule_next_minute();
         Ok(bar)
-    }
-
-    pub fn set_app_name(&mut self, gfx: &Gfx, name: &str) -> Result<()> {
-        if self.app_name == name {
-            return Ok(());
-        }
-        name.clone_into(&mut self.app_name);
-        self.refresh(gfx)
     }
 
     pub fn set_dock_cutout(&mut self, gfx: &Gfx, cutout: Option<(i32, i32)>) -> Result<()> {
@@ -1228,7 +1282,7 @@ impl MenuBar {
         }
         let configured = ActiveProviders::from_config(&self.usage_settings.providers);
         if self.usage_settings.only_running {
-            configured.intersect(usage::active_providers())
+            configured.intersect(usage::cached_active_providers())
         } else {
             configured
         }
@@ -1343,9 +1397,56 @@ impl MenuBar {
         None
     }
 
+    /// A change of setting applies at once, without animation.
     /// Positions the window along the bottom of the primary display.
     pub(super) fn shown(&self) -> bool {
-        self.visible && (!self.auto_hide || self.revealed)
+        !self.session_locked && self.visible && (!self.auto_hide || self.revealed)
+    }
+
+    /// Defers full visual rebuilds while applying multiple settings at once.
+    pub fn begin_batch(&mut self) {
+        self.batch_updates = true;
+    }
+
+    /// Ends settings batching and rebuilds once if anything changed.
+    pub fn end_batch(&mut self, gfx: &Gfx) -> Result<()> {
+        self.batch_updates = false;
+        self.flush_if_dirty(gfx)
+    }
+
+    /// Rebuilds deferred updates when the bar becomes visible again.
+    pub fn flush_if_dirty(&mut self, gfx: &Gfx) -> Result<()> {
+        if self.dirty && (self.shown() || self.look.is_none()) {
+            self.refresh(gfx)?;
+        }
+        Ok(())
+    }
+
+    pub fn set_defer_hidden_builds(&mut self, defer: bool) {
+        self.defer_hidden_builds = defer;
+    }
+
+    pub fn set_session_locked(&mut self, gfx: &Gfx, locked: bool) -> Result<()> {
+        if self.session_locked == locked {
+            return Ok(());
+        }
+        self.session_locked = locked;
+        if let Some(host) = &self.tray_host {
+            host.set_paused(locked);
+        }
+        if locked {
+            self.kill_clock_timer();
+            self.sync_monitor(false);
+            if let Some(monitor) = &self.accessories {
+                monitor.set_visible(false);
+            }
+            return Ok(());
+        }
+        if let Some(monitor) = &self.accessories {
+            monitor.set_visible(self.shown());
+        }
+        self.sync_monitor(self.shown());
+        self.tick(gfx)
     }
 }
 

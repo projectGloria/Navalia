@@ -209,10 +209,13 @@ pub enum Target {
 /// web apps), whose lists are theirs, not its.
 #[must_use]
 pub fn for_dock_item(id: &str, windows: &[isize]) -> Vec<Group> {
+    let Some(resolver) = create_resolver() else {
+        return Vec::new();
+    };
     let mut tried = Vec::new();
     let candidates = iter::once(None).chain(windows.iter().take(8).copied().map(Some));
     for window in candidates {
-        let Some(app) = app_id(id, window) else {
+        let Some(app) = app_id_with_resolver(&resolver, id, window) else {
             continue;
         };
         if tried.contains(&app) {
@@ -227,22 +230,33 @@ pub fn for_dock_item(id: &str, windows: &[isize]) -> Vec<Group> {
     Vec::new()
 }
 
+fn create_resolver() -> Option<IApplicationResolver> {
+    // SAFETY: Creates a shell COM resolver scoped to the caller.
+    unsafe {
+        CoCreateInstance::<_, IUnknown>(&CLSID_APPLICATION_RESOLVER, None, CLSCTX_INPROC_SERVER)
+            .ok()?
+            .cast()
+            .ok()
+    }
+}
+
 /// The identity Windows files the jump list of dock item `id` under, as the
 /// taskbar works it out: from the app's open window when it has one, or
 /// else from its shortcut or program.
 #[must_use]
 pub fn app_id(id: &str, window: Option<isize>) -> Option<String> {
-    // SAFETY: The resolver and the shell item live through each call, and
+    let resolver = create_resolver()?;
+    app_id_with_resolver(&resolver, id, window)
+}
+
+fn app_id_with_resolver(
+    resolver: &IApplicationResolver,
+    id: &str,
+    window: Option<isize>,
+) -> Option<String> {
+    // SAFETY: The resolver and each shell item live through each call, and
     // each returned string is freed once read.
     unsafe {
-        let resolver: IApplicationResolver = CoCreateInstance::<_, IUnknown>(
-            &CLSID_APPLICATION_RESOLVER,
-            None,
-            CLSCTX_INPROC_SERVER,
-        )
-        .ok()?
-        .cast()
-        .ok()?;
         if let Some(hwnd) = window {
             let mut app_id = PWSTR::null();
             let (mut prevented, mut explicit, mut embedded) =
@@ -316,7 +330,7 @@ pub fn read(app_id: &str) -> Vec<Group> {
 
     let pinned = automatic
         .as_ref()
-        .and_then(|list| automatic_entries(list, LIST_PINNED))
+        .and_then(|list| automatic_entries(list, LIST_PINNED, usize::MAX, &[]))
         .unwrap_or_default();
     for (key, _) in &pinned {
         seen.push(key.clone());
@@ -353,7 +367,10 @@ pub fn read(app_id: &str) -> Vec<Group> {
                 let Some(name) = name.map(|name| indirect(&name)) else {
                     continue;
                 };
-                let entries = destinations(list, index).unwrap_or_default();
+                if room == 0 {
+                    continue;
+                }
+                let entries = destinations(list, index, false, room, &seen).unwrap_or_default();
                 push_group(&mut groups, Section::Custom(name), entries, room, &mut seen);
             }
             CATEGORY_KNOWN => {
@@ -362,9 +379,12 @@ pub fn read(app_id: &str) -> Vec<Group> {
                     KNOWN_RECENT => (Section::Recent, LIST_RECENT),
                     _ => continue,
                 };
+                if room == 0 {
+                    continue;
+                }
                 let entries = automatic
                     .as_ref()
-                    .and_then(|list| automatic_entries(list, kind))
+                    .and_then(|list| automatic_entries(list, kind, room, &seen))
                     .unwrap_or_default();
                 push_group(&mut groups, section, entries, room, &mut seen);
             }
@@ -374,15 +394,15 @@ pub fn read(app_id: &str) -> Vec<Group> {
         room = MAX_ITEMS.saturating_sub(shown(&groups));
     }
     // Without a list of its own, an app gets its recent items.
-    if count == 0 {
+    if count == 0 && room > 0 {
         let entries = automatic
             .as_ref()
-            .and_then(|list| automatic_entries(list, LIST_RECENT))
+            .and_then(|list| automatic_entries(list, LIST_RECENT, room, &seen))
             .unwrap_or_default();
         push_group(&mut groups, Section::Recent, entries, room, &mut seen);
     }
     if let (Some(list), Some(index)) = (&custom, tasks) {
-        let entries = destinations(list, index).unwrap_or_default();
+        let entries = destinations(list, index, true, usize::MAX, &[]).unwrap_or_default();
         push_group(
             &mut groups,
             Section::Tasks,
@@ -489,18 +509,45 @@ fn custom_list(app_id: &HSTRING) -> Option<IDestinationList> {
     }
 }
 
-fn automatic_entries(list: &IAutomaticDestinationList, kind: i32) -> Option<Vec<(String, Entry)>> {
+struct CoTaskIdList(*mut ITEMIDLIST);
+
+impl Drop for CoTaskIdList {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: Allocated by `IShellLinkW::GetIDList` via `CoTaskMemAlloc`.
+            unsafe { CoTaskMemFree(Some(self.0 as *const c_void)) };
+        }
+    }
+}
+
+fn automatic_entries(
+    list: &IAutomaticDestinationList,
+    kind: i32,
+    room: usize,
+    skip_seen: &[String],
+) -> Option<Vec<(String, Entry)>> {
     let mut raw = std::ptr::null_mut();
     // SAFETY: The returned pointer is an `IObjectArray`, owned from here.
     unsafe {
         list.GetList(kind, MAX_ITEMS as u32 * 2, 1, &IObjectArray::IID, &mut raw)
             .ok()
             .ok()?;
-        Some(entries(&IObjectArray::from_raw(raw), false))
+        Some(entries(
+            &IObjectArray::from_raw(raw),
+            false,
+            room,
+            skip_seen,
+        ))
     }
 }
 
-fn destinations(list: &IDestinationList, index: u32) -> Option<Vec<(String, Entry)>> {
+fn destinations(
+    list: &IDestinationList,
+    index: u32,
+    tasks: bool,
+    room: usize,
+    skip_seen: &[String],
+) -> Option<Vec<(String, Entry)>> {
     let mut raw = std::ptr::null_mut();
     // SAFETY: The returned pointer is an `IObjectArray`, owned from here.
     unsafe {
@@ -508,26 +555,52 @@ fn destinations(list: &IDestinationList, index: u32) -> Option<Vec<(String, Entr
             .ok()
             .ok()?;
         let array = IObjectArray::from_raw(raw);
-        let category_is_tasks = {
-            let mut category = Category::default();
-            list.GetCategory(index, 1, &mut category).is_ok() && category.kind == CATEGORY_TASKS
-        };
-        Some(entries(&array, category_is_tasks))
+        Some(entries(&array, tasks, room, skip_seen))
     }
 }
 
-/// Each entry with the key that tells whether it is already shown.
-fn entries(array: &IObjectArray, tasks: bool) -> Vec<(String, Entry)> {
+/// Each entry with the key that tells whether it is already shown, stopping once
+/// `room` unseen entries have been kept.
+fn entries(
+    array: &IObjectArray,
+    tasks: bool,
+    room: usize,
+    skip_seen: &[String],
+) -> Vec<(String, Entry)> {
     // SAFETY: Reads the array's own count.
     let count = unsafe { array.GetCount() }.unwrap_or(0);
-    (0..count)
+    let mut out = Vec::new();
+    let mut local_seen = Vec::new();
+    for index in 0..count {
+        if out.len() >= room {
+            break;
+        }
         // SAFETY: Each index is below the count the array reports.
-        .filter_map(|index| unsafe { array.GetAt::<IUnknown>(index) }.ok())
-        .filter_map(|object| entry(&object, tasks))
-        .collect()
+        let Ok(object) = (unsafe { array.GetAt::<IUnknown>(index) }) else {
+            continue;
+        };
+        let Some((key, item)) = entry(&object, tasks, skip_seen, &local_seen) else {
+            continue;
+        };
+        if !key.is_empty() {
+            local_seen.push(key.clone());
+        }
+        out.push((key, item));
+    }
+    out
 }
 
-fn entry(object: &IUnknown, tasks: bool) -> Option<(String, Entry)> {
+fn already_seen(key: &str, skip_seen: &[String], local_seen: &[String]) -> bool {
+    !key.is_empty()
+        && (skip_seen.iter().any(|seen| seen == key) || local_seen.iter().any(|seen| seen == key))
+}
+
+fn entry(
+    object: &IUnknown,
+    tasks: bool,
+    skip_seen: &[String],
+    local_seen: &[String],
+) -> Option<(String, Entry)> {
     if let Ok(item) = object.cast::<IShellItem>() {
         // SAFETY: Each returned string and ID list is freed once copied.
         unsafe {
@@ -538,6 +611,9 @@ fn entry(object: &IUnknown, tasks: bool) -> Option<(String, Entry)> {
                 .and_then(|name| take_string(name))
                 .unwrap_or_default()
                 .to_uppercase();
+            if already_seen(&key, skip_seen, local_seen) {
+                return None;
+            }
             let id_list = copy_id_list(SHGetIDListFromObject(&item).ok()?)?;
             return Some((
                 key,
@@ -563,38 +639,41 @@ fn entry(object: &IUnknown, tasks: bool) -> Option<(String, Entry)> {
         .map(|store| property(store, &PKEY_Title))
         .filter(|title| !title.is_empty())
         .map(|title| indirect(&title));
-    // SAFETY: The ID list is freed after its names and icon are read.
-    let (name, path, target_icon) = unsafe {
-        match link.GetIDList() {
-            Ok(id_list) if !id_list.is_null() => {
-                let name = |kind: SIGDN| {
-                    SHGetNameFromIDList(id_list, kind)
-                        .ok()
-                        .and_then(|name| take_string(name))
-                };
-                let names = (
-                    name(SIGDN_NORMALDISPLAY),
-                    name(SIGDN_DESKTOPABSOLUTEPARSING),
-                    SHCreateItemFromIDList::<IShellItem>(id_list)
-                        .ok()
-                        .and_then(|item| icons::item_icon(&item, ICON_SIZE)),
-                );
-                CoTaskMemFree(Some(id_list as *const c_void));
-                names
-            }
-            _ => (None, None, None),
+    // SAFETY: `CoTaskIdList` frees the ID list when dropped.
+    let id_list = unsafe { link.GetIDList().ok() }
+        .filter(|id_list| !id_list.is_null())
+        .map(CoTaskIdList);
+    let read_id_name = |kind: SIGDN| -> Option<String> {
+        let id_list = id_list.as_ref()?;
+        // SAFETY: `id_list.0` is non-null and owned for the duration of this call.
+        unsafe {
+            SHGetNameFromIDList(id_list.0, kind)
+                .ok()
+                .and_then(|name| take_string(name))
         }
     };
+    let name = if title.is_none() {
+        read_id_name(SIGDN_NORMALDISPLAY)
+    } else {
+        None
+    };
     let label = title.or(name).filter(|label| !label.is_empty())?;
+    let path = read_id_name(SIGDN_DESKTOPABSOLUTEPARSING);
     let arguments = store
         .as_ref()
         .map(|store| property(store, &PKEY_Link_Arguments))
         .unwrap_or_default();
     let key = format!("{}\u{0}{arguments}", path.as_deref().unwrap_or_default()).to_uppercase();
+    if already_seen(&key, skip_seen, local_seen) {
+        return None;
+    }
     let stream = save_link(&link)?;
     // The icon the app chose for the entry; for a Store app's task, which
     // opens the app rather than a file, the app's; else that of what it opens.
-    let opens_nothing = path.as_deref().is_none_or(|path| !Path::new(path).exists());
+    // Treat UNC targets as non-local here to avoid synchronous SMB stalls.
+    let opens_nothing = path
+        .as_deref()
+        .is_none_or(|path| path.starts_with(r"\\") || !Path::new(path).exists());
     let icon = link_icon(&link)
         .or_else(|| {
             opens_nothing
@@ -606,7 +685,13 @@ fn entry(object: &IUnknown, tasks: bool) -> Option<(String, Entry)> {
                 .flatten()
                 .and_then(|app_id| app_icon(&app_id))
         })
-        .or(target_icon);
+        .or_else(|| {
+            let id_list = id_list.as_ref()?;
+            // SAFETY: `id_list.0` is non-null and outlives `SHCreateItemFromIDList`.
+            unsafe { SHCreateItemFromIDList::<IShellItem>(id_list.0) }
+                .ok()
+                .and_then(|item| icons::item_icon(&item, ICON_SIZE))
+        });
     Some((
         key,
         Entry::Item {
@@ -618,11 +703,14 @@ fn entry(object: &IUnknown, tasks: bool) -> Option<(String, Entry)> {
 }
 
 fn link_icon(link: &IShellLinkW) -> Option<IconImage> {
-    let mut path = vec![0u16; 32_768];
+    let mut path = [0u16; 1024];
     let mut index = 0;
     // SAFETY: The buffer and index outlive the call.
     unsafe { link.GetIconLocation(&mut path, &mut index) }.ok()?;
-    let len = path.iter().position(|&unit| unit == 0).unwrap_or(0);
+    let len = path
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(path.len());
     let path = expand_variables(&String::from_utf16_lossy(&path[..len]));
     if path.is_empty() {
         return None;

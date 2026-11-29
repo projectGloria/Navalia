@@ -488,10 +488,12 @@ pub fn toggle_hidden_icons(anchor: (i32, i32)) {
 fn hold_under_arrow(anchor: (i32, i32)) {
     let until = Instant::now() + HIDDEN_ICONS_HOLD;
     let mut focused = false;
+    let mut saw_flyout = false;
     let mut cue_cleared_at: Option<Instant> = None;
     let mut cue_recleared = false;
     while Instant::now() < until {
         if let Some(flyout) = open_overflow() {
+            saw_flyout = true;
             // SAFETY: A read-only lookup and one focus request on a live
             // window; the request fails without effect if Windows refuses it.
             unsafe {
@@ -510,6 +512,8 @@ fn hold_under_arrow(anchor: (i32, i32)) {
             }
             focused = true;
             keep_above(flyout, anchor);
+        } else if saw_flyout {
+            break;
         }
         std::thread::sleep(Duration::from_millis(10));
     }

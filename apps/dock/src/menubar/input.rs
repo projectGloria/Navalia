@@ -296,7 +296,7 @@ impl MenuBar {
     }
 
     /// Privacy activity or the user's taskbar preferences changed.
-    pub fn click(&mut self, gfx: &Gfx, x: f32, y: f32) -> Result<()> {
+    pub fn click(&mut self, gfx: &Gfx, x: f32, y: f32) -> Result<Option<crate::app::Outside>> {
         // A click anywhere else on the bar is a click outside an open shell
         // flyout; the items that open one toggle it themselves.
         let on_island = self.island_hits.iter().any(|hit| hit.at(x, y));
@@ -340,7 +340,7 @@ impl MenuBar {
                 IslandAction::SignIn(provider) => {
                     usage::launch_sign_in(provider);
                     self.dismiss_island(gfx)?;
-                    return Ok(());
+                    return Ok(None);
                 }
                 IslandAction::Media(control) => {
                     if let Some(media) = &self.media
@@ -348,25 +348,27 @@ impl MenuBar {
                     {
                         media.send(track, control);
                     }
-                    return Ok(());
+                    return Ok(None);
                 }
-                IslandAction::Volume(_) => return Ok(()), // Handled on press/drag.
+                IslandAction::Volume(_) => return Ok(None), // Handled on press/drag.
                 IslandAction::Mute => {
                     if let Some(audio) = &mut self.audio {
                         audio.toggle_mute()?;
                     }
-                    return self.audio_changed(gfx);
+                    self.audio_changed(gfx)?;
+                    return Ok(None);
                 }
                 IslandAction::ScrollUsage(direction) => {
                     self.scroll_usage(f32::from(direction) * 72.0)?;
-                    return Ok(());
+                    return Ok(None);
                 }
             }
-            return self.refresh(gfx);
+            self.refresh(gfx)?;
+            return Ok(None);
         }
         let bar_y = (self.visual_height - (self.bounds.bottom - self.bounds.top)).max(0) as f32;
         if y < bar_y {
-            return Ok(());
+            return Ok(None);
         }
         let hit = self
             .zones
@@ -387,9 +389,9 @@ impl MenuBar {
                     // SAFETY: `track` describes our live window.
                     unsafe { TrackMouseEvent(&mut track)? };
                 }
-                return self.refresh(gfx);
+                self.refresh(gfx)?;
             }
-            return Ok(());
+            return Ok(None);
         }
         self.dismiss_island(gfx)?;
         // Where a flyout opened from this item should sit: above the bottom bar.
@@ -399,34 +401,31 @@ impl MenuBar {
                 self.bounds.top,
             )
         });
-        match action {
-            Some(Action::AccessoryIndicator) => {}
-            Some(Action::QuickSettings) => launcher::open_quick_settings(),
-            Some(Action::Notifications) => launcher::open_notifications(),
-            Some(Action::Clock) => match &self.clock_target {
-                // A target that no longer opens (an uninstalled app) falls
-                // back to what the clock always opened.
-                Some(target) if launcher::open(target).is_ok() => {}
-                _ => launcher::open_notifications(),
-            },
-            Some(Action::Power) => launcher::open_power_settings(),
-            Some(Action::Network) => launcher::open_network_list(),
-            Some(Action::Sound) => {} // Handled above without dismissing Island::Volume.
-            Some(Action::Search) => launcher::open_search(),
-            Some(Action::TaskView) => launcher::open_task_view(),
-            Some(Action::Bluetooth) => launcher::open_bluetooth(),
-            Some(Action::SystemMonitor) => {
-                let _ = launcher::open("taskmgr.exe");
+        use crate::app::{MenuBarLaunch, Outside};
+        let outside = match action {
+            Some(Action::AccessoryIndicator)
+            | Some(Action::Sound)
+            | Some(Action::InputLanguage)
+            | None => None,
+            Some(Action::QuickSettings) => Some(Outside::MenuBar(MenuBarLaunch::QuickSettings)),
+            Some(Action::Notifications) => Some(Outside::MenuBar(MenuBarLaunch::Notifications)),
+            Some(Action::Clock) => Some(Outside::MenuBar(MenuBarLaunch::Clock {
+                target: self.clock_target.clone(),
+            })),
+            Some(Action::Power) => Some(Outside::MenuBar(MenuBarLaunch::Power)),
+            Some(Action::Network) => Some(Outside::MenuBar(MenuBarLaunch::Network)),
+            Some(Action::Search) => Some(Outside::MenuBar(MenuBarLaunch::Search)),
+            Some(Action::TaskView) => Some(Outside::MenuBar(MenuBarLaunch::TaskView)),
+            Some(Action::Bluetooth) => Some(Outside::MenuBar(MenuBarLaunch::Bluetooth)),
+            Some(Action::SystemMonitor) => Some(Outside::Open("taskmgr.exe".into())),
+            Some(Action::HiddenIcons) => {
+                Some(Outside::MenuBar(MenuBarLaunch::HiddenIcons { anchor }))
             }
-            Some(Action::HiddenIcons) => launcher::toggle_hidden_icons(anchor),
-            Some(Action::InputLanguage) => {} // Opened outside the app borrow.
             // Windows' own pages list which apps use each device.
             Some(Action::Microphone) => {
-                let _ = launcher::open("ms-settings:privacy-microphone");
+                Some(Outside::Open("ms-settings:privacy-microphone".into()))
             }
-            Some(Action::Camera) => {
-                let _ = launcher::open("ms-settings:privacy-webcam");
-            }
+            Some(Action::Camera) => Some(Outside::Open("ms-settings:privacy-webcam".into())),
             Some(Action::TrayItem(idx)) => {
                 if let Some(item) = self
                     .look
@@ -435,8 +434,9 @@ impl MenuBar {
                     .cloned()
                     && !self.click_tray_icon(&item)
                 {
-                    return self.tray_changed(gfx);
+                    self.tray_changed(gfx)?;
                 }
+                None
             }
             Some(Action::ShelfItem(idx)) => {
                 let Some((path, tray)) = self.look.as_ref().and_then(|look| {
@@ -446,28 +446,21 @@ impl MenuBar {
                         look.shelf_tray.get(idx).cloned().flatten(),
                     ))
                 }) else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 // An app that is running with a tray icon answers as that icon
-                // would; anything else is opened like a double-click in Explorer.
+                // would; anything else is opened asynchronously via the shell worker.
                 match tray {
-                    Some(icon) if self.click_tray_icon(&icon) => {}
+                    Some(icon) if self.click_tray_icon(&icon) => None,
                     Some(_) => {
-                        if let Err(error) = launcher::open(&path) {
-                            navalia_shell::log::line(&format!("shelf item {path}: {error}"));
-                        }
-                        return self.tray_changed(gfx);
+                        self.tray_changed(gfx)?;
+                        Some(Outside::Open(path))
                     }
-                    None => {
-                        if let Err(error) = launcher::open(&path) {
-                            navalia_shell::log::line(&format!("shelf item {path}: {error}"));
-                        }
-                    }
+                    None => Some(Outside::Open(path)),
                 }
             }
-            None => {}
-        }
-        Ok(())
+        };
+        Ok(outside)
     }
 
     /// Clicks a tray icon as Explorer would, telling a double-click from two

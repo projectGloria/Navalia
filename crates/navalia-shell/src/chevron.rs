@@ -9,7 +9,10 @@ use windows::{
     Win32::{
         Foundation::HWND,
         System::{
-            Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx},
+            Com::{
+                CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+                CoUninitialize,
+            },
             Variant::VARIANT,
         },
         UI::Accessibility::{
@@ -19,6 +22,17 @@ use windows::{
     },
     core::{BSTR, Result},
 };
+
+struct ComGuard(bool);
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: Paired with a successful `CoInitializeEx` on this thread.
+            unsafe { CoUninitialize() };
+        }
+    }
+}
 
 /// The automation id the taskbar gives every button of its notification area
 /// (the chevron, the input indicator, network, volume, clock and so on).
@@ -33,10 +47,9 @@ pub(crate) fn press() -> bool {
     let Some(tray) = crate::taskbar::explorer_tray() else {
         return false;
     };
-    // SAFETY: COM is initialised for this thread (a no-op error when it
-    // already is), and every call works on interfaces it returned.
+    // SAFETY: COM is initialised for this thread when needed and uninitialized on drop.
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _com = ComGuard(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok());
         press_in(tray).unwrap_or(false)
     }
 }

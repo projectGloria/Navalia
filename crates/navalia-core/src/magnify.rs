@@ -35,7 +35,7 @@ fn falloff_integral(u: f32) -> f32 {
     (d - d * d * d + d * d * d * d / 2.0).copysign(u)
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Magnified {
     /// Left glass edge; expansion extends outward from zero.
     pub left: f32,
@@ -57,6 +57,16 @@ impl Magnified {
                     && x < rect.x + rect.width + gap / 2.0
             })
     }
+
+    /// Index of the resting icon under coordinate `x`, without magnifying.
+    #[must_use]
+    pub fn resting_icon_at(layout: &Layout, x: f32, gap: f32) -> Option<usize> {
+        layout.slots.iter().position(|slot| {
+            slot.kind == ItemKind::Icon
+                && x >= slot.rect.x - gap / 2.0
+                && x < slot.rect.x + slot.rect.width + gap / 2.0
+        })
+    }
 }
 
 /// - `cursor`: horizontal cursor position relative to the resting dock's left edge.
@@ -66,6 +76,23 @@ impl Magnified {
 /// keeping the dock centered.
 #[must_use]
 pub fn magnify(layout: &Layout, cursor: f32, amount: f32, magnifier: &Magnifier) -> Magnified {
+    let mut out = Magnified {
+        left: 0.0,
+        right: 0.0,
+        rects: Vec::with_capacity(layout.slots.len()),
+    };
+    magnify_into(layout, cursor, amount, magnifier, &mut out);
+    out
+}
+
+/// Recomputes magnified slot geometry into an existing [`Magnified`] buffer.
+pub fn magnify_into(
+    layout: &Layout,
+    cursor: f32,
+    amount: f32,
+    magnifier: &Magnifier,
+    out: &mut Magnified,
+) {
     let strength = (magnifier.max_scale - 1.0) * amount;
     let range = magnifier.range.max(f32::EPSILON);
     let shift_of = |x: f32| strength * range * falloff_integral((x - cursor) / range);
@@ -73,32 +100,25 @@ pub fn magnify(layout: &Layout, cursor: f32, amount: f32, magnifier: &Magnifier)
     let (shift_left, shift_right) = (shift_of(0.0), shift_of(layout.width));
     let centering = -(shift_left + shift_right) / 2.0;
 
-    let rects = layout
-        .slots
-        .iter()
-        .map(|slot| {
-            let rest = slot.rect;
-            let rest_center = rest.x + rest.width / 2.0;
-            let center = rest_center + shift_of(rest_center) + centering;
-            let scale = match slot.kind {
-                ItemKind::Icon => 1.0 + strength * falloff((rest_center - cursor) / range),
-                ItemKind::Separator => 1.0,
-            };
-            let (width, height) = (rest.width * scale, rest.height * scale);
-            Rect {
-                x: center - width / 2.0,
-                y: rest.y + rest.height - height,
-                width,
-                height,
-            }
-        })
-        .collect();
-
-    Magnified {
-        left: shift_left + centering,
-        right: layout.width + shift_right + centering,
-        rects,
-    }
+    out.rects.clear();
+    out.rects.extend(layout.slots.iter().map(|slot| {
+        let rest = slot.rect;
+        let rest_center = rest.x + rest.width / 2.0;
+        let center = rest_center + shift_of(rest_center) + centering;
+        let scale = match slot.kind {
+            ItemKind::Icon => 1.0 + strength * falloff((rest_center - cursor) / range),
+            ItemKind::Separator => 1.0,
+        };
+        let (width, height) = (rest.width * scale, rest.height * scale);
+        Rect {
+            x: center - width / 2.0,
+            y: rest.y + rest.height - height,
+            width,
+            height,
+        }
+    }));
+    out.left = shift_left + centering;
+    out.right = layout.width + shift_right + centering;
 }
 
 #[cfg(test)]

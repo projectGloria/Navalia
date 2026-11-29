@@ -1,4 +1,32 @@
-use std::mem::size_of;
+use std::{
+    mem::size_of,
+    sync::atomic::{AtomicU8, Ordering},
+};
+
+const CACHE_UNSET: u8 = 2;
+static LIGHT_THEME_CACHE: AtomicU8 = AtomicU8::new(CACHE_UNSET);
+static TRANSPARENCY_PREF_CACHE: AtomicU8 = AtomicU8::new(CACHE_UNSET);
+static ANIMATIONS_CACHE: AtomicU8 = AtomicU8::new(CACHE_UNSET);
+
+/// Clears cached system appearance and animation preferences after a
+/// `WM_SETTINGCHANGE`, theme, or power-mode notification.
+pub fn invalidate_preferences() {
+    LIGHT_THEME_CACHE.store(CACHE_UNSET, Ordering::Release);
+    TRANSPARENCY_PREF_CACHE.store(CACHE_UNSET, Ordering::Release);
+    ANIMATIONS_CACHE.store(CACHE_UNSET, Ordering::Release);
+}
+
+fn cached_bool(cache: &AtomicU8, query: impl FnOnce() -> bool) -> bool {
+    match cache.load(Ordering::Acquire) {
+        0 => false,
+        1 => true,
+        _ => {
+            let value = query();
+            cache.store(u8::from(value), Ordering::Release);
+            value
+        }
+    }
+}
 
 use windows::{
     Win32::{
@@ -25,7 +53,9 @@ use windows::{
 /// Assumes the dark theme on read failure (the Windows 11 shell default).
 #[must_use]
 pub fn uses_light_theme() -> bool {
-    personalize(w!("SystemUsesLightTheme")).is_some_and(|value| value != 0)
+    cached_bool(&LIGHT_THEME_CACHE, || {
+        personalize(w!("SystemUsesLightTheme")).is_some_and(|value| value != 0)
+    })
 }
 
 /// Returns `true` while Windows draws see-through surfaces: "Transparency
@@ -42,7 +72,10 @@ pub fn transparency_enabled() -> bool {
         return false;
     }
     // Missing means never changed, and the default is on.
-    !energy_saver_on() && personalize(w!("EnableTransparency")) != Some(0)
+    !energy_saver_on()
+        && cached_bool(&TRANSPARENCY_PREF_CACHE, || {
+            personalize(w!("EnableTransparency")) != Some(0)
+        })
 }
 
 /// `true` while energy saver (battery saver on Windows 10) is on.
@@ -288,17 +321,19 @@ fn ui_language_from_id(language: u16) -> UiLanguage {
 /// `false` if the user turned off "Animation effects" in Windows settings.
 #[must_use]
 pub fn animations_enabled() -> bool {
-    let mut enabled = BOOL::from(true);
-    // SAFETY: `enabled` is a valid BOOL the call writes to.
-    unsafe {
-        let _ = SystemParametersInfoW(
-            SPI_GETCLIENTAREAANIMATION,
-            0,
-            Some((&raw mut enabled).cast()),
-            Default::default(),
-        );
-    }
-    enabled.as_bool()
+    cached_bool(&ANIMATIONS_CACHE, || {
+        let mut enabled = BOOL::from(true);
+        // SAFETY: `enabled` is a valid BOOL the call writes to.
+        unsafe {
+            let _ = SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                Some((&raw mut enabled).cast()),
+                Default::default(),
+            );
+        }
+        enabled.as_bool()
+    })
 }
 
 /// Enables or disables the DWM transitions (minimize, maximize, close
@@ -368,6 +403,37 @@ pub fn clock_text() -> String {
     let text =
         |buffer: &[u16], len: i32| String::from_utf16_lossy(&buffer[..(len - 1).max(0) as usize]);
     format!("{}  {}", text(&date, date_len), text(&time, time_len))
+}
+
+/// Formats a UTC Unix timestamp (`seconds`) in the local timezone as `DD/MM HH:MM`.
+#[must_use]
+pub fn format_local_ddmm_hhmm(unix_secs: i64) -> Option<String> {
+    use windows::Win32::{
+        Foundation::{FILETIME, SYSTEMTIME},
+        System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime},
+    };
+    const EPOCH_DIFF_SECS: i64 = 11_644_473_600;
+    let ticks_100ns = unix_secs
+        .checked_add(EPOCH_DIFF_SECS)?
+        .checked_mul(10_000_000)?;
+    if ticks_100ns < 0 {
+        return None;
+    }
+    let ft = FILETIME {
+        dwLowDateTime: ticks_100ns as u32,
+        dwHighDateTime: (ticks_100ns >> 32) as u32,
+    };
+    let mut utc = SYSTEMTIME::default();
+    let mut local = SYSTEMTIME::default();
+    // SAFETY: Stack structures outlive both read-only timezone conversions.
+    unsafe {
+        FileTimeToSystemTime(&ft, &mut utc).ok()?;
+        SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).ok()?;
+    }
+    Some(format!(
+        "{:02}/{:02} {:02}:{:02}",
+        local.wDay, local.wMonth, local.wHour, local.wMinute
+    ))
 }
 
 #[cfg(test)]

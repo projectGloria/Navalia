@@ -14,9 +14,8 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use chrono::{DateTime, Local, Utc};
+use navalia_shell::http::Client;
 use navalia_shell::icons::IconImage;
-use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use windows::Win32::{
@@ -47,13 +46,100 @@ pub enum State {
     Unavailable,
 }
 
+pub(crate) fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs() as i64)
+}
+
+fn now_unix_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as i64)
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let max_day = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if day > max_day {
+        return None;
+    }
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe - 719_468)
+}
+
+/// Parses an RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SS(.frac)?(Z|[+-]HH:MM)`) into Unix seconds.
+pub(crate) fn parse_rfc3339_unix_secs(text: &str) -> Option<i64> {
+    let bytes = text.as_bytes();
+    if bytes.len() < 20 || !matches!(bytes[10], b'T' | b't' | b' ') {
+        return None;
+    }
+    let parse_num = |range: std::ops::Range<usize>| -> Option<i64> {
+        let s = std::str::from_utf8(bytes.get(range)?).ok()?;
+        if !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        s.parse().ok()
+    };
+    if bytes[4] != b'-' || bytes[7] != b'-' || bytes[13] != b':' || bytes[16] != b':' {
+        return None;
+    }
+    let year = parse_num(0..4)?;
+    let month = parse_num(5..7)?;
+    let day = parse_num(8..10)?;
+    let hour = parse_num(11..13)?;
+    let minute = parse_num(14..16)?;
+    let second = parse_num(17..19)?;
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=60).contains(&second) {
+        return None;
+    }
+    let mut rest = &bytes[19..];
+    if rest.first() == Some(&b'.') {
+        rest = &rest[1..];
+        let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+        if digits == 0 {
+            return None;
+        }
+        rest = &rest[digits..];
+    }
+    let offset_secs = match rest {
+        [b'Z'] | [b'z'] => 0i64,
+        [sign @ (b'+' | b'-'), h1, h2, b':', m1, m2] => {
+            let oh: i64 = std::str::from_utf8(&[*h1, *h2]).ok()?.parse().ok()?;
+            let om: i64 = std::str::from_utf8(&[*m1, *m2]).ok()?.parse().ok()?;
+            if !(0..=23).contains(&oh) || !(0..=59).contains(&om) {
+                return None;
+            }
+            let total = (oh * 60 + om) * 60;
+            if *sign == b'+' { total } else { -total }
+        }
+        _ => return None,
+    };
+    let days = days_from_civil(year, month, day)?;
+    days.checked_mul(86_400)?
+        .checked_add(hour * 3600 + minute * 60 + second.min(59))?
+        .checked_sub(offset_secs)
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Window {
     #[serde(default)]
     pub label: Option<String>,
     pub minutes: i64,
     pub used_percent: u8,
-    pub resets_at: Option<DateTime<Utc>>,
+    pub resets_at: Option<i64>,
 }
 
 impl Window {
@@ -73,15 +159,15 @@ impl Window {
 
     pub fn reset_text(&self) -> Option<String> {
         self.resets_at
-            .map(|time| time.with_timezone(&Local).format("%d/%m %H:%M").to_string())
+            .and_then(navalia_shell::system::format_local_ddmm_hhmm)
     }
 
     pub fn left_percent(&self) -> u8 {
         100u8.saturating_sub(self.used_percent.min(100))
     }
 
-    pub fn reset_countdown(&self, now: DateTime<Utc>) -> Option<String> {
-        let secs = (self.resets_at? - now).num_seconds();
+    pub fn reset_countdown(&self, now_secs: i64) -> Option<String> {
+        let secs = self.resets_at? - now_secs;
         if secs <= 0 {
             return None;
         }
@@ -117,14 +203,14 @@ impl Default for ProviderUsage {
 
 impl ProviderUsage {
     pub fn compact_text(&self) -> String {
-        self.compact_text_at(Utc::now())
+        self.compact_text_at(now_unix_secs())
     }
 
-    pub fn compact_text_at(&self, now: DateTime<Utc>) -> String {
+    pub fn compact_text_at(&self, now_secs: i64) -> String {
         if let Some(window) = self.five_hour_window() {
             let left = window.left_percent();
             if left == 0
-                && let Some(countdown) = window.reset_countdown(now)
+                && let Some(countdown) = window.reset_countdown(now_secs)
             {
                 return countdown;
             }
@@ -177,7 +263,7 @@ impl Snapshot {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(usize)]
 pub enum Provider {
     Claude,
@@ -298,6 +384,29 @@ impl ActiveProviders {
         }
         active
     }
+}
+
+/// Cached version of [`active_providers`] for frequent UI-thread bar refreshes.
+pub fn cached_active_providers() -> ActiveProviders {
+    static CACHE: std::sync::OnceLock<Mutex<Option<(Instant, ActiveProviders)>>> =
+        std::sync::OnceLock::new();
+    const TTL: Duration = Duration::from_secs(5);
+    let cell = CACHE.get_or_init(|| Mutex::new(None));
+    let guard = cell
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((at, providers)) = *guard
+        && at.elapsed() < TTL
+    {
+        return providers;
+    }
+    drop(guard);
+    let fresh = active_providers();
+    let mut guard = cell
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = Some((Instant::now(), fresh));
+    fresh
 }
 
 /// Only show a provider while its local client is running. A stored login by
@@ -480,29 +589,7 @@ pub fn logo(provider: Provider) -> Option<&'static IconImage> {
 }
 
 fn decode_logo(bytes: &[u8]) -> Option<IconImage> {
-    let mut reader = png::Decoder::new(std::io::Cursor::new(bytes))
-        .read_info()
-        .ok()?;
-    let mut rgba = vec![0; reader.output_buffer_size()?];
-    let output = reader.next_frame(&mut rgba).ok()?;
-    if output.color_type != png::ColorType::Rgba || output.bit_depth != png::BitDepth::Eight {
-        return None;
-    }
-    let mut bgra = Vec::with_capacity(output.buffer_size());
-    for pixel in rgba[..output.buffer_size()].as_chunks::<4>().0 {
-        let alpha = u16::from(pixel[3]);
-        bgra.extend_from_slice(&[
-            (u16::from(pixel[2]) * alpha / 255) as u8,
-            (u16::from(pixel[1]) * alpha / 255) as u8,
-            (u16::from(pixel[0]) * alpha / 255) as u8,
-            pixel[3],
-        ]);
-    }
-    Some(IconImage {
-        width: output.width,
-        height: output.height,
-        bgra,
-    })
+    navalia_shell::imagery::decode(bytes, 128, 1_000_000)
 }
 
 pub struct Monitor {
@@ -569,6 +656,26 @@ impl Monitor {
         }
         self.last_started = Some(Instant::now());
         self.last_active = targets;
+        if !has_any_local_source(targets) {
+            let mut stored = self
+                .current
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (index, previous) in stored.providers.iter_mut().enumerate() {
+                let provider = Provider::ALL[index];
+                if targets.has(provider) {
+                    let fallback = match provider {
+                        Provider::Antigravity | Provider::Gemini => unavailable(),
+                        Provider::Claude | Provider::Codex | Provider::OpenCode | Provider::Zai => {
+                            sign_in()
+                        }
+                    };
+                    merge(previous, fallback);
+                }
+            }
+            self.running.store(false, Ordering::Release);
+            return;
+        }
         let current = Arc::clone(&self.current);
         let running = Arc::clone(&self.running);
         let alive = Arc::clone(&self.alive);
@@ -596,6 +703,7 @@ impl Monitor {
 }
 
 pub fn worker_main(filter: Option<&str>) -> anyhow::Result<()> {
+    navalia_shell::power::run_as_background_process();
     let active = filter.map_or_else(active_providers, ActiveProviders::from_cli_arg);
     serde_json::to_writer(std::io::stdout().lock(), &fetch_all(active))?;
     Ok(())
@@ -699,8 +807,19 @@ fn merge(previous: &mut ProviderUsage, fetched: ProviderUsage) {
 }
 
 fn fetch_all(active: ActiveProviders) -> Snapshot {
-    let Ok(client) = Client::builder().timeout(Duration::from_secs(6)).build() else {
-        return unavailable_snapshot();
+    let client = std::cell::OnceCell::new();
+    let get_client = || {
+        client
+            .get_or_init(|| {
+                Client::new(concat!("Navalia/", env!("CARGO_PKG_VERSION"), " (usage)"))
+                    .ok()
+                    .map(|client| {
+                        client
+                            .with_https_only(true)
+                            .with_timeout(Duration::from_secs(6))
+                    })
+            })
+            .as_ref()
     };
     Snapshot {
         providers: std::array::from_fn(|index| {
@@ -709,14 +828,76 @@ fn fetch_all(active: ActiveProviders) -> Snapshot {
                 return ProviderUsage::default();
             }
             match provider {
-                Provider::Claude => fetch_claude(&client),
-                Provider::Codex => fetch_codex(&client),
+                Provider::Claude => get_client().map_or_else(unavailable, fetch_claude),
+                Provider::Codex => get_client().map_or_else(unavailable, fetch_codex),
                 Provider::Antigravity => fetch_antigravity().unwrap_or_else(unavailable),
-                Provider::Gemini => fetch_gemini(&client),
-                Provider::OpenCode => fetch_opencode(&client),
-                Provider::Zai => fetch_zai(&client),
+                Provider::Gemini => get_client().map_or_else(unavailable, fetch_gemini),
+                Provider::OpenCode => get_client().map_or_else(unavailable, fetch_opencode),
+                Provider::Zai => get_client().map_or_else(unavailable, fetch_zai),
             }
         }),
+    }
+}
+
+fn has_any_local_source(targets: ActiveProviders) -> bool {
+    Provider::ALL
+        .into_iter()
+        .any(|provider| targets.has(provider) && has_local_source(provider))
+}
+
+fn has_local_source(provider: Provider) -> bool {
+    let home_dir = home();
+    match provider {
+        Provider::Claude => env::var_os("CLAUDE_CONFIG_DIR")
+            .map(PathBuf::from)
+            .or_else(|| home_dir.map(|path| path.join(".claude")))
+            .is_some_and(|root| root.join(".credentials.json").exists()),
+        Provider::Codex => env::var_os("CODEX_HOME")
+            .map(PathBuf::from)
+            .or_else(|| home_dir.map(|path| path.join(".codex")))
+            .is_some_and(|root| {
+                root.join("auth.json").exists()
+                    || root.join("sessions").is_dir()
+                    || root.join("archived_sessions").is_dir()
+            }),
+        Provider::Antigravity => home_dir
+            .map(|path| path.join(".gemini/antigravity/daemon"))
+            .and_then(|dir| fs::read_dir(dir).ok())
+            .is_some_and(|mut entries| {
+                entries.any(|entry| {
+                    entry.ok().is_some_and(|entry| {
+                        entry
+                            .file_name()
+                            .to_str()
+                            .is_some_and(|name| name.starts_with("hub_") && name.ends_with(".json"))
+                    })
+                })
+            }),
+        Provider::Gemini => {
+            home_dir.is_some_and(|path| path.join(".gemini/oauth_creds.json").exists())
+        }
+        Provider::OpenCode => {
+            env::var("OPENCODE_API_KEY")
+                .ok()
+                .is_some_and(|key| opencode_usable_key(&key).is_some())
+                || opencode_auth_path(
+                    env::var_os("XDG_DATA_HOME").map(PathBuf::from).as_deref(),
+                    home_dir.as_deref(),
+                )
+                .is_some_and(|path| path.exists())
+        }
+        Provider::Zai => {
+            env::var("ZAI_API_KEY")
+                .ok()
+                .or_else(|| env::var("ZHIPU_API_KEY").ok())
+                .is_some_and(|key| zai_usable_key(&key).is_some())
+                || zai_auth_paths(
+                    env::var_os("XDG_DATA_HOME").map(PathBuf::from).as_deref(),
+                    home_dir.as_deref(),
+                )
+                .into_iter()
+                .any(|path| path.exists())
+        }
     }
 }
 
@@ -772,18 +953,18 @@ fn fetch_claude(client: &Client) -> ProviderUsage {
     else {
         return sign_in();
     };
-    let Ok(response) = client
-        .get("https://api.anthropic.com/api/oauth/usage")
-        .bearer_auth(token)
-        .header("anthropic-beta", "oauth-2025-04-20")
-        .send()
-    else {
+    let auth = format!("Bearer {token}");
+    let headers = [
+        ("Authorization", auth.as_str()),
+        ("anthropic-beta", "oauth-2025-04-20"),
+    ];
+    let Ok(response) = client.get("https://api.anthropic.com/api/oauth/usage", &headers) else {
         return unavailable();
     };
-    if response.status().as_u16() == 401 || response.status().as_u16() == 403 {
+    if response.status() == 401 || response.status() == 403 {
         return sign_in();
     }
-    let Ok(body) = response.error_for_status().and_then(|value| value.text()) else {
+    let Ok(body) = response.text() else {
         return unavailable();
     };
     let Ok(value) = serde_json::from_str::<Value>(&body) else {
@@ -817,23 +998,23 @@ fn fetch_codex(client: &Client) -> ProviderUsage {
     else {
         return local_codex(&root).unwrap_or_else(sign_in);
     };
-    let mut request = client
-        .get("https://chatgpt.com/backend-api/wham/usage")
-        .bearer_auth(token);
+    let auth = format!("Bearer {token}");
+    let mut headers = Vec::with_capacity(2);
+    headers.push(("Authorization", auth.as_str()));
     if let Some(account) = credentials
         .pointer("/tokens/account_id")
         .and_then(Value::as_str)
         .filter(|account| !account.is_empty())
     {
-        request = request.header("ChatGPT-Account-ID", account);
+        headers.push(("ChatGPT-Account-ID", account));
     }
-    let Ok(response) = request.send() else {
+    let Ok(response) = client.get("https://chatgpt.com/backend-api/wham/usage", &headers) else {
         return local_codex(&root).unwrap_or_else(unavailable);
     };
-    if response.status().as_u16() == 401 || response.status().as_u16() == 403 {
+    if response.status() == 401 || response.status() == 403 {
         return local_codex(&root).unwrap_or_else(sign_in);
     }
-    let Ok(body) = response.error_for_status().and_then(|value| value.text()) else {
+    let Ok(body) = response.text() else {
         return local_codex(&root).unwrap_or_else(unavailable);
     };
     let Ok(value) = serde_json::from_str::<Value>(&body) else {
@@ -857,21 +1038,18 @@ fn fetch_opencode(client: &Client) -> ProviderUsage {
 }
 
 fn fetch_opencode_go(client: &Client, token: &str) -> ProviderUsage {
-    let Ok(response) = client
-        .get("https://opencode.ai/zen/go/v1/usage")
-        .bearer_auth(token)
-        .header("Accept", "application/json")
-        .send()
-    else {
+    let auth = format!("Bearer {token}");
+    let headers = [
+        ("Authorization", auth.as_str()),
+        ("Accept", "application/json"),
+    ];
+    let Ok(response) = client.get("https://opencode.ai/zen/go/v1/usage", &headers) else {
         return unavailable();
     };
-    if response.status().as_u16() == 401 {
+    if response.status() == 401 {
         return sign_in();
     }
-    let Ok(body) = response
-        .error_for_status()
-        .and_then(|response| response.text())
-    else {
+    let Ok(body) = response.text() else {
         return unavailable();
     };
     let Ok(value) = serde_json::from_str::<Value>(&body) else {
@@ -965,15 +1143,13 @@ fn parse_opencode(value: &Value) -> Vec<Window> {
             .get("resetsAt")
             .or_else(|| lane.get("resets_at"))
             .and_then(Value::as_str)
-            .and_then(|time| DateTime::parse_from_rfc3339(time).ok())
-            .map(|time| time.with_timezone(&Utc))
+            .and_then(parse_rfc3339_unix_secs)
             .or_else(|| {
                 lane.get("resetInSec")
                     .or_else(|| lane.get("reset_in_sec"))
                     .and_then(Value::as_i64)
                     .filter(|seconds| *seconds >= 0)
-                    .and_then(|seconds| Utc::now().timestamp().checked_add(seconds))
-                    .and_then(|seconds| DateTime::from_timestamp(seconds, 0))
+                    .and_then(|seconds| now_unix_secs().checked_add(seconds))
             });
         Some(Window {
             label: None,
@@ -1001,19 +1177,15 @@ fn fetch_zai_quota(client: &Client, token: &str) -> ProviderUsage {
         "https://api.z.ai/api/monitor/usage/quota/limit",
         "https://open.bigmodel.cn/api/monitor/usage/quota/limit",
     ] {
-        let Ok(response) = client
-            .get(endpoint)
-            .header("Authorization", token)
-            .header("Accept", "application/json")
-            .send()
-        else {
+        let headers = [("Authorization", token), ("Accept", "application/json")];
+        let Ok(response) = client.get(endpoint, &headers) else {
             continue;
         };
-        let status = response.status().as_u16();
+        let status = response.status();
         if status == 401 || status == 403 {
             return sign_in();
         }
-        let Ok(body) = response.error_for_status().and_then(|resp| resp.text()) else {
+        let Ok(body) = response.text() else {
             continue;
         };
         let Ok(value) = serde_json::from_str::<Value>(&body) else {
@@ -1137,7 +1309,7 @@ fn parse_zai(value: &Value) -> Vec<Window> {
         let resets_at = entry
             .get("nextResetTime")
             .and_then(Value::as_i64)
-            .and_then(DateTime::from_timestamp_millis);
+            .map(|ms| ms.div_euclid(1000));
         windows.push(Window {
             label: None,
             minutes,
@@ -1169,18 +1341,23 @@ fn fetch_gemini(client: &Client) -> ProviderUsage {
     if auth
         .get("expiry_date")
         .and_then(Value::as_i64)
-        .is_some_and(|expiry_ms| expiry_ms < Utc::now().timestamp_millis() + 60_000)
+        .is_some_and(|expiry_ms| expiry_ms < now_unix_millis() + 60_000)
     {
         return sign_in();
     }
+    let auth_header = format!("Bearer {token}");
+    let headers = [
+        ("Authorization", auth_header.as_str()),
+        ("Content-Type", "application/json"),
+    ];
     let project = client
-        .post("https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist")
-        .bearer_auth(token)
-        .header("Content-Type", "application/json")
-        .body(r#"{"metadata":{"ideType":"GEMINI_CLI","pluginType":"GEMINI"}}"#)
-        .send()
+        .post(
+            "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
+            &headers,
+            br#"{"metadata":{"ideType":"GEMINI_CLI","pluginType":"GEMINI"}}"#,
+        )
         .ok()
-        .filter(|response| response.status().is_success())
+        .filter(navalia_shell::http::Response::is_success)
         .and_then(|response| response.text().ok())
         .and_then(|body| serde_json::from_str::<Value>(&body).ok())
         .and_then(|value| value.get("cloudaicompanionProject").cloned())
@@ -1189,22 +1366,17 @@ fn fetch_gemini(client: &Client) -> ProviderUsage {
         || "{}".to_owned(),
         |project| serde_json::json!({"project": project}).to_string(),
     );
-    let Ok(response) = client
-        .post("https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota")
-        .bearer_auth(token)
-        .header("Content-Type", "application/json")
-        .body(body)
-        .send()
-    else {
+    let Ok(response) = client.post(
+        "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota",
+        &headers,
+        body.as_bytes(),
+    ) else {
         return unavailable();
     };
-    if matches!(response.status().as_u16(), 401 | 403) {
+    if matches!(response.status(), 401 | 403) {
         return unavailable();
     }
-    let Ok(body) = response
-        .error_for_status()
-        .and_then(|response| response.text())
-    else {
+    let Ok(body) = response.text() else {
         return unavailable();
     };
     let Ok(value) = serde_json::from_str::<Value>(&body) else {
@@ -1232,11 +1404,11 @@ fn fetch_antigravity() -> Option<ProviderUsage> {
         .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
         .collect::<Vec<_>>();
     files.sort_unstable_by_key(|(modified, _)| std::cmp::Reverse(*modified));
-    let client = Client::builder()
-        .timeout(Duration::from_millis(700))
-        .danger_accept_invalid_certs(true)
-        .build()
-        .ok()?;
+    let client = Client::new(concat!("Navalia/", env!("CARGO_PKG_VERSION"), " (usage)"))
+        .ok()?
+        .with_https_only(false)
+        .with_allow_insecure_localhost(true)
+        .with_timeout(Duration::from_millis(700));
     for (_, path) in files.into_iter().take(8) {
         let Ok(contents) = fs::read(path) else {
             continue;
@@ -1265,17 +1437,19 @@ fn fetch_antigravity() -> Option<ProviderUsage> {
                 let endpoint = format!(
                     "{scheme}://127.0.0.1:{port}/exa.language_server_pb.LanguageServerService/{method}"
                 );
-                let Ok(response) = client
-                    .post(endpoint)
-                    .header("X-Codeium-Csrf-Token", token)
-                    .header("Connect-Protocol-Version", "1")
-                    .header("Content-Type", "application/json")
-                    .body(r#"{"metadata":{"ideName":"antigravity","extensionName":"antigravity","locale":"en","ideVersion":"unknown"}}"#)
-                    .send()
-                else {
+                let headers = [
+                    ("X-Codeium-Csrf-Token", token),
+                    ("Connect-Protocol-Version", "1"),
+                    ("Content-Type", "application/json"),
+                ];
+                let Ok(response) = client.post(
+                    &endpoint,
+                    &headers,
+                    br#"{"metadata":{"ideName":"antigravity","extensionName":"antigravity","locale":"en","ideVersion":"unknown"}}"#,
+                ) else {
                     continue;
                 };
-                let Ok(body) = response.error_for_status().and_then(|value| value.text()) else {
+                let Ok(body) = response.text() else {
                     continue;
                 };
                 let Ok(value) = serde_json::from_str::<Value>(&body) else {
@@ -1336,8 +1510,7 @@ fn parse_antigravity(value: &Value) -> Vec<Window> {
                 .pointer("/remaining/resetTime")
                 .or_else(|| bucket.get("resetTime"))
                 .and_then(Value::as_str)
-                .and_then(|time| DateTime::parse_from_rfc3339(time).ok())
-                .map(|time| time.with_timezone(&Utc));
+                .and_then(parse_rfc3339_unix_secs);
             windows.push(Window {
                 label: None,
                 minutes,
@@ -1385,8 +1558,7 @@ fn parse_antigravity_legacy(value: &Value) -> Vec<Window> {
             let resets_at = model
                 .pointer("/quotaInfo/resetTime")
                 .and_then(Value::as_str)
-                .and_then(|time| DateTime::parse_from_rfc3339(time).ok())
-                .map(|time| time.with_timezone(&Utc));
+                .and_then(parse_rfc3339_unix_secs);
             Some(Window {
                 label: Some(family.to_owned()),
                 minutes: 0,
@@ -1429,8 +1601,7 @@ fn parse_gemini(value: &Value) -> Vec<Window> {
                 .1
                 .get("resetTime")
                 .and_then(Value::as_str)
-                .and_then(|time| DateTime::parse_from_rfc3339(time).ok())
-                .map(|time| time.with_timezone(&Utc));
+                .and_then(parse_rfc3339_unix_secs);
             Some(Window {
                 label: Some(family.to_owned()),
                 minutes: 0,
@@ -1503,8 +1674,8 @@ fn scan_rollout(path: &std::path::Path) -> Option<ProviderUsage> {
         let fetched_at = record
             .get("timestamp")
             .and_then(Value::as_str)
-            .and_then(|text| DateTime::parse_from_rfc3339(text).ok())
-            .and_then(|time| u64::try_from(time.timestamp()).ok())
+            .and_then(parse_rfc3339_unix_secs)
+            .and_then(|seconds| u64::try_from(seconds).ok())
             .map(|seconds| UNIX_EPOCH + Duration::from_secs(seconds));
         return Some(ProviderUsage {
             state: State::Ready,
@@ -1522,10 +1693,7 @@ fn parse_local_codex(limits: &Value) -> Vec<Window> {
             let entry = limits.get(key)?;
             let used_percent = percent(entry.get("used_percent")?)?;
             let minutes = entry.get("window_minutes")?.as_i64()?;
-            let resets_at = entry
-                .get("resets_at")
-                .and_then(Value::as_i64)
-                .and_then(|seconds| DateTime::from_timestamp(seconds, 0));
+            let resets_at = entry.get("resets_at").and_then(Value::as_i64);
             Some(Window {
                 label: None,
                 minutes,
@@ -1550,8 +1718,7 @@ fn parse_claude(value: &Value) -> Vec<Window> {
             let resets_at = entry
                 .get("resets_at")
                 .and_then(Value::as_str)
-                .and_then(|text| DateTime::parse_from_rfc3339(text).ok())
-                .map(|time| time.with_timezone(&Utc));
+                .and_then(parse_rfc3339_unix_secs);
             Some(Window {
                 label: None,
                 minutes,
@@ -1569,10 +1736,7 @@ fn parse_codex(value: &Value) -> Vec<Window> {
             let entry = value.get("rate_limit")?.get(key)?;
             let used_percent = percent(entry.get("used_percent")?)?;
             let minutes = entry.get("limit_window_seconds")?.as_i64()? / 60;
-            let resets_at = entry
-                .get("reset_at")
-                .and_then(Value::as_i64)
-                .and_then(|seconds| DateTime::from_timestamp(seconds, 0));
+            let resets_at = entry.get("reset_at").and_then(Value::as_i64);
             Some(Window {
                 label: None,
                 minutes,
@@ -1633,11 +1797,8 @@ mod tests {
         }}));
         assert_eq!(windows.len(), 3);
         assert_eq!(
-            windows[0]
-                .resets_at
-                .map(|time| time.to_rfc3339())
-                .as_deref(),
-            Some("2026-11-20T22:00:00+00:00")
+            windows[0].resets_at,
+            parse_rfc3339_unix_secs("2026-11-20T22:00:00Z")
         );
         assert!(windows[1].resets_at.is_some());
         assert!(windows[2].resets_at.is_none());
@@ -1921,16 +2082,10 @@ mod tests {
         assert_eq!(windows.len(), 2);
         assert_eq!(windows[0].title(), "5 h");
         assert_eq!(windows[0].used_percent, 10);
-        assert_eq!(
-            windows[0].resets_at,
-            DateTime::from_timestamp_millis(1795286560510)
-        );
+        assert_eq!(windows[0].resets_at, Some(1_795_286_560));
         assert_eq!(windows[1].title(), "7 d");
         assert_eq!(windows[1].used_percent, 38);
-        assert_eq!(
-            windows[1].resets_at,
-            DateTime::from_timestamp_millis(1795744817983)
-        );
+        assert_eq!(windows[1].resets_at, Some(1_795_744_817));
     }
 
     #[test]
@@ -2036,8 +2191,22 @@ mod tests {
     }
 
     #[test]
+    fn rfc3339_parser_handles_leap_day_fractional_seconds_and_offsets() {
+        let base = parse_rfc3339_unix_secs("2024-02-29T23:59:30Z");
+        assert_eq!(parse_rfc3339_unix_secs("2024-02-29T23:59:30.987Z"), base);
+        assert_eq!(parse_rfc3339_unix_secs("2024-03-01T02:59:30+03:00"), base);
+        assert_eq!(parse_rfc3339_unix_secs("2024-02-29T18:59:30-05:00"), base);
+        assert_eq!(parse_rfc3339_unix_secs("2023-02-29T00:00:00Z"), None);
+        assert_eq!(parse_rfc3339_unix_secs("not-a-timestamp"), None);
+    }
+
+    #[test]
     fn five_hour_left_percent_and_exhausted_countdown_format_cleanly() -> anyhow::Result<()> {
-        let now = DateTime::parse_from_rfc3339("2026-11-26T17:00:00Z")?.with_timezone(&Utc);
+        let ts = |value: &str| {
+            parse_rfc3339_unix_secs(value)
+                .ok_or_else(|| anyhow::anyhow!("invalid RFC3339 timestamp: {value}"))
+        };
+        let now = ts("2026-11-26T17:00:00Z")?;
         let usage = ready(vec![
             Window {
                 label: None,
@@ -2049,9 +2218,7 @@ mod tests {
                 label: None,
                 minutes: 300,
                 used_percent: 100,
-                resets_at: Some(
-                    DateTime::parse_from_rfc3339("2026-11-26T19:35:00Z")?.with_timezone(&Utc),
-                ),
+                resets_at: Some(ts("2026-11-26T19:35:00Z")?),
             },
         ]);
         assert_eq!(usage.five_hour_window().map(|w| w.minutes), Some(300));
@@ -2061,9 +2228,7 @@ mod tests {
             label: None,
             minutes: 300,
             used_percent: 100,
-            resets_at: Some(
-                DateTime::parse_from_rfc3339("2026-11-26T19:00:00Z")?.with_timezone(&Utc),
-            ),
+            resets_at: Some(ts("2026-11-26T19:00:00Z")?),
         }]);
         assert_eq!(exact_hours.compact_text_at(now), "2h");
 
@@ -2071,9 +2236,7 @@ mod tests {
             label: None,
             minutes: 300,
             used_percent: 100,
-            resets_at: Some(
-                DateTime::parse_from_rfc3339("2026-11-26T17:42:00Z")?.with_timezone(&Utc),
-            ),
+            resets_at: Some(ts("2026-11-26T17:42:00Z")?),
         }]);
         assert_eq!(mins_only.compact_text_at(now), "42m");
 
@@ -2081,9 +2244,7 @@ mod tests {
             label: None,
             minutes: 300,
             used_percent: 100,
-            resets_at: Some(
-                DateTime::parse_from_rfc3339("2026-11-26T16:59:00Z")?.with_timezone(&Utc),
-            ),
+            resets_at: Some(ts("2026-11-26T16:59:00Z")?),
         }]);
         assert_eq!(past_reset.compact_text_at(now), "0%");
 
@@ -2091,9 +2252,7 @@ mod tests {
             label: None,
             minutes: 300,
             used_percent: 27,
-            resets_at: Some(
-                DateTime::parse_from_rfc3339("2026-11-26T19:35:00Z")?.with_timezone(&Utc),
-            ),
+            resets_at: Some(ts("2026-11-26T19:35:00Z")?),
         }]);
         assert_eq!(remaining.compact_text_at(now), "73%");
         assert_eq!(

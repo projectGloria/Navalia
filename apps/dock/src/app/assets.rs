@@ -14,11 +14,12 @@ use super::{
 impl App {
     /// `wanted` is the pixel side icons are drawn at: their magnified size.
     pub(super) fn prepare_assets(&mut self, wanted: u32, scale: f32, light: bool, edge: DockEdge) {
-        if self.assets_for != (scale, light, wanted, edge) {
+        let show_labels = self.config.show_hover_labels;
+        if self.assets_for != (scale, light, wanted, edge, show_labels) {
             self.assets.clear();
             self.remove_label = None;
             self.placeholder = None;
-            self.assets_for = (scale, light, wanted, edge);
+            self.assets_for = (scale, light, wanted, edge, show_labels);
         }
         if self.remove_label.is_none() {
             self.remove_label = self.gfx.label_brush(text().remove, scale, light, edge).ok();
@@ -26,6 +27,7 @@ impl App {
         if self.placeholder.is_none() {
             self.placeholder = self.gfx.placeholder_brush(wanted, light).ok();
         }
+        let mut drop_ready: Vec<(String, &'static str)> = Vec::new();
         for entry in &self.entries {
             let Some(id) = entry.id.as_ref() else {
                 continue;
@@ -57,27 +59,30 @@ impl App {
                     })
                     .ok()
                     .or_else(|| self.placeholder.clone());
-                let names: Vec<String> = entry
-                    .members
-                    .iter()
-                    .map(|member| {
-                        self.icons
-                            .peek(member, "")
-                            .map_or_else(|| fallback_name(member), |visual| visual.name.clone())
-                    })
-                    .collect();
-                let label = self
-                    .gfx
-                    .label_brush(
-                        &shorten(&names.join(", "), GROUP_LABEL_CHARS),
-                        scale,
-                        light,
-                        edge,
-                    )
-                    .inspect_err(|error| {
-                        navalia_shell::log::line(&format!("group label `{id}`: {error:#}"));
-                    })
-                    .ok();
+                let label = if show_labels {
+                    let names: Vec<String> = entry
+                        .members
+                        .iter()
+                        .map(|member| {
+                            self.icons
+                                .peek(member, "")
+                                .map_or_else(|| fallback_name(member), |visual| visual.name.clone())
+                        })
+                        .collect();
+                    self.gfx
+                        .label_brush(
+                            &shorten(&names.join(", "), GROUP_LABEL_CHARS),
+                            scale,
+                            light,
+                            edge,
+                        )
+                        .inspect_err(|error| {
+                            navalia_shell::log::line(&format!("group label `{id}`: {error:#}"));
+                        })
+                        .ok()
+                } else {
+                    None
+                };
                 self.assets.insert(
                     id.clone(),
                     Asset {
@@ -106,8 +111,12 @@ impl App {
                 continue;
             }
             if let Some(hwnd) = window_of(id) {
-                let title = shorten(&tracker::title(hwnd), WINDOW_TITLE_CHARS);
-                let label = self.gfx.label_brush(&title, scale, light, edge).ok();
+                let label = if show_labels {
+                    let title = shorten(&tracker::title(hwnd), WINDOW_TITLE_CHARS);
+                    self.gfx.label_brush(&title, scale, light, edge).ok()
+                } else {
+                    None
+                };
                 self.assets.insert(
                     id.clone(),
                     Asset {
@@ -119,8 +128,10 @@ impl App {
                 continue;
             }
             if id == START_ID {
-                let icon = start_icon().and_then(|image| self.gfx.icon_brush(&image, wanted).ok());
-                let label = self.gfx.label_brush(text().start, scale, light, edge).ok();
+                let icon = start_icon().and_then(|image| self.gfx.icon_brush(image, wanted).ok());
+                let label = show_labels
+                    .then(|| self.gfx.label_brush(text().start, scale, light, edge).ok())
+                    .flatten();
                 self.assets.insert(
                     id.clone(),
                     Asset {
@@ -149,14 +160,18 @@ impl App {
                         .ok()
                 })
                 .or_else(|| self.placeholder.clone());
-            let name = visual.map_or_else(|| fallback_name(id), |visual| visual.name.clone());
-            let label = self
-                .gfx
-                .label_brush(&name, scale, light, edge)
-                .inspect_err(|error| {
-                    navalia_shell::log::line(&format!("label `{id}`: {error:#}"));
-                })
-                .ok();
+            let label = if show_labels {
+                let name = visual.map_or_else(|| fallback_name(id), |visual| visual.name.clone());
+                self.gfx
+                    .label_brush(&name, scale, light, edge)
+                    .inspect_err(|error| {
+                        navalia_shell::log::line(&format!("label `{id}`: {error:#}"));
+                    })
+                    .ok()
+            } else {
+                None
+            };
+            let uploaded_icon = visual.is_some();
             self.assets.insert(
                 id.clone(),
                 Asset {
@@ -165,6 +180,18 @@ impl App {
                     drawn_for: Vec::new(),
                 },
             );
+            if uploaded_icon {
+                drop_ready.push((id.clone(), variant));
+            }
+        }
+        for (id, variant) in drop_ready {
+            let in_group = self
+                .entries
+                .iter()
+                .any(|entry| entry.role == Role::Group && entry.members.contains(&id));
+            if !in_group {
+                self.icons.drop_pixels(&id, variant);
+            }
         }
         let entries = &self.entries;
         self.assets
@@ -189,7 +216,6 @@ impl App {
         }
         for id in &loaded {
             self.assets.remove(id);
-            self.names.remove(id);
         }
         // A group's tile and label show its apps' icons and names.
         let groups: Vec<String> = self
@@ -202,8 +228,7 @@ impl App {
             self.assets.remove(id);
         }
         self.stage = None;
-        self.refresh()?;
-        self.update_menu_bar_app()
+        self.refresh()
     }
 
     pub(super) fn refresh_live_icon(&mut self, hwnd: isize) -> Result<()> {
@@ -215,7 +240,17 @@ impl App {
         else {
             return Ok(());
         };
-        let Some((hicon, image)) = navalia_shell::icons::dynamic_window_icon(hwnd) else {
+        let now = std::time::Instant::now();
+        if self.live_icon_checked.get(&hwnd).is_some_and(|at| {
+            now.saturating_duration_since(*at) < std::time::Duration::from_millis(150)
+        }) {
+            return Ok(());
+        }
+        self.live_icon_checked.insert(hwnd, now);
+        let cached_hicon = self.live_icons.get(&app_id).map(|(hicon, _)| *hicon);
+        let Some((hicon, image)) =
+            navalia_shell::icons::dynamic_window_icon_if_changed(hwnd, cached_hicon)
+        else {
             return Ok(());
         };
         if self
@@ -226,37 +261,50 @@ impl App {
             return Ok(());
         }
         self.live_icons.insert(app_id.clone(), (hicon, image));
+        let in_group = self
+            .entries
+            .iter()
+            .any(|entry| entry.role == Role::Group && entry.members.contains(&app_id));
+        let wanted = self.assets_for.2;
+        if !in_group
+            && wanted > 0
+            && let Some(stage) = &mut self.stage
+            && let Some(asset) = self.assets.get_mut(&app_id)
+            && let Some((_, image)) = self.live_icons.get(&app_id)
+            && self
+                .entries
+                .iter()
+                .any(|entry| entry.id.as_deref() == Some(app_id.as_str()))
+        {
+            let side = wanted.min(image.width);
+            if let Ok(brush) = self.gfx.icon_brush(image, side) {
+                for (index, entry) in self.entries.iter().enumerate() {
+                    if entry.id.as_deref() == Some(app_id.as_str()) {
+                        stage.scene.set_slot_icon(index, Some(&brush))?;
+                    }
+                }
+                asset.icon = Some(brush);
+                return Ok(());
+            }
+        }
         self.assets.remove(&app_id);
         self.stage = None;
         self.refresh()
     }
 }
 
-fn start_icon() -> Option<navalia_shell::icons::IconImage> {
-    let bytes = include_bytes!("../../../../assets/start-icon.png");
-    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
-    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
-    let mut reader = decoder.read_info().ok()?;
-    let mut rgba = vec![0; reader.output_buffer_size()?];
-    let output = reader.next_frame(&mut rgba).ok()?;
-    if output.color_type != png::ColorType::Rgba || output.bit_depth != png::BitDepth::Eight {
-        return None;
-    }
-    let mut bgra = Vec::with_capacity(output.buffer_size());
-    for pixel in rgba[..output.buffer_size()].as_chunks::<4>().0 {
-        let alpha = u16::from(pixel[3]);
-        bgra.extend_from_slice(&[
-            (u16::from(pixel[2]) * alpha / 255) as u8,
-            (u16::from(pixel[1]) * alpha / 255) as u8,
-            (u16::from(pixel[0]) * alpha / 255) as u8,
-            pixel[3],
-        ]);
-    }
-    Some(navalia_shell::icons::IconImage {
-        width: output.width,
-        height: output.height,
-        bgra,
-    })
+fn start_icon() -> Option<&'static navalia_shell::icons::IconImage> {
+    static START_ICON: std::sync::OnceLock<Option<navalia_shell::icons::IconImage>> =
+        std::sync::OnceLock::new();
+    START_ICON
+        .get_or_init(|| {
+            navalia_shell::imagery::decode(
+                include_bytes!("../../../../assets/start-icon.png"),
+                256,
+                2_000_000,
+            )
+        })
+        .as_ref()
 }
 
 #[cfg(test)]
@@ -267,8 +315,8 @@ mod start_icon_tests {
     #[test]
     fn start_icon_decodes_embedded_png() -> Result<()> {
         let icon = start_icon().context("embedded start-icon.png should decode")?;
-        assert_eq!((icon.width, icon.height), (512, 512));
-        assert_eq!(icon.bgra.len(), 512 * 512 * 4);
+        assert_eq!((icon.width, icon.height), (256, 256));
+        assert_eq!(icon.bgra.len(), 256 * 256 * 4);
         Ok(())
     }
 }

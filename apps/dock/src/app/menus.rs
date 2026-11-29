@@ -60,6 +60,22 @@ pub(super) fn run_outside(outside: Outside) {
     };
     match outside {
         Outside::Open(id) => submit(ShellAction::Open { id }),
+        Outside::MenuBar(launch) => match launch {
+            super::MenuBarLaunch::QuickSettings => launcher::open_quick_settings(),
+            super::MenuBarLaunch::Notifications => launcher::open_notifications(),
+            super::MenuBarLaunch::Clock { target } => match target {
+                // A target that no longer opens (an uninstalled app) falls
+                // back to what the clock always opened.
+                Some(target) if launcher::open(&target).is_ok() => {}
+                _ => launcher::open_notifications(),
+            },
+            super::MenuBarLaunch::Power => launcher::open_power_settings(),
+            super::MenuBarLaunch::Network => launcher::open_network_list(),
+            super::MenuBarLaunch::Search => launcher::open_search(),
+            super::MenuBarLaunch::TaskView => launcher::open_task_view(),
+            super::MenuBarLaunch::Bluetooth => launcher::open_bluetooth(),
+            super::MenuBarLaunch::HiddenIcons { anchor } => launcher::toggle_hidden_icons(anchor),
+        },
         Outside::OpenStart => launcher::open_start_menu(),
         Outside::Activate(windows) => launcher::activate(&windows),
         Outside::Minimize(windows) => launcher::minimize(&windows),

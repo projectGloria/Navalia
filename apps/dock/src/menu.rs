@@ -320,7 +320,7 @@ impl Popup {
         // Labels first: they decide the width.
         struct Label {
             normal: LabelBrush,
-            selected: LabelBrush,
+            selected: Option<LabelBrush>,
         }
         let mut labels: Vec<Option<Label>> = Vec::with_capacity(items.len());
         let mut headers: Vec<Option<LabelBrush>> = Vec::with_capacity(items.len());
@@ -339,7 +339,9 @@ impl Popup {
                 MenuItem::Action { label, .. } => {
                     let (text, _) = strip_mnemonic(label);
                     let normal = gfx.text_brush_sized(&text, scale, FONT, false, ink)?;
-                    let selected = gfx.text_brush_sized(&text, scale, FONT, false, Ink::Light)?;
+                    let selected = (!dark)
+                        .then(|| gfx.text_brush_sized(&text, scale, FONT, false, Ink::Light))
+                        .transpose()?;
                     text_width = text_width.max(normal.width);
                     Some(Label { normal, selected })
                 }
@@ -415,8 +417,10 @@ impl Popup {
                         Ok(group.cast()?)
                     };
                     let normal = place(&brushes.normal)?;
-                    let selected = place(&brushes.selected)?;
-                    selected.SetIsVisible(false)?;
+                    let selected = brushes.selected.as_ref().map(&place).transpose()?;
+                    if let Some(selected) = &selected {
+                        selected.SetIsVisible(false)?;
+                    }
                     if let Some(icon) = icon {
                         let side = px(ICON);
                         // A white glyph made for a dark taskbar (Edge's tasks)
@@ -424,11 +428,10 @@ impl Popup {
                         // selection it stays white, as the text does.
                         let normal_icon =
                             (!dark && is_white_glyph(icon)).then(|| tinted(icon, DARK_GLYPH));
-                        let pairs = [
-                            (&normal, normal_icon.as_ref().unwrap_or(icon)),
-                            (&selected, icon),
-                        ];
-                        for (visual, image) in pairs {
+                        for (visual, image) in
+                            std::iter::once((&normal, normal_icon.as_ref().unwrap_or(icon)))
+                                .chain(selected.iter().map(|s| (s, icon)))
+                        {
                             // A bad icon costs only the icon, not the menu.
                             let Ok(brush) = gfx.icon_brush(image, side as u32) else {
                                 continue;
@@ -445,7 +448,9 @@ impl Popup {
                         }
                     }
                     if *checked {
-                        for (visual, mark_ink) in [(&normal, ink), (&selected, Ink::Light)] {
+                        for (visual, mark_ink) in std::iter::once((&normal, ink))
+                            .chain(selected.iter().map(|s| (s, Ink::Light)))
+                        {
                             let mark =
                                 gfx.glyph_brush(&[(CHECK_MARK, 1.0)], scale * 0.75, mark_ink)?;
                             let group: ContainerVisual = visual.cast()?;
@@ -466,7 +471,7 @@ impl Popup {
                         top,
                         height: row_height,
                         normal: Some(normal),
-                        selected: Some(selected),
+                        selected,
                     });
                     top += row_height;
                 }

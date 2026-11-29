@@ -10,7 +10,13 @@
 mod updater;
 mod wallpapers;
 
-use std::{env, io, path::PathBuf, process::Command, sync::Mutex};
+use std::{
+    env, io,
+    path::PathBuf,
+    process::Command,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 use navalia_config::Config;
 use navalia_shell::{autostart, dock_link, launcher};
@@ -22,13 +28,19 @@ fn dock_exe() -> io::Result<PathBuf> {
     Ok(env::current_exe()?.with_file_name("navalia.exe"))
 }
 
-#[tauri::command]
-fn get_config() -> Config {
+fn read_config_sync() -> Config {
     // Same recovery as the writer: a damaged file shows the last backup, so
     // what the window shows is what the next change is applied to.
     navalia_config::load_or_recover(&navalia_config::default_path())
         .ok()
         .flatten()
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+async fn get_config() -> Config {
+    tauri::async_runtime::spawn_blocking(read_config_sync)
+        .await
         .unwrap_or_default()
 }
 
@@ -39,12 +51,12 @@ fn default_config() -> Config {
 }
 
 #[tauri::command]
-async fn set_config(patch: serde_json::Map<String, serde_json::Value>) -> Result<Config, String> {
+async fn set_config(patch: serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let config = navalia_config::update_preferences(&navalia_config::default_path(), patch)
+        navalia_config::update_preferences(&navalia_config::default_path(), patch)
             .map_err(|error| error.to_string())?;
         dock_link::notify_config_changed();
-        Ok(config)
+        Ok(())
     })
     .await
     .map_err(|error| error.to_string())?
@@ -59,10 +71,12 @@ struct WindowsPreferences {
 }
 
 #[tauri::command]
-fn windows_preferences() -> WindowsPreferences {
-    WindowsPreferences {
+async fn windows_preferences() -> WindowsPreferences {
+    tauri::async_runtime::spawn_blocking(|| WindowsPreferences {
         animations: navalia_shell::system::animations_enabled(),
-    }
+    })
+    .await
+    .unwrap_or(WindowsPreferences { animations: true })
 }
 
 /// The page of Windows Settings with that switch: "Animation effects" on
@@ -168,23 +182,49 @@ async fn set_autostart(enabled: bool) -> Result<(), String> {
     .map_err(|error| error.to_string())?
 }
 
-/// The update found by the last check, kept until the user installs it.
+const UPDATE_CHECK_TTL: Duration = Duration::from_secs(600);
+
 #[derive(Default)]
-struct PendingUpdate(Mutex<Option<updater::AvailableUpdate>>);
+struct CachedUpdate {
+    checked_at: Option<Instant>,
+    update: Option<updater::AvailableUpdate>,
+}
+
+/// The update found by the last check, kept until the user installs it or TTL expires.
+#[derive(Default)]
+struct PendingUpdate(Mutex<CachedUpdate>);
+
+fn to_update_info(update: &updater::AvailableUpdate) -> UpdateInfo {
+    UpdateInfo {
+        version: update.version.clone(),
+        notes: update.notes.clone(),
+    }
+}
 
 /// Asks GitHub Releases for a newer version; returns it, if any. Settings
 /// handles update checks and wallpaper downloads; the dock's `--usage-worker`
 /// handles optional AI provider usage queries separately.
 #[tauri::command]
-async fn check_update(pending: State<'_, PendingUpdate>) -> Result<Option<UpdateInfo>, String> {
+async fn check_update(
+    pending: State<'_, PendingUpdate>,
+    force: Option<bool>,
+) -> Result<Option<UpdateInfo>, String> {
+    if !force.unwrap_or(false) {
+        let guard = pending.0.lock().map_err(|error| error.to_string())?;
+        if guard
+            .checked_at
+            .is_some_and(|at| at.elapsed() < UPDATE_CHECK_TTL)
+        {
+            return Ok(guard.update.as_ref().map(to_update_info));
+        }
+    }
     let update = tauri::async_runtime::spawn_blocking(updater::check)
         .await
         .map_err(|error| error.to_string())??;
-    let info = update.as_ref().map(|update| UpdateInfo {
-        version: update.version.clone(),
-        notes: update.notes.clone(),
-    });
-    *pending.0.lock().map_err(|error| error.to_string())? = update;
+    let info = update.as_ref().map(to_update_info);
+    let mut guard = pending.0.lock().map_err(|error| error.to_string())?;
+    guard.checked_at = Some(Instant::now());
+    guard.update = update;
     Ok(info)
 }
 
@@ -229,28 +269,9 @@ async fn wallpaper_preview(window: tauri::WebviewWindow) -> Option<String> {
     tauri::async_runtime::spawn_blocking(move || {
         use base64::Engine;
         let image = navalia_shell::imagery::wallpaper_preview(hwnd)?;
-        let mut rgba = image.bgra;
-        for pixel in rgba.as_chunks_mut::<4>().0 {
-            // Wallpaper decodes are opaque in normal use. Unpremultiply when
-            // a PNG wallpaper does carry alpha, before encoding straight RGBA.
-            let alpha = u32::from(pixel[3]);
-            pixel.swap(0, 2);
-            for value in &mut pixel[..3] {
-                *value = (u32::from(*value) * 255)
-                    .checked_div(alpha)
-                    .unwrap_or(0)
-                    .min(255) as u8;
-            }
-        }
-        let mut bytes = Vec::new();
-        {
-            let mut encoder = png::Encoder::new(&mut bytes, image.width, image.height);
-            encoder.set_color(png::ColorType::Rgba);
-            encoder.set_depth(png::BitDepth::Eight);
-            encoder.write_header().ok()?.write_image_data(&rgba).ok()?;
-        }
+        let bytes = navalia_shell::imagery::encode_jpeg(&image)?;
         Some(format!(
-            "data:image/png;base64,{}",
+            "data:image/jpeg;base64,{}",
             base64::engine::general_purpose::STANDARD.encode(bytes)
         ))
     })
@@ -271,6 +292,7 @@ async fn install_update(
         .0
         .lock()
         .map_err(|error| error.to_string())?
+        .update
         .clone()
         .ok_or("no pending update")?;
     let progress_app = app.clone();
@@ -299,7 +321,7 @@ const UPDATE_ARG: &str = "--update";
 /// chose in Settings. Exits when there is nothing to do or anything fails: the
 /// next try is tomorrow.
 async fn update_in_background(app: AppHandle) {
-    let config = get_config();
+    let config = get_config().await;
     let allowed = config.check_updates && config.auto_update;
     let found = if allowed {
         tauri::async_runtime::spawn_blocking(updater::check)

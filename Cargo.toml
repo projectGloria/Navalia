@@ -26,6 +26,13 @@ expect_used = "warn"
 [profile.release]
 lto = true
 codegen-units = 1
+opt-level = "s"
 strip = true
 # Abort immediately on panic so the --guard watchdog restores the taskbar.
 panic = "abort"
+
+[profile.release.package.navalia-core]
+opt-level = 3
+
+[profile.release.package.navalia-settings]
+opt-level = "z"

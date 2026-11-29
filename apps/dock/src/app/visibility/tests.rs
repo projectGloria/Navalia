@@ -77,6 +77,9 @@ impl Fixture {
             tracker: WindowTracker::default(),
             windows: Vec::new(),
             windowless_apps: Vec::new(),
+            process_watch: navalia_shell::tracker::ProcessExitWatch::default(),
+            session_locked: false,
+            last_foreground_handled: None,
             last_rects: HashMap::new(),
             entries: Vec::new(),
             icons: Visuals::new(visual, ASSETS_READY)?,
@@ -90,7 +93,8 @@ impl Fixture {
             attention_enabled: false,
             assets: HashMap::new(),
             live_icons: HashMap::new(),
-            assets_for: (0.0, false, 0, DockEdge::Bottom),
+            live_icon_checked: HashMap::new(),
+            assets_for: (0.0, false, 0, DockEdge::Bottom, false),
             placeholder: None,
             remove_label: None,
             config,
@@ -118,7 +122,6 @@ impl Fixture {
             menubar: None,
             edge_watch: None,
             dock_display: None,
-            names: HashMap::new(),
             calmed: Vec::new(),
             started: false,
             stage: None,
@@ -126,7 +129,11 @@ impl Fixture {
             hovered: None,
             hover_label_for: None,
             hover_label_ready: false,
+            tracking_leave: false,
+            defer_render: false,
+            render_dirty: false,
             lift_scratch: Vec::new(),
+            magnified_scratch: navalia_core::magnify::Magnified::default(),
             group_view: None,
             group_was_open: None,
             ghost: None,
@@ -276,5 +283,32 @@ fn native_hiding_clears_overlap_when_automatic_hiding_takes_precedence() -> Resu
         app.slide.target, 0.0,
         "smart-only mode shows an unobstructed desktop"
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "Native timer regression; only hidden test-owned windows, no user settings writes"]
+fn fullscreen_timer_uses_unified_visual_hwnd_and_clears_when_idle() -> Result<()> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        KillTimer, MSG, PM_REMOVE, PeekMessageW, SetTimer, WM_TIMER,
+    };
+
+    let _queue = queue()?;
+    let mut fixture = Fixture::new()?;
+    let app = &mut fixture.app;
+    unsafe {
+        SetTimer(
+            Some(app.visual),
+            super::super::FULLSCREEN_TIMER,
+            super::super::SYNC_DELAY_MS,
+            None,
+        );
+    }
+    app.update_fullscreen()?;
+    assert!(unsafe { KillTimer(Some(app.visual), super::super::FULLSCREEN_TIMER).is_ok() });
+    let mut msg = MSG::default();
+    assert!(!unsafe {
+        PeekMessageW(&mut msg, Some(app.visual), WM_TIMER, WM_TIMER, PM_REMOVE).as_bool()
+    });
     Ok(())
 }

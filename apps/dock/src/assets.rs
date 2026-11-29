@@ -47,8 +47,9 @@ pub struct Visuals {
 
 impl Visuals {
     pub fn new(window: HWND, message: u32) -> Result<Self> {
-        Self::start(window, message, |id, variant| {
-            IconCache::default()
+        let cache = IconCache::default();
+        Self::start(window, message, move |id, variant| {
+            cache
                 .get_variant(id, variant, ICON_SIZE)
                 .inspect_err(|error| navalia_shell::log::line(&format!("{error}")))
                 .ok()
@@ -126,6 +127,13 @@ impl Visuals {
             id: id.to_owned(),
             variant,
         };
+        if self
+            .ready
+            .get(&request)
+            .is_some_and(|entry| entry.as_ref().is_some_and(|v| v.icon.bgra.is_empty()))
+        {
+            self.ready.remove(&request);
+        }
         if !self.ready.contains_key(&request)
             && !self.pending.contains(&request)
             && self.requests.try_send(request.clone()).is_ok()
@@ -133,6 +141,22 @@ impl Visuals {
             self.pending.insert(request.clone());
         }
         self.ready.get(&request).and_then(Option::as_ref)
+    }
+
+    /// Drops the cached CPU pixel buffer once the GPU texture is uploaded, keeping
+    /// the app's name while allowing a later reload if DPI/theme changes.
+    pub fn drop_pixels(&mut self, id: &str, variant: &'static str) {
+        let request = Request {
+            id: id.to_owned(),
+            variant,
+        };
+        if let Some(Some(visual)) = self.ready.get_mut(&request)
+            && !visual.icon.bgra.is_empty()
+        {
+            visual.icon.bgra = Vec::new();
+            visual.icon.width = 0;
+            visual.icon.height = 0;
+        }
     }
 
     /// Like `get`, but only reads what is loaded already: several loaded

@@ -443,7 +443,7 @@ impl App {
     pub(super) fn sync_break_timer(&mut self) {
         // SAFETY: A timer on our own window.
         unsafe {
-            if self.config.mascot && self.config.mascot_break_reminder {
+            if !self.session_locked && self.config.mascot && self.config.mascot_break_reminder {
                 SetTimer(Some(self.input), BREAK_TIMER, BREAK_CHECK_MS, None);
             } else {
                 let _ = KillTimer(Some(self.input), BREAK_TIMER);
@@ -495,7 +495,8 @@ impl App {
             return;
         }
         let until = until.or_else(|| {
-            tracker::is_running(&id).then_some(RUNNING_LAUNCH_HOPS * bounce::HOP_SECONDS)
+            (self.roster.is_running(&id) || tracker::is_running(&id))
+                .then_some(RUNNING_LAUNCH_HOPS * bounce::HOP_SECONDS)
         });
         self.bounces.entry(id).or_insert(Bounce {
             start: Instant::now(),

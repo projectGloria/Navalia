@@ -18,6 +18,7 @@ use windows::Win32::{
 };
 
 pub const CHANGED: u32 = WM_APP + 26;
+const WAKE_THREAD: u32 = WM_APP + 27;
 const DWELL: Duration = Duration::from_millis(250);
 const MENU_DWELL: Duration = Duration::from_millis(150);
 const EDGE_DEPTH: i32 = 2;
@@ -25,7 +26,6 @@ const NEAR_EDGE_PX: i32 = 64;
 const SAMPLE_ACTIVE_MS: u32 = 80;
 const SAMPLE_MOVING_MS: u32 = 160;
 const SAMPLE_IDLE_MS: u32 = 400;
-const SAMPLE_DORMANT_MS: u32 = 1_000;
 const IDLE_BACKOFF_AFTER: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -52,6 +52,8 @@ pub enum Reveal {
 #[derive(Default)]
 struct Edges {
     window: isize,
+    thread: u32,
+    paused: bool,
     top: Option<RECT>,
     /// The displays a hidden dock can be revealed on, and the edge it sits on.
     screens: Vec<RECT>,
@@ -63,6 +65,8 @@ struct Edges {
 
 static EDGES: Mutex<Edges> = Mutex::new(Edges {
     window: 0,
+    thread: 0,
+    paused: false,
     top: None,
     screens: Vec::new(),
     dock_edge: DockEdge::Bottom,
@@ -105,14 +109,18 @@ impl Edges {
     }
 
     fn desired_interval_ms(&self, point: POINT, moved: bool, idle_for: Duration) -> u32 {
-        if self.top.is_none() && self.screens.is_empty() {
-            return SAMPLE_DORMANT_MS;
+        if self.paused || (self.top.is_none() && self.screens.is_empty()) {
+            return 0;
         }
-        if self.target.is_some() || self.near_edge(point, NEAR_EDGE_PX) {
+        if self.target.is_some() {
             return SAMPLE_ACTIVE_MS;
         }
         if moved || idle_for < IDLE_BACKOFF_AFTER {
-            return SAMPLE_MOVING_MS;
+            return if self.near_edge(point, NEAR_EDGE_PX) {
+                SAMPLE_ACTIVE_MS
+            } else {
+                SAMPLE_MOVING_MS
+            };
         }
         SAMPLE_IDLE_MS
     }
@@ -173,13 +181,61 @@ fn lock() -> MutexGuard<'static, Edges> {
     EDGES.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn wake_thread(thread: u32) {
+    if thread != 0 {
+        // SAFETY: Posting to the queue created before `thread` was stored.
+        unsafe {
+            let _ = PostThreadMessageW(thread, WAKE_THREAD, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+fn active_thread(edges: &Edges) -> u32 {
+    if !edges.paused && (edges.top.is_some() || !edges.screens.is_empty()) {
+        edges.thread
+    } else {
+        0
+    }
+}
+
 pub fn set_menu_bar(top: Option<RECT>) {
-    lock().set_top(top);
+    let thread = {
+        let mut edges = lock();
+        edges.set_top(top);
+        active_thread(&edges)
+    };
+    wake_thread(thread);
 }
 
 /// The displays a hidden dock can come out on, from `edge` of each.
 pub fn set_dock_monitors(screens: Vec<RECT>, edge: DockEdge) {
-    lock().set_screens(screens, edge);
+    let thread = {
+        let mut edges = lock();
+        edges.set_screens(screens, edge);
+        active_thread(&edges)
+    };
+    wake_thread(thread);
+}
+
+/// Pauses or resumes cursor edge watching (e.g. while session is locked).
+pub fn set_paused(paused: bool) {
+    let thread = {
+        let mut edges = lock();
+        if edges.paused == paused {
+            return;
+        }
+        edges.paused = paused;
+        if paused {
+            edges.target = None;
+            edges.entered = None;
+            0
+        } else if edges.top.is_some() || !edges.screens.is_empty() {
+            edges.thread
+        } else {
+            0
+        }
+    };
+    wake_thread(thread);
 }
 
 pub fn poll(point: POINT) -> Reveal {
@@ -217,34 +273,51 @@ impl EdgeWatch {
         let join = thread::Builder::new()
             .name("navalia-edge".into())
             .spawn(move || {
+                navalia_shell::power::set_thread_efficiency(true);
                 // SAFETY: This thread owns the message queue and timer.
                 unsafe {
                     let mut msg = MSG::default();
                     let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
                     let mut interval_ms = SAMPLE_ACTIVE_MS;
-                    let timer = SetTimer(None, 0, interval_ms, None);
-                    if timer == 0 {
-                        let _ = sender.send(Err(windows::core::Error::from_thread()));
-                        return;
-                    }
+                    let mut timer = match SetTimer(None, 0, interval_ms, None) {
+                        0 => {
+                            let _ = sender.send(Err(windows::core::Error::from_thread()));
+                            return;
+                        }
+                        id => Some(id),
+                    };
                     let _ = sender.send(Ok(GetCurrentThreadId()));
                     let mut last_point = None;
                     let mut last_move = Instant::now();
                     while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-                        if msg.message == WM_TIMER {
+                        if msg.message == WM_TIMER || msg.message == WAKE_THREAD {
                             let next_ms = sample_cursor(&mut last_point, &mut last_move);
-                            if next_ms != interval_ms {
-                                interval_ms = next_ms;
-                                SetTimer(None, timer, interval_ms, None);
+                            if next_ms == 0 {
+                                if let Some(id) = timer.take() {
+                                    let _ = KillTimer(None, id);
+                                }
+                                interval_ms = 0;
+                            } else if next_ms != interval_ms {
+                                let id = SetTimer(None, timer.unwrap_or(0), next_ms, None);
+                                if id != 0 {
+                                    timer = Some(id);
+                                    interval_ms = next_ms;
+                                }
                             }
                         }
                     }
-                    let _ = KillTimer(None, timer);
+                    if let Some(id) = timer {
+                        let _ = KillTimer(None, id);
+                    }
                 }
             })?;
         match receiver.recv() {
             Ok(Ok(thread)) => {
-                lock().window = window.0 as isize;
+                {
+                    let mut edges = lock();
+                    edges.window = window.0 as isize;
+                    edges.thread = thread;
+                }
                 Ok(Self {
                     thread,
                     join: Some(join),
@@ -265,6 +338,7 @@ impl Drop for EdgeWatch {
         {
             let mut edges = lock();
             edges.window = 0;
+            edges.thread = 0;
             edges.pointer_screen = None;
             edges.target = None;
             edges.entered = None;
@@ -280,6 +354,11 @@ impl Drop for EdgeWatch {
 }
 
 fn sample_cursor(last_point: &mut Option<POINT>, last_move: &mut Instant) -> u32 {
+    if let Ok(edges) = EDGES.try_lock()
+        && (edges.paused || (edges.top.is_none() && edges.screens.is_empty()))
+    {
+        return 0;
+    }
     let mut point = POINT::default();
     // SAFETY: The output is live and this thread only reads cursor position.
     if unsafe { GetCursorPos(&mut point) }.is_err() {
@@ -537,7 +616,7 @@ mod tests {
         };
         assert_eq!(
             edges.desired_interval_ms(POINT { x: 500, y: 500 }, false, Duration::from_secs(10)),
-            SAMPLE_DORMANT_MS
+            0
         );
         edges.set_screens(vec![screen], DockEdge::Bottom);
         edges.observe(POINT { x: 500, y: 500 }, Instant::now());
@@ -549,9 +628,19 @@ mod tests {
             edges.desired_interval_ms(POINT { x: 500, y: 500 }, false, Duration::from_secs(3)),
             SAMPLE_IDLE_MS
         );
+        // Idle near the edge without an active edge dwell backs off too instead of spinning at 80 ms forever.
         assert_eq!(
             edges.desired_interval_ms(POINT { x: 500, y: 1050 }, false, Duration::from_secs(3)),
+            SAMPLE_IDLE_MS
+        );
+        assert_eq!(
+            edges.desired_interval_ms(POINT { x: 500, y: 1050 }, true, Duration::ZERO),
             SAMPLE_ACTIVE_MS
+        );
+        edges.paused = true;
+        assert_eq!(
+            edges.desired_interval_ms(POINT { x: 500, y: 1050 }, true, Duration::ZERO),
+            0
         );
     }
 }

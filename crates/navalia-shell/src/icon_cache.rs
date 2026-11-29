@@ -10,7 +10,6 @@
 
 use std::{
     fs,
-    hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -88,7 +87,7 @@ impl IconCache {
             || stamp_of(source),
             |(file, index)| location_stamp(file, *index),
         );
-        if let Some(cached) = fs::read(&path).ok().and_then(|bytes| decode(&bytes, stamp)) {
+        if let Some(cached) = fs::read(&path).ok().and_then(|bytes| decode(bytes, stamp)) {
             return Ok(cached);
         }
 
@@ -107,11 +106,20 @@ impl IconCache {
     }
 
     fn entry_path(&self, id: &str, size: u32) -> PathBuf {
-        let mut hasher = DefaultHasher::new();
-        id.hash(&mut hasher);
-        self.folder
-            .join(format!("{:016x}-{size}.bin", hasher.finish()))
+        let hash = fnv1a_update(FNV1A_OFFSET, id.as_bytes());
+        self.folder.join(format!("{hash:016x}-{size}.bin"))
     }
+}
+
+const FNV1A_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV1A_PRIME: u64 = 0x0100_0000_01b3;
+
+fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV1A_PRIME);
+    }
+    hash
 }
 
 fn stamp_of(id: &str) -> u64 {
@@ -129,9 +137,10 @@ fn stamp_of(id: &str) -> u64 {
 /// chosen or the file is updated. It never equals a day number, so entries
 /// cached the old way (issue #15) are read again.
 fn location_stamp(file: &str, index: i32) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    (file.to_lowercase(), index, stamp_of(file)).hash(&mut hasher);
-    hasher.finish() | (1 << 63)
+    let mut hash = fnv1a_update(FNV1A_OFFSET, file.to_lowercase().as_bytes());
+    hash = fnv1a_update(hash, &index.to_le_bytes());
+    hash = fnv1a_update(hash, &stamp_of(file).to_le_bytes());
+    hash | (1 << 63)
 }
 
 fn encode(visual: &AppVisual, stamp: u64) -> Vec<u8> {
@@ -147,7 +156,7 @@ fn encode(visual: &AppVisual, stamp: u64) -> Vec<u8> {
     bytes
 }
 
-fn decode(bytes: &[u8], expected_stamp: u64) -> Option<AppVisual> {
+fn decode(mut bytes: Vec<u8>, expected_stamp: u64) -> Option<AppVisual> {
     let (header, rest) = bytes.split_at_checked(HEADER_LEN)?;
     let (magic, header) = header.split_first_chunk::<4>()?;
     let (stamp, header) = header.split_first_chunk::<8>()?;
@@ -158,20 +167,25 @@ fn decode(bytes: &[u8], expected_stamp: u64) -> Option<AppVisual> {
         return None;
     }
 
+    let name_len = u32::from_le_bytes(*name_len) as usize;
     let (width, height) = (u32::from_le_bytes(*width), u32::from_le_bytes(*height));
-    let (name, bgra) = rest.split_at_checked(u32::from_le_bytes(*name_len) as usize)?;
+    let (name, bgra) = rest.split_at_checked(name_len)?;
     let pixel_len = (width as usize)
         .checked_mul(height as usize)?
         .checked_mul(4)?;
     if bgra.len() != pixel_len {
         return None;
     }
+    let name = String::from_utf8(name.to_vec()).ok()?;
+    let data_offset = HEADER_LEN + name_len;
+    bytes.copy_within(data_offset.., 0);
+    bytes.truncate(pixel_len);
     Some(AppVisual {
-        name: String::from_utf8(name.to_vec()).ok()?,
+        name,
         icon: IconImage {
             width,
             height,
-            bgra: bgra.to_vec(),
+            bgra: bytes,
         },
     })
 }
@@ -193,25 +207,26 @@ mod tests {
 
     #[test]
     fn decode_should_return_what_encode_stored() {
-        assert_eq!(decode(&encode(&sample(), 7), 7), Some(sample()));
+        assert_eq!(decode(encode(&sample(), 7), 7), Some(sample()));
     }
 
     #[test]
     fn decode_should_reject_a_stale_entry() {
-        assert_eq!(decode(&encode(&sample(), 7), 8), None);
+        assert_eq!(decode(encode(&sample(), 7), 8), None);
     }
 
     #[test]
     fn decode_should_reject_a_truncated_entry() {
-        let bytes = encode(&sample(), 7);
-        assert_eq!(decode(&bytes[..bytes.len() - 1], 7), None);
+        let mut bytes = encode(&sample(), 7);
+        bytes.pop();
+        assert_eq!(decode(bytes, 7), None);
     }
 
     #[test]
     fn decode_should_reject_another_format() {
         let mut bytes = encode(&sample(), 7);
         bytes[0] = b'X';
-        assert_eq!(decode(&bytes, 7), None);
+        assert_eq!(decode(bytes, 7), None);
     }
 
     #[test]
@@ -219,7 +234,7 @@ mod tests {
         let mut bytes = encode(&sample(), 7);
         bytes[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
         bytes[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert_eq!(decode(&bytes, 7), None);
+        assert_eq!(decode(bytes, 7), None);
     }
 
     #[test]
