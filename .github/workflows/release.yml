@@ -117,7 +117,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force sign/binaries | Out-Null
-          Copy-Item target/release/navalia.exe sign/binaries/navalia.exe
+          Copy-Item target/release/Navalia.exe sign/binaries/Navalia.exe
           Copy-Item target/release/navalia-settings.exe sign/binaries/navalia-settings.exe
 
       - name: Upload the programs to sign
@@ -151,17 +151,17 @@ jobs:
         run: |
           ./scripts/Assert-Authenticode.ps1 -Mode $env:SIGNING_MODE `
             -ProductionThumbprint $env:PRODUCTION_THUMBPRINT -ReportDirectory sign/verification-binaries `
-            -Path sign/binaries-signed/navalia.exe,sign/binaries-signed/navalia-settings.exe
+            -Path sign/binaries-signed/Navalia.exe,sign/binaries-signed/navalia-settings.exe
 
       - name: Stage release binaries
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force stage | Out-Null
           if ($env:SIGNING_MODE -eq 'Unsigned') {
-            Copy-Item target/release/navalia.exe stage/navalia.exe -Force
+            Copy-Item target/release/Navalia.exe stage/Navalia.exe -Force
             Copy-Item target/release/navalia-settings.exe stage/navalia-settings.exe -Force
           } else {
-            Copy-Item sign/binaries-signed/navalia.exe stage/navalia.exe -Force
+            Copy-Item sign/binaries-signed/Navalia.exe stage/Navalia.exe -Force
             Copy-Item sign/binaries-signed/navalia-settings.exe stage/navalia-settings.exe -Force
           }
 
@@ -177,7 +177,7 @@ jobs:
         shell: pwsh
         run: |
           ./scripts/Assert-ReleaseAntivirus.ps1 -ReportDirectory antivirus-report `
-            -Path stage/navalia.exe,stage/navalia-settings.exe
+            -Path stage/Navalia.exe,stage/navalia-settings.exe
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

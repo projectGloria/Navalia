@@ -1,7 +1,7 @@
 id = "Navalia"
 name = "Navalia"
 version = "0.2.3"
-main_exe = "navalia.exe"
+main_exe = "Navalia.exe"
 icon = "assets/brand/navalia.ico"
 accent = "#38bdf8"
 description = "macOS-inspired dock and menu bar for Windows"
