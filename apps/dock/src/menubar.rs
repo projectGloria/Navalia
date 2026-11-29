@@ -59,9 +59,9 @@ use windows::{
         },
         UI::WindowsAndMessaging::{
             CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
-            GetCursorPos, GetWindowLongPtrW, HHOOK, HWND_TOP, HWND_TOPMOST, IDC_ARROW, KillTimer,
-            LoadCursorW, MA_NOACTIVATE, MSLLHOOKSTRUCT, PBT_POWERSETTINGCHANGE, PostMessageW,
-            RegisterClassW, SWP_NOZORDER, SetCursor, SetTimer, SetWindowLongPtrW,
+            GetCursorPos, GetWindowLongPtrW, HHOOK, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IsWindow,
+            KillTimer, LoadCursorW, MA_NOACTIVATE, MSLLHOOKSTRUCT, PBT_POWERSETTINGCHANGE,
+            PostMessageW, RegisterClassW, SWP_NOZORDER, SetCursor, SetTimer, SetWindowLongPtrW,
             SetWindowsHookExW, UnhookWindowsHookEx, WH_MOUSE_LL, WINDOWPOS, WM_APP,
             WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE,
             WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
@@ -437,6 +437,7 @@ impl Look {
     pub(super) fn panel_content_height(&self) -> f32 {
         match self.panel {
             Some(Island::Music) => 180.0,
+            Some(Island::Volume) => 184.0,
             Some(Island::Usage) => {
                 74.0 + Provider::ALL
                     .into_iter()
@@ -466,6 +467,7 @@ impl Look {
 enum Island {
     Music,
     Usage,
+    Volume,
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -533,6 +535,7 @@ struct VolumeControls {
     fill: CompositionRoundedRectangleGeometry,
     value: SpriteVisual,
     geometry: IslandGeometry,
+    track_width: f32,
     height: f32,
     position_percent: Option<u8>,
     label_percent: u8,
@@ -606,13 +609,13 @@ impl VolumeControls {
         if self.position_percent == Some(percent) {
             return Ok(());
         }
-        let px = |v| self.geometry.px(v);
+        let radius = self.track_width / 2.0;
         let filled = self.height * f32::from(percent) / 100.0;
-        self.fill.SetSize(Vector2::new(px(4.0), filled))?;
+        self.fill.SetSize(Vector2::new(self.track_width, filled))?;
         self.fill
             .SetOffset(Vector2::new(0.0, self.height - filled))?;
         self.fill
-            .SetCornerRadius(Vector2::new(px(2.0), px(2.0).min(filled / 2.0)))?;
+            .SetCornerRadius(Vector2::new(radius, radius.min(filled / 2.0)))?;
         self.position_percent = Some(percent);
         Ok(())
     }
@@ -729,6 +732,7 @@ pub struct MenuBar {
     triggers_span: Span,
     music_trigger_span: Span,
     usage_trigger_span: Span,
+    sound_trigger_span: Span,
     panel_span: Span,
     island_hits: Vec<IslandHit>,
     outside_click_hook: Option<HHOOK>,
@@ -754,8 +758,8 @@ pub struct MenuBar {
     hidden: Vec<String>,
     /// `Config::menu_bar_shelf`, with each entry's icon.
     shelf: Vec<ShelfItem>,
-    /// Drawn shelf icons by path, with the side they were drawn at.
-    shelf_brushes: HashMap<String, (u32, CompositionSurfaceBrush)>,
+    /// Drawn shelf icons by path, with the side and live tray serial they were drawn at.
+    shelf_brushes: HashMap<String, (u32, u64, CompositionSurfaceBrush)>,
 }
 
 unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -773,7 +777,7 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             {
                 // SAFETY: This window stores its dock visual handle in user data.
                 let dock = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
-                if dock != 0 {
+                if dock != 0 && unsafe { IsWindow(Some(HWND(dock as *mut _))).as_bool() } {
                     pos.hwndInsertAfter = HWND(dock as *mut _);
                 }
             }
@@ -1080,6 +1084,7 @@ impl MenuBar {
             triggers_span: Span::default(),
             music_trigger_span: Span::default(),
             usage_trigger_span: Span::default(),
+            sound_trigger_span: Span::default(),
             panel_span: Span::default(),
             island_hits: Vec::new(),
             outside_click_hook: None,

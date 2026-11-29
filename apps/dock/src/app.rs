@@ -100,6 +100,7 @@ pub use lifecycle::{request_quit, run};
 
 /// These constants are not named in the `windows` crate.
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const HSHELL_WINDOWCREATED: usize = 1;
 const HSHELL_WINDOWACTIVATED: usize = 4;
 const HSHELL_RUDEAPPACTIVATED: usize = 0x8004;
 const HSHELL_FLASH: usize = 0x8006;
@@ -136,6 +137,7 @@ const ASSETS_READY: u32 = WM_APP + 8;
 /// The guard also checks graphics health while the scene is otherwise idle.
 pub(crate) const HEALTH_CHECK: u32 = WM_APP + 9;
 const TASKBAR_PREFS_CHANGED: u32 = WM_APP + 10;
+const SYNC_NOW: u32 = WM_APP + 13;
 
 /// Magnification range, in icons on either side of the cursor.
 const RANGE_IN_ICONS: f32 = 3.0;
@@ -242,6 +244,10 @@ const BREAK_CHECK_MS: u32 = 60_000;
 /// dock and menu bar back on top once its slide settles.
 const RAISE_TIMER: usize = 19;
 const RAISE_DELAY_MS: u32 = 16;
+const PROCESS_WATCH_TIMER: usize = 20;
+const PROCESS_WATCH_FAST_MS: u32 = 350;
+const PROCESS_WATCH_SLOW_MS: u32 = 1_500;
+const HOVER_LABEL_TIMER: usize = 21;
 const DRAG_POLL_MS: u32 = 16;
 
 /// Screen-edge strip that reveals a hidden dock, in physical pixels.
@@ -301,6 +307,7 @@ static CLOAK_HOOK: AtomicIsize = AtomicIsize::new(0);
 static FOREGROUND_HOOK: AtomicIsize = AtomicIsize::new(0);
 static LOCATION_HOOK: AtomicIsize = AtomicIsize::new(0);
 static MOVESIZE_HOOK: AtomicIsize = AtomicIsize::new(0);
+static WINDOW_LIFECYCLE_HOOK: AtomicIsize = AtomicIsize::new(0);
 /// The window in front before the Alt+Tab switcher opened.
 static LAST_FRONT: AtomicIsize = AtomicIsize::new(0);
 
@@ -661,6 +668,7 @@ pub(crate) struct App {
     roster: Roster,
     tracker: WindowTracker,
     windows: Vec<TrackedWindow>,
+    windowless_apps: Vec<String>,
     /// Where each window was last seen on screen while not maximized, for
     /// the genie of snapped windows (see `tracker::rect_before_minimize`).
     last_rects: HashMap<isize, RECT>,
@@ -677,6 +685,8 @@ pub(crate) struct App {
     attention: Attention,
     attention_enabled: bool,
     assets: HashMap<String, Asset>,
+    /// Live runtime window icons (e.g. ThrottleStop red/green) keyed by app_id.
+    live_icons: HashMap<String, (isize, navalia_shell::icons::IconImage)>,
     /// Scale, theme and icon pixel size the cached assets were drawn for.
     /// Scale, theme, icon size and dock edge the assets were drawn for
     /// (labels point at their icon, so they depend on the edge).
@@ -732,6 +742,9 @@ pub(crate) struct App {
     stage: Option<Stage>,
     hovering: bool,
     hovered: Option<usize>,
+    hover_label_for: Option<usize>,
+    hover_label_ready: bool,
+    lift_scratch: Vec<f32>,
     /// A group's apps, unfolded above it after a click.
     group_view: Option<GroupView>,
     /// The group whose view a press on the dock closed: releasing on that

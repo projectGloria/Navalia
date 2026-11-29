@@ -3,7 +3,7 @@ use std::{fs, mem::size_of, path::Path};
 use thiserror::Error;
 use windows::{
     Win32::{
-        Foundation::{PROPERTYKEY, S_OK, SIZE},
+        Foundation::{HWND, LPARAM, PROPERTYKEY, S_OK, SIZE, WPARAM},
         Graphics::Gdi::{
             BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC,
             GetDIBits, GetObjectW, HBITMAP, ReleaseDC,
@@ -13,7 +13,11 @@ use windows::{
                 IShellItem, IShellItem2, IShellItemImageFactory, SHCreateItemFromParsingName,
                 SHDefExtractIconW, SIIGBF_ICONONLY,
             },
-            WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO},
+            WindowsAndMessaging::{
+                DestroyIcon, GCLP_HICON, GCLP_HICONSM, GetClassLongPtrW, GetIconInfo, HICON,
+                ICON_BIG, ICON_SMALL, ICONINFO, IsWindow, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
+                WM_GETICON,
+            },
         },
     },
     core::{GUID, HSTRING, Interface},
@@ -215,6 +219,46 @@ fn icon_at(path: &str, index: i32, size: u32) -> Option<IconImage> {
     }
     let icon = OwnedIcon(icon);
     icon_image(icon.0)
+}
+
+/// Returns the window's runtime `WM_SETICON` icon when it differs from the
+/// window class's static icon (e.g. apps like ThrottleStop that swap between
+/// red and green icons at runtime).
+#[must_use]
+pub fn dynamic_window_icon(hwnd: isize) -> Option<(isize, IconImage)> {
+    let window = HWND(hwnd as *mut _);
+    // SAFETY: Read-only window/class queries and a bounded-timeout WM_GETICON.
+    unsafe {
+        if !IsWindow(Some(window)).as_bool() {
+            return None;
+        }
+        let query = |kind: u32| -> usize {
+            let mut result = 0usize;
+            let ok = SendMessageTimeoutW(
+                window,
+                WM_GETICON,
+                WPARAM(kind as usize),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                50,
+                Some(&mut result),
+            );
+            if ok.0 != 0 { result } else { 0 }
+        };
+        let big = query(ICON_BIG);
+        let small = if big == 0 { query(ICON_SMALL) } else { 0 };
+        let hicon = if big != 0 { big } else { small };
+        if hicon == 0 {
+            return None;
+        }
+        let class_big = GetClassLongPtrW(window, GCLP_HICON);
+        let class_small = GetClassLongPtrW(window, GCLP_HICONSM);
+        if hicon == class_big || hicon == class_small {
+            return None;
+        }
+        let image = icon_image(HICON(hicon as *mut _))?;
+        Some((hicon as isize, image))
+    }
 }
 
 /// The pixels of `icon`, premultiplied; `None` for a monochrome icon. The

@@ -112,16 +112,6 @@ pub fn show(
     show_at(gfx, owner, items, anchor, dark, placement)
 }
 
-pub fn show_below(
-    gfx: &Gfx,
-    owner: HWND,
-    items: &[MenuItem],
-    anchor: POINT,
-    dark: bool,
-) -> Option<u32> {
-    show_at(gfx, owner, items, anchor, dark, Placement::Below)
-}
-
 /// Where a menu opens from its anchor point: above it, centred (an icon on
 /// a bottom dock), below it, or beside it, centred vertically (an icon on a
 /// side dock: to its right on a left dock, to its left on a right one).

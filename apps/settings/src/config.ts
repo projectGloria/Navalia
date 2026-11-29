@@ -58,6 +58,8 @@ export interface Config {
   /** Files, folders and apps on the menu bar shelf, in order. */
   menuBarShelf?: string[];
   showIndicators: boolean;
+  showHoverLabels?: boolean;
+  hoverLabelDelayMs?: number;
   showRecents: boolean;
   bounceOnOpen: boolean;
   mascot: boolean;

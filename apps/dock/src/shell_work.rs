@@ -173,8 +173,40 @@ impl<T: Send + 'static> Queue<T> {
 }
 
 struct Workers {
+    fast_launches: Queue<Action>,
     launches: Queue<Action>,
     files: Queue<Action>,
+}
+
+fn run_fast_launch(action: Action) {
+    thread_local! {
+        static COM_INIT: bool = {
+            // SAFETY: Suppresses system modal error popups and initializes an STA
+            // apartment once per persistent launch worker thread.
+            unsafe {
+                let _ = SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);
+                CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok()
+            }
+        };
+    }
+    COM_INIT.with(|_| {});
+    let result = match action {
+        Action::Open { id } => {
+            launcher::open_fast(&navalia_shell::pins::launch_target(&id).unwrap_or(id))
+        }
+        Action::OpenAsAdmin { id } => {
+            launcher::open_as_admin(&navalia_shell::pins::launch_target(&id).unwrap_or(id))
+        }
+        other => {
+            if let Err(error) = start_helper(other) {
+                navalia_shell::log::line(&format!("shell operation: {error:#}"));
+            }
+            return;
+        }
+    };
+    if let Err(error) = result {
+        navalia_shell::log::line(&format!("fast launch: {error:#}"));
+    }
 }
 
 impl Workers {
@@ -185,6 +217,7 @@ impl Workers {
             }
         };
         Ok(Self {
+            fast_launches: Queue::new(2, 16, run_fast_launch)?,
             launches: Queue::new(2, 16, execute)?,
             // Preserve file-operation order and avoid competing transfers.
             files: Queue::new(1, 4, execute)?,
@@ -198,7 +231,9 @@ pub fn dispatch(action: Action) -> Result<()> {
     let workers = workers
         .as_ref()
         .map_err(|error| anyhow::anyhow!("{error}"))?;
-    if action.modifies_files() {
+    if matches!(action, Action::Open { .. } | Action::OpenAsAdmin { .. }) {
+        workers.fast_launches.submit(action)
+    } else if action.modifies_files() {
         workers.files.submit(action)
     } else {
         workers.launches.submit(action)

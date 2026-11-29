@@ -588,6 +588,23 @@ export function App() {
                     onChange={(showIndicators) => update({ showIndicators })}
                   />
                 </Row>
+                <Row label={t.showHoverLabels} hint={t.showHoverLabelsHint}>
+                  <Toggle
+                    label={t.showHoverLabels}
+                    checked={config.showHoverLabels ?? false}
+                    onChange={(showHoverLabels) => update({ showHoverLabels })}
+                  />
+                </Row>
+                <SubRow label={t.hoverLabelDelay} open={config.showHoverLabels ?? false}>
+                  <Slider
+                    label={t.hoverLabelDelay}
+                    value={config.hoverLabelDelayMs ?? 400}
+                    min={0}
+                    max={2000}
+                    unit="ms"
+                    onChange={(hoverLabelDelayMs) => update({ hoverLabelDelayMs })}
+                  />
+                </SubRow>
                 <Row icon={<SettingIcon name="recents" />} label={t.showRecents} hint={t.showRecentsHint}>
                   <Toggle
                     label={t.showRecents}

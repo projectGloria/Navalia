@@ -242,7 +242,12 @@ impl MenuBar {
         };
         let active_providers = self.target_providers();
         let track = self.media.as_ref().and_then(media::Watch::snapshot);
-        self.panel = available_panel(self.panel, track.is_some(), active_providers.any());
+        self.panel = available_panel(
+            self.panel,
+            track.is_some(),
+            active_providers.any(),
+            self.status.volume.is_some(),
+        );
         if !active_providers.any() {
             if let Some(usage) = &mut self.usage {
                 usage.mark_inactive();
@@ -403,7 +408,12 @@ impl MenuBar {
             self.look = Some(look);
             return self.progress_tick(gfx);
         }
-        self.panel = available_panel(self.panel, look.track.is_some(), look.usage_enabled);
+        self.panel = available_panel(
+            self.panel,
+            look.track.is_some(),
+            look.usage_enabled,
+            look.status.volume.is_some(),
+        );
         look.panel = self.panel;
         self.apply_look(gfx, look)
     }
@@ -413,7 +423,12 @@ impl MenuBar {
             .usage
             .visible_providers(look.active_providers, look.usage_only_running);
         look.usage_enabled &= look.active_providers.any();
-        self.panel = available_panel(look.panel, look.track.is_some(), look.usage_enabled);
+        self.panel = available_panel(
+            look.panel,
+            look.track.is_some(),
+            look.usage_enabled,
+            look.status.volume.is_some(),
+        );
         look.panel = self.panel;
         if look.panel != Some(Island::Usage) {
             self.usage_scroll = 0.0;
@@ -422,7 +437,7 @@ impl MenuBar {
             .look
             .as_ref()
             .is_some_and(|old| old.screen != look.screen || old.scale != look.scale);
-        if look.panel != Some(Island::Music) || moved {
+        if !matches!(look.panel, Some(Island::Music | Island::Volume)) || moved {
             self.release_volume(None)?;
         }
         if self.look.as_ref() == Some(&look) {

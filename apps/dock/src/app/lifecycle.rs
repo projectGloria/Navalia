@@ -31,15 +31,15 @@ use windows::{
             Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
             Input::KeyboardAndMouse::{GetAsyncKeyState, VK_MENU, VK_TAB},
             WindowsAndMessaging::{
-                CreateWindowExW, DispatchMessageW, EVENT_OBJECT_CLOAKED,
-                EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
-                EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND,
-                FindWindowW, GetMessageW, IDC_ARROW, KillTimer, LoadCursorW, MSG, PM_REMOVE,
-                PeekMessageW, PostMessageW, RegisterClassW, RegisterShellHookWindow,
-                RegisterWindowMessageW, SetTimer, WINDOW_EX_STYLE, WINEVENT_OUTOFCONTEXT,
-                WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_QUIT, WNDCLASSW, WS_EX_LAYERED,
-                WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-                WS_EX_TRANSPARENT, WS_POPUP,
+                CreateWindowExW, DispatchMessageW, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY,
+                EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_UNCLOAKED,
+                EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
+                EVENT_SYSTEM_MOVESIZEEND, FindWindowW, GetMessageW, IDC_ARROW, KillTimer,
+                LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostMessageW, RegisterClassW,
+                RegisterShellHookWindow, RegisterWindowMessageW, SetTimer, WINDOW_EX_STYLE,
+                WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_QUIT, WNDCLASSW,
+                WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+                WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
             },
         },
     },
@@ -54,7 +54,7 @@ use super::{
     MAX_SNAPSHOTS, MINIMIZE_HOOK, MOVESIZE_HOOK, Outside, PINS_CHANGED, SHELL_HOOK, SYNC_DELAY_MS,
     SYNC_TIMER, TASKBAR_CREATED, TASKBAR_DELAY_MS, TASKBAR_MAX_ATTEMPTS, TASKBAR_PREFS_CHANGED,
     TASKBAR_TAKEN, TASKBAR_TIMER, UPDATE_AFTER_START, UPDATE_EVERY, UPDATE_RETRY, UPDATE_TIMER,
-    WINDOW_CLASS,
+    WINDOW_CLASS, WINDOW_LIFECYCLE_HOOK,
     events::{on_win_event, wndproc},
     feedback::query_bin_in_background,
     millis,
@@ -97,6 +97,16 @@ pub(super) fn is_tracked(hwnd: isize) -> bool {
                     .find(|window| window.hwnd == hwnd)
                     .is_some_and(|window| app.roster.is_running(&window.app_id))
             })
+        })
+    })
+}
+
+/// `true` if `hwnd` is currently in the dock's tracked window list.
+pub(super) fn is_tracked_window(hwnd: isize) -> bool {
+    APP.with(|cell| {
+        cell.try_borrow().is_ok_and(|app| {
+            app.as_ref()
+                .is_some_and(|app| app.windows.iter().any(|window| window.hwnd == hwnd))
         })
     })
 }
@@ -227,6 +237,7 @@ pub fn run() -> Result<()> {
             roster,
             tracker: WindowTracker::default(),
             windows: Vec::new(),
+            windowless_apps: Vec::new(),
             last_rects: HashMap::new(),
             entries: Vec::new(),
             icons: Visuals::new(visual, ASSETS_READY)?,
@@ -239,6 +250,7 @@ pub fn run() -> Result<()> {
             attention: Attention::default(),
             attention_enabled: status::taskbar_badges_enabled(),
             assets: HashMap::new(),
+            live_icons: HashMap::new(),
             assets_for: (0.0, false, 0, DockEdge::Bottom),
             placeholder: None,
             remove_label: None,
@@ -273,6 +285,9 @@ pub fn run() -> Result<()> {
             stage: None,
             hovering: false,
             hovered: None,
+            hover_label_for: None,
+            hover_label_ready: false,
+            lift_scratch: Vec::new(),
             group_view: None,
             group_was_open: None,
             ghost: None,
@@ -378,6 +393,16 @@ pub fn run() -> Result<()> {
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
         );
         MOVESIZE_HOOK.store(movesize_hook.0 as isize, Ordering::Relaxed);
+        let lifecycle_hook = SetWinEventHook(
+            EVENT_OBJECT_DESTROY,
+            EVENT_OBJECT_HIDE,
+            None,
+            Some(on_win_event),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        );
+        WINDOW_LIFECYCLE_HOOK.store(lifecycle_hook.0 as isize, Ordering::Relaxed);
         LAST_FRONT.store(tracker::foreground_window(), Ordering::Relaxed);
         let target: IDropTarget = DropTarget.into();
         RegisterDragDrop(input, &target)?;
@@ -419,6 +444,7 @@ pub fn run() -> Result<()> {
             &FOREGROUND_HOOK,
             &LOCATION_HOOK,
             &MOVESIZE_HOOK,
+            &WINDOW_LIFECYCLE_HOOK,
         ] {
             let _ = UnhookWinEvent(HWINEVENTHOOK(hook.load(Ordering::Relaxed) as *mut _));
         }

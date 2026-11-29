@@ -1,7 +1,7 @@
 use super::*;
 use windows::Win32::UI::WindowsAndMessaging::{
-    HWND_TOPMOST, IsWindowVisible, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_SHOWWINDOW, SetWindowPos,
+    HWND_TOPMOST, IsWindow, IsWindowVisible, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos,
 };
 
 pub(super) fn volume_percent(span: VolumeTrack, y: f32) -> u8 {
@@ -289,6 +289,18 @@ impl MenuBar {
         (self.bounds.bottom - self.bounds.top) as f32 * 0.3
     }
 
+    fn dock_z_after(&self) -> HWND {
+        let dock = HWND(self.taskbar_backdrop.below_hwnd as *mut _);
+        // SAFETY: Read-only check on the dock visual handle before using it as z-order anchor.
+        if self.taskbar_backdrop.below_hwnd != 0
+            && unsafe { IsWindow(Some(dock)).as_bool() && IsWindowVisible(dock).as_bool() }
+        {
+            dock
+        } else {
+            HWND_TOPMOST
+        }
+    }
+
     /// Puts the bar back on top without moving or showing it. Explorer lifts
     /// its auto-hidden taskbar above every topmost window when a shell flyout
     /// opens, and even ghosted it then covers the bar's icons.
@@ -298,11 +310,7 @@ impl MenuBar {
             if !IsWindowVisible(self.hwnd).as_bool() {
                 return;
             }
-            let z_after = if self.taskbar_backdrop.below_hwnd != 0 {
-                HWND(self.taskbar_backdrop.below_hwnd as *mut _)
-            } else {
-                HWND_TOPMOST
-            };
+            let z_after = self.dock_z_after();
             let _ = SetWindowPos(
                 self.hwnd,
                 Some(z_after),
@@ -345,11 +353,7 @@ impl MenuBar {
             SWP_HIDEWINDOW
         };
         let window_top = bounds.bottom - self.visual_height;
-        let z_after = if self.taskbar_backdrop.below_hwnd != 0 {
-            HWND(self.taskbar_backdrop.below_hwnd as *mut _)
-        } else {
-            HWND_TOPMOST
-        };
+        let z_after = self.dock_z_after();
         // SAFETY: Our own live window.
         unsafe {
             SetWindowPos(

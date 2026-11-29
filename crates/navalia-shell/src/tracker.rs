@@ -559,7 +559,16 @@ fn fullscreen_owner_chain(mut hwnd: HWND, screen: RECT) -> bool {
     // SAFETY: Read-only queries; bound traversal even if a window changes owners.
     unsafe {
         for _ in 0..16 {
-            if IsWindowVisible(hwnd).as_bool()
+            if is_desktop(hwnd) || is_task_switcher(hwnd) {
+                return false;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if is_shell_surface(hwnd, pid) {
+                return false;
+            }
+            if !is_menu_window(hwnd)
+                && IsWindowVisible(hwnd).as_bool()
                 && !IsIconic(hwnd).as_bool()
                 && !is_cloaked(hwnd)
                 && fills_screen(hwnd, screen)
@@ -576,6 +585,13 @@ fn fullscreen_owner_chain(mut hwnd: HWND, screen: RECT) -> bool {
         }
     }
     false
+}
+
+fn is_menu_window(hwnd: HWND) -> bool {
+    matches!(
+        class_name(hwnd).as_str(),
+        "#32768" | "Xaml_WindowedPopupClass"
+    )
 }
 
 fn fills_screen(hwnd: HWND, screen: RECT) -> bool {
@@ -712,10 +728,12 @@ const SHELL_HOSTS: [&str; 6] = [
 ];
 
 /// Window classes of shell flyouts, whichever process draws them.
-const SHELL_FLYOUT_CLASSES: [&str; 3] = [
+const SHELL_FLYOUT_CLASSES: [&str; 5] = [
     "ControlCenterWindow",
     "TopLevelWindowForOverflowXamlIsland",
     "NotifyIconOverflowWindow",
+    "XamlWindow",
+    "Xaml_WindowedPopupClass",
 ];
 
 /// A shell flyout or overlay (quick settings, the notification center, the
@@ -779,11 +797,11 @@ fn workspace_cloak_allowed(cloaked: u32, show_other_workspaces: bool) -> bool {
     cloaked == 0 || (show_other_workspaces && cloaked == DWM_CLOAKED_SHELL)
 }
 
-/// The desktop and the (hidden) taskbar: shell windows, not apps.
+/// The desktop and the (hidden) taskbars: shell windows, not apps.
 pub fn is_desktop(hwnd: HWND) -> bool {
     matches!(
         class_name(hwnd).as_str(),
-        "Progman" | "WorkerW" | "Shell_TrayWnd"
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
     )
 }
 
@@ -1390,5 +1408,49 @@ mod tests {
     fn normalize_id_should_keep_packaged_app_ids_untouched() {
         let id = "shell:AppsFolder\\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App";
         assert_eq!(normalize_id(id), id);
+    }
+
+    #[test]
+    fn desktop_owned_popup_is_not_treated_as_fullscreen() -> windows::core::Result<()> {
+        use windows::{
+            Win32::UI::WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, GetShellWindow, SW_SHOWNOACTIVATE, ShowWindow,
+                WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+            },
+            core::w,
+        };
+        let shell = unsafe { GetShellWindow() };
+        if !shell.is_invalid() {
+            assert!(is_desktop(shell));
+            assert!(!fullscreen_owner_chain(shell, SCREEN));
+            let popup = unsafe {
+                CreateWindowExW(
+                    WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                    w!("STATIC"),
+                    w!("Navalia desktop popup test"),
+                    WS_POPUP,
+                    -16000,
+                    -16000,
+                    1920,
+                    1080,
+                    Some(shell),
+                    None,
+                    None,
+                    None,
+                )?
+            };
+            unsafe {
+                let _ = ShowWindow(popup, SW_SHOWNOACTIVATE);
+            }
+            let result = fullscreen_owner_chain(popup, SCREEN);
+            unsafe {
+                let _ = DestroyWindow(popup);
+            }
+            assert!(
+                !result,
+                "a popup owned by the desktop must never be treated as fullscreen"
+            );
+        }
+        Ok(())
     }
 }

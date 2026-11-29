@@ -132,11 +132,17 @@ impl App {
                 continue;
             }
             // A missing icon should not prevent the rest of the dock from rendering.
-            let icon = visual
-                .and_then(|visual| {
-                    let side = wanted.min(visual.icon.width);
+            let live_image = self
+                .live_icons
+                .get(id)
+                .filter(|_| self.windows.iter().any(|window| window.app_id == *id))
+                .map(|(_, image)| image);
+            let icon = live_image
+                .or_else(|| visual.map(|visual| &visual.icon))
+                .and_then(|image| {
+                    let side = wanted.min(image.width);
                     self.gfx
-                        .icon_brush(&visual.icon, side)
+                        .icon_brush(image, side)
                         .inspect_err(|error| {
                             navalia_shell::log::line(&format!("icon `{id}`: {error:#}"));
                         })
@@ -198,6 +204,31 @@ impl App {
         self.stage = None;
         self.refresh()?;
         self.update_menu_bar_app()
+    }
+
+    pub(super) fn refresh_live_icon(&mut self, hwnd: isize) -> Result<()> {
+        let Some(app_id) = self
+            .windows
+            .iter()
+            .find(|window| window.hwnd == hwnd)
+            .map(|window| window.app_id.clone())
+        else {
+            return Ok(());
+        };
+        let Some((hicon, image)) = navalia_shell::icons::dynamic_window_icon(hwnd) else {
+            return Ok(());
+        };
+        if self
+            .live_icons
+            .get(&app_id)
+            .is_some_and(|(old_hicon, old_img)| *old_hicon == hicon && *old_img == image)
+        {
+            return Ok(());
+        }
+        self.live_icons.insert(app_id.clone(), (hicon, image));
+        self.assets.remove(&app_id);
+        self.stage = None;
+        self.refresh()
     }
 }
 

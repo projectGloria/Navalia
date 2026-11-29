@@ -144,6 +144,10 @@ pub struct Config {
     pub accessory_battery: bool,
     /// The dot under apps that have windows open.
     pub show_indicators: bool,
+    /// Show app name labels on hover, after `hover_label_delay_ms`.
+    pub show_hover_labels: bool,
+    /// Delay before showing an icon's hover label, in milliseconds.
+    pub hover_label_delay_ms: u32,
     /// The section of recently used apps that are not pinned.
     pub show_recents: bool,
     /// Icons bounce while the app they open is starting.
@@ -401,6 +405,7 @@ pub fn parse_hex_color(value: &str) -> Option<(u8, u8, u8)> {
 }
 
 pub const ICON_SIZE_RANGE: (u32, u32) = (32, 96);
+pub const HOVER_LABEL_DELAY_RANGE: (u32, u32) = (0, 2000);
 pub const MAX_MAGNIFIED_SIZE: u32 = 160;
 
 impl Config {
@@ -452,6 +457,9 @@ impl Config {
         self.ai_usage_interval_minutes = self
             .ai_usage_interval_minutes
             .clamp(AI_USAGE_INTERVAL_RANGE.0, AI_USAGE_INTERVAL_RANGE.1);
+        self.hover_label_delay_ms = self
+            .hover_label_delay_ms
+            .clamp(HOVER_LABEL_DELAY_RANGE.0, HOVER_LABEL_DELAY_RANGE.1);
         let mut seen_providers = std::collections::HashSet::new();
         self.ai_usage_providers.retain(|provider| {
             *provider != AiProvider::Unknown && seen_providers.insert(*provider)
@@ -514,6 +522,8 @@ impl Default for Config {
             menu_bar_clock_target: None,
             accessory_battery: false,
             show_indicators: true,
+            show_hover_labels: false,
+            hover_label_delay_ms: 400,
             show_recents: true,
             bounce_on_open: true,
             mascot: true,
@@ -1015,6 +1025,14 @@ mod tests {
         assert!(!config.accessory_battery);
         assert!(!config.show_minimized);
         assert!(config.jump_lists);
+        assert!(!config.show_hover_labels);
+        assert_eq!(config.hover_label_delay_ms, 400);
+        let clamped = Config {
+            hover_label_delay_ms: 99_999,
+            ..Config::default()
+        }
+        .sanitized();
+        assert_eq!(clamped.hover_label_delay_ms, HOVER_LABEL_DELAY_RANGE.1);
     }
 
     #[test]

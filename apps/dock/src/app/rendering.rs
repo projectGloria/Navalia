@@ -17,7 +17,7 @@ use navalia_shell::{
 use windows::Win32::{
     Foundation::RECT,
     UI::WindowsAndMessaging::{
-        HWND_TOPMOST, IsWindowVisible, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetTimer,
+        HWND_TOPMOST, IsWindowVisible, KillTimer, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetTimer,
         SetWindowPos,
     },
 };
@@ -25,10 +25,10 @@ use windows::Win32::{
 use crate::scene::{Drag, Frame, Scene, SceneInput, SlotContent, Theme};
 
 use super::{
-    App, BADGE_CORNER, BOUNCE_HEIGHT, ENTER_HALO, Entry, FLOAT_MARGIN, LABEL_ROOM, LEAVE_HALO,
-    RANGE_IN_ICONS, REORDER_DURATION, REVEAL_STRIP, ReorderMotion, Role, SHADOW_ROOM,
-    SIDE_LABEL_MAX, START_ID, Stage, StageKey, TRIM_DELAY_MS, TRIM_TIMER, place, window_id,
-    window_of,
+    App, BADGE_CORNER, BOUNCE_HEIGHT, ENTER_HALO, Entry, FLOAT_MARGIN, HOVER_LABEL_TIMER,
+    LABEL_ROOM, LEAVE_HALO, RANGE_IN_ICONS, REORDER_DURATION, REVEAL_STRIP, ReorderMotion, Role,
+    SHADOW_ROOM, SIDE_LABEL_MAX, START_ID, Stage, StageKey, TRIM_DELAY_MS, TRIM_TIMER, place,
+    window_id, window_of,
 };
 
 impl App {
@@ -131,7 +131,8 @@ impl App {
     /// nothing if the scene inputs are unchanged, since many Windows notifications
     /// do not affect the dock.
     pub(super) fn refresh(&mut self) -> Result<()> {
-        if let Some(bar) = &mut self.menubar
+        if self.stage.is_none()
+            && let Some(bar) = &mut self.menubar
             && let Err(error) = bar.refresh(&self.gfx)
         {
             crate::recovery::graphics_error(&error);
@@ -636,18 +637,18 @@ impl App {
             })
         };
         // A group bounces for any of its apps (opening, asking for attention).
-        let lifts: Vec<f32> = self
-            .entries
-            .iter()
-            .map(|entry| match entry.role {
+        let mut lifts = std::mem::take(&mut self.lift_scratch);
+        lifts.clear();
+        lifts.extend(self.entries.iter().map(|entry| {
+            match entry.role {
                 Role::Group => entry
                     .members
                     .iter()
                     .map(|app| lift_of(app.as_str()))
                     .fold(0.0, f32::max),
                 _ => entry.id.as_deref().map_or(0.0, lift_of),
-            })
-            .collect();
+            }
+        }));
 
         let drag = self.drag.as_ref().and_then(|drag| {
             Some(Drag {
@@ -678,6 +679,49 @@ impl App {
                 .iter()
                 .position(|entry| entry.id.as_deref() == Some(view.group_id.as_str()))
         });
+        let raw_hovered = self
+            .hovered
+            .filter(|&index| !self.menu_open && open_group != Some(index));
+        let shown_label = if !self.config.show_hover_labels {
+            if self.hover_label_for.is_some() || self.hover_label_ready {
+                self.hover_label_for = None;
+                self.hover_label_ready = false;
+                // SAFETY: `self.input` is our live window on this UI thread.
+                unsafe {
+                    let _ = KillTimer(Some(self.input), HOVER_LABEL_TIMER);
+                }
+            }
+            None
+        } else if self.config.hover_label_delay_ms == 0 {
+            if self.hover_label_for != raw_hovered {
+                self.hover_label_for = raw_hovered;
+                // SAFETY: `self.input` is our live window on this UI thread.
+                unsafe {
+                    let _ = KillTimer(Some(self.input), HOVER_LABEL_TIMER);
+                }
+            }
+            self.hover_label_ready = raw_hovered.is_some();
+            raw_hovered
+        } else {
+            if raw_hovered != self.hover_label_for {
+                self.hover_label_for = raw_hovered;
+                self.hover_label_ready = false;
+                // SAFETY: `self.input` is our live window on this UI thread.
+                unsafe {
+                    if raw_hovered.is_some() {
+                        SetTimer(
+                            Some(self.input),
+                            HOVER_LABEL_TIMER,
+                            self.config.hover_label_delay_ms,
+                            None,
+                        );
+                    } else {
+                        let _ = KillTimer(Some(self.input), HOVER_LABEL_TIMER);
+                    }
+                }
+            }
+            self.hover_label_ready.then_some(raw_hovered).flatten()
+        };
         let at_rest = self.amount.value == 0.0
             && self.bounces.is_empty()
             && self.slide.is_settled()
@@ -686,35 +730,36 @@ impl App {
         let slide = self.slide.value * stage.slide_distance;
         stage.scene.apply(&Frame {
             state: &state,
-            hovered: self
-                .hovered
-                .filter(|&index| !self.menu_open && open_group != Some(index)),
+            hovered: shown_label,
             lifts: &lifts,
             drag,
             target,
             slide,
             snap: at_rest,
         })?;
+        self.lift_scratch = lifts;
 
-        let visible = !self.fullscreen;
-        for (entry, rect) in self.entries.iter().zip(&state.rects) {
-            if let Some(hwnd) = entry.id.as_deref().and_then(window_of) {
-                let box_ = stage.window_frame.rect(*rect);
-                let (slide_x, slide_y) = stage.window_frame.outward(slide);
-                let slot = (box_.x + slide_x, box_.y + slide_y, box_.width, box_.height);
-                let has_badge = self
-                    .windows
-                    .iter()
-                    .find(|window| window.hwnd == hwnd)
-                    .and_then(|window| self.assets.get(&window.app_id))
-                    .is_some_and(|asset| asset.icon.is_some());
-                let corner = if has_badge { BADGE_CORNER } else { 0.0 };
-                let opacity = match self.flights.iter().find(|flight| flight.hwnd == hwnd) {
-                    _ if !visible => 0,
-                    Some(flight) => flight.landing_opacity(now),
-                    None => 255,
-                };
-                self.thumbnails.place(hwnd, slot, corner, opacity);
+        if self.config.show_minimized && !self.minimized.is_empty() {
+            let visible = !self.fullscreen;
+            for (entry, rect) in self.entries.iter().zip(&state.rects) {
+                if let Some(hwnd) = entry.id.as_deref().and_then(window_of) {
+                    let box_ = stage.window_frame.rect(*rect);
+                    let (slide_x, slide_y) = stage.window_frame.outward(slide);
+                    let slot = (box_.x + slide_x, box_.y + slide_y, box_.width, box_.height);
+                    let has_badge = self
+                        .windows
+                        .iter()
+                        .find(|window| window.hwnd == hwnd)
+                        .and_then(|window| self.assets.get(&window.app_id))
+                        .is_some_and(|asset| asset.icon.is_some());
+                    let corner = if has_badge { BADGE_CORNER } else { 0.0 };
+                    let opacity = match self.flights.iter().find(|flight| flight.hwnd == hwnd) {
+                        _ if !visible => 0,
+                        Some(flight) => flight.landing_opacity(now),
+                        None => 255,
+                    };
+                    self.thumbnails.place(hwnd, slot, corner, opacity);
+                }
             }
         }
         Ok(())

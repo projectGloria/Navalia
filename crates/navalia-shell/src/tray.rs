@@ -94,7 +94,7 @@ const NIN_SELECT: u32 = WM_USER;
 const HOST_TIMER: usize = 1;
 /// How often the host checks it is still in front of Explorer's taskbar,
 /// and drops icons whose app died without removing them.
-const HOST_TICK_MS: u32 = 250;
+const HOST_TICK_MS: u32 = 1_000;
 /// How long Explorer may take to answer a forwarded message.
 const FORWARD_TIMEOUT_MS: u32 = 1_000;
 
@@ -345,7 +345,7 @@ fn update(
     if notify.flags & NIF_STATE != 0 && notify.state_mask & NIS_HIDDEN != 0 {
         icon.hidden = notify.state & NIS_HIDDEN != 0;
     }
-    if notify.flags & NIF_ICON != 0 && icon.image != image {
+    if notify.flags & NIF_ICON != 0 && image.is_some() && icon.image != image {
         icon.image = image;
         icon.serial = serial.fetch_add(1, Ordering::Relaxed) + 1;
     }

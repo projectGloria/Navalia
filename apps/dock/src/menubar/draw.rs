@@ -558,6 +558,7 @@ impl MenuBar {
         };
 
         self.zones.clear();
+        self.sound_trigger_span = Span::default();
         let left_wing_start = px(SIDE_MARGIN);
         let left_wing_max = cutout.map_or(
             (width * 0.5 - px(12.0)).max(left_wing_start),
@@ -689,6 +690,12 @@ impl MenuBar {
             // The battery icon and its percentage form one control.
             // Accessory readings do nothing on a click; their zone is there
             // for the right-click menu that hides them.
+            if *action == Action::Sound {
+                self.sound_trigger_span = Span {
+                    left: left - slop,
+                    right: zone_right + slop,
+                };
+            }
             self.zones.push((left - slop, zone_right + slop, *action));
             right = left - px(ITEM_GAP);
         }
@@ -867,6 +874,7 @@ impl MenuBar {
         let active_triggers = match look.panel {
             Some(Island::Music) => self.music_trigger_span,
             Some(Island::Usage) => self.usage_trigger_span,
+            Some(Island::Volume) => self.sound_trigger_span,
             None => self.triggers_span,
         };
         TRIGGERS_LEFT.store(screen.left + active_triggers.left as i32, Ordering::Relaxed);
@@ -1044,21 +1052,23 @@ impl MenuBar {
 
         self.music_trigger_span = music.unwrap_or_default();
         self.usage_trigger_span = usage.unwrap_or_default();
-        if music.is_none() && usage.is_none() {
+        if music.is_none() && usage.is_none() && look.panel != Some(Island::Volume) {
             return Ok(());
         }
-        self.triggers_span = Span {
-            left: [music, usage]
-                .into_iter()
-                .flatten()
-                .map(|s| s.left)
-                .fold(f32::INFINITY, f32::min),
-            right: [music, usage]
-                .into_iter()
-                .flatten()
-                .map(|s| s.right)
-                .fold(f32::NEG_INFINITY, f32::max),
-        };
+        if music.is_some() || usage.is_some() {
+            self.triggers_span = Span {
+                left: [music, usage]
+                    .into_iter()
+                    .flatten()
+                    .map(|s| s.left)
+                    .fold(f32::INFINITY, f32::min),
+                right: [music, usage]
+                    .into_iter()
+                    .flatten()
+                    .map(|s| s.right)
+                    .fold(f32::NEG_INFINITY, f32::max),
+            };
+        }
 
         let c = &gfx.compositor;
         if let Some(span) = music
@@ -1126,6 +1136,9 @@ impl MenuBar {
             let anchor = match kind {
                 Island::Music => music,
                 Island::Usage => usage,
+                Island::Volume => {
+                    (self.sound_trigger_span.width() > 0.0).then_some(self.sound_trigger_span)
+                }
             };
             let Some(span) = anchor else {
                 return Ok(());
@@ -1133,11 +1146,25 @@ impl MenuBar {
             let desired = px(match kind {
                 Island::Music => 360.0,
                 Island::Usage => ISLAND_EXPANDED_WIDTH,
+                Island::Volume => 52.0,
             });
-            self.panel_span = if kind == Island::Usage && span.left < width * 0.5 {
-                left_bubble_panel_span(span, width, desired)
-            } else {
-                bubble_panel_span(span, width, desired)
+            self.panel_span = match kind {
+                Island::Usage if span.left < width * 0.5 => {
+                    left_bubble_panel_span(span, width, desired)
+                }
+                Island::Volume => {
+                    let margin = px(12.0).min(width / 10.0);
+                    let clamped = panel_span(span, width, desired);
+                    let panel_w = clamped.width();
+                    let left = clamped
+                        .left
+                        .clamp(margin, (width - margin - panel_w).max(margin));
+                    Span {
+                        left,
+                        right: left + panel_w,
+                    }
+                }
+                _ => bubble_panel_span(span, width, desired),
             };
             let volume_span = if kind == Island::Music && look.status.volume.is_some() {
                 let (music, volume) = volume_popover_layout(self.panel_span, width, look.scale);
@@ -1150,7 +1177,12 @@ impl MenuBar {
             let popup_top = bar_y - px(PANEL_GAP) - height;
             let geometry = IslandGeometry::new(self.panel_span, popup_top, look);
             let theme = Theme::for_popup(look.light, look.glass);
-            let content = popup_surface(gfx, theme, layers, geometry, height, px(PANEL_RADIUS))?;
+            let radius = if kind == Island::Volume {
+                geometry.width / 2.0
+            } else {
+                px(PANEL_RADIUS)
+            };
+            let content = popup_surface(gfx, theme, layers, geometry, height, radius)?;
             match kind {
                 Island::Music => {
                     if let Some(track) = &look.track {
@@ -1176,6 +1208,7 @@ impl MenuBar {
                 Island::Usage => {
                     self.draw_usage_panel(gfx, &content, geometry, height, look, &providers)?
                 }
+                Island::Volume => self.draw_volume_capsule(gfx, &content, geometry)?,
             }
         }
         Ok(())
@@ -1531,7 +1564,9 @@ impl MenuBar {
                 px(28.0),
                 IslandAction::Mute,
             ));
-            let left = (geometry.width - px(4.0)) / 2.0;
+            let track_width = px(6.0);
+            let track_radius = track_width / 2.0;
+            let left = (geometry.width - track_width) / 2.0;
             let top = px(34.0);
             let height = px(96.0);
             let percent = self.volume_target.unwrap_or(volume.percent);
@@ -1540,25 +1575,39 @@ impl MenuBar {
                 layers,
                 left,
                 top,
-                px(4.0),
+                track_width,
                 height,
-                px(2.0),
+                track_radius,
                 geometry.control_fill(),
                 None,
             )?;
+            let fill_color = if volume.muted {
+                if geometry.light {
+                    rgba(40, 48, 58, 96)
+                } else {
+                    rgba(240, 244, 250, 96)
+                }
+            } else {
+                navalia_shell::system::accent_color().map_or_else(
+                    || {
+                        if geometry.light {
+                            rgba(40, 48, 58, 220)
+                        } else {
+                            rgba(240, 244, 250, 235)
+                        }
+                    },
+                    |[r, g, b]| rgba(r, g, b, 240),
+                )
+            };
             let (_, fill) = retained_rounded_box(
                 c,
                 layers,
                 left,
                 top,
-                px(4.0),
+                track_width,
                 height,
-                px(2.0),
-                if geometry.light {
-                    rgba(40, 48, 58, 220)
-                } else {
-                    rgba(240, 244, 250, 235)
-                },
+                track_radius,
+                fill_color,
                 None,
             )?;
             let label =
@@ -1577,6 +1626,7 @@ impl MenuBar {
                 fill,
                 value,
                 geometry,
+                track_width,
                 height,
                 position_percent: None,
                 label_percent: percent,
@@ -1584,9 +1634,9 @@ impl MenuBar {
             controls.move_to(percent)?;
             self.volume_controls = Some(controls);
             self.island_hits.push(geometry.hit(
-                (geometry.width - px(28.0)) / 2.0,
+                0.0,
                 top - px(8.0),
-                px(28.0),
+                geometry.width,
                 height + px(16.0),
                 IslandAction::Volume(VolumeTrack {
                     center_x: geometry.left + geometry.width / 2.0,
@@ -1707,10 +1757,16 @@ pub(super) fn toggle_panel(open: Option<Island>, clicked: Island) -> Option<Isla
     (open != Some(clicked)).then_some(clicked)
 }
 
-pub(super) fn available_panel(open: Option<Island>, music: bool, usage: bool) -> Option<Island> {
+pub(super) fn available_panel(
+    open: Option<Island>,
+    music: bool,
+    usage: bool,
+    volume: bool,
+) -> Option<Island> {
     open.filter(|island| match island {
         Island::Music => music,
         Island::Usage => usage,
+        Island::Volume => volume,
     })
 }
 
@@ -2021,12 +2077,20 @@ impl MenuBar {
                     divider_h,
                 )?;
             }
-            let brush = match (&item.icon, self.shelf_brushes.get(&item.path)) {
-                (Some(_), Some((drawn, brush))) if *drawn == side_px => Some(brush.clone()),
+            let tray = look.shelf_tray.get(index).and_then(Option::as_ref);
+            let live = tray.and_then(|icon| icon.image.as_ref().map(|img| (img, icon.serial)));
+            let wanted_serial = live.map_or(0, |(_, serial)| serial);
+            let source_image = live.map(|(img, _)| img).or(item.icon.as_ref());
+            let brush = match (source_image, self.shelf_brushes.get(&item.path)) {
+                (Some(_), Some((drawn, serial, brush)))
+                    if *drawn == side_px && *serial == wanted_serial =>
+                {
+                    Some(brush.clone())
+                }
                 (Some(image), _) => {
                     let brush = gfx.icon_brush(image, side_px)?;
                     self.shelf_brushes
-                        .insert(item.path.clone(), (side_px, brush.clone()));
+                        .insert(item.path.clone(), (side_px, wanted_serial, brush.clone()));
                     Some(brush)
                 }
                 (None, _) => None,

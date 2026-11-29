@@ -15,6 +15,9 @@ impl MenuBar {
         if self.volume_drag.is_some() && !inside {
             return Ok(());
         }
+        if !inside && !self.auto_hide && self.panel == Some(Island::Volume) {
+            return Ok(());
+        }
         if !inside && self.panel.take().is_some() {
             self.refresh(gfx)?;
         }
@@ -181,7 +184,8 @@ impl MenuBar {
     pub(super) fn pointer_left_at(&mut self, gfx: &Gfx, point: POINT) -> Result<()> {
         let x = (point.x - self.bounds.left) as f32;
         if let Some(span) = self.volume_drag {
-            let y = (point.y - self.bounds.top) as f32;
+            let window_top = self.bounds.bottom - self.visual_height;
+            let y = (point.y - window_top) as f32;
             self.queue_volume(span, y);
             // A nonactivating background window may not receive mouse-up
             // outside its visible bounds. Reuse the existing popup pointer
@@ -229,6 +233,7 @@ impl MenuBar {
         let active_trigger = match self.panel {
             Some(Island::Music) => self.music_trigger_span,
             Some(Island::Usage) => self.usage_trigger_span,
+            Some(Island::Volume) => self.sound_trigger_span,
             None => self.triggers_span,
         };
         let span = if y >= bar_y {
@@ -236,7 +241,10 @@ impl MenuBar {
         } else {
             self.panel_span
         };
-        if self.panel.is_some() && (x < span.left || x >= span.right) {
+        if self.panel.is_some()
+            && self.panel != Some(Island::Volume)
+            && (x < span.left || x >= span.right)
+        {
             self.dismiss_island(gfx)?;
         }
         self.hover(gfx, true)
@@ -299,7 +307,6 @@ impl MenuBar {
                     && matches!(
                         action,
                         Action::QuickSettings
-                            | Action::Sound
                             | Action::Notifications
                             | Action::Clock
                             | Action::Network
@@ -361,11 +368,30 @@ impl MenuBar {
         if y < bar_y {
             return Ok(());
         }
-        self.dismiss_island(gfx)?;
         let hit = self
             .zones
             .iter()
-            .find(|(left, right, _)| x >= *left && x < *right);
+            .find(|(left, right, _)| x >= *left && x < *right)
+            .copied();
+        let action = hit.map(|(_, _, action)| action);
+        if action == Some(Action::Sound) {
+            if self.status.volume.is_some() {
+                self.panel = toggle_panel(self.panel, Island::Volume);
+                if self.panel.is_some() {
+                    let mut track = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: self.hwnd,
+                        dwHoverTime: 0,
+                    };
+                    // SAFETY: `track` describes our live window.
+                    unsafe { TrackMouseEvent(&mut track)? };
+                }
+                return self.refresh(gfx);
+            }
+            return Ok(());
+        }
+        self.dismiss_island(gfx)?;
         // Where a flyout opened from this item should sit: above the bottom bar.
         let anchor = hit.map_or((0, 0), |(left, right, _)| {
             (
@@ -373,7 +399,7 @@ impl MenuBar {
                 self.bounds.top,
             )
         });
-        match hit.map(|(_, _, action)| *action) {
+        match action {
             Some(Action::AccessoryIndicator) => {}
             Some(Action::QuickSettings) => launcher::open_quick_settings(),
             Some(Action::Notifications) => launcher::open_notifications(),
@@ -385,7 +411,7 @@ impl MenuBar {
             },
             Some(Action::Power) => launcher::open_power_settings(),
             Some(Action::Network) => launcher::open_network_list(),
-            Some(Action::Sound) => launcher::open_quick_settings(),
+            Some(Action::Sound) => {} // Handled above without dismissing Island::Volume.
             Some(Action::Search) => launcher::open_search(),
             Some(Action::TaskView) => launcher::open_task_view(),
             Some(Action::Bluetooth) => launcher::open_bluetooth(),
@@ -490,17 +516,47 @@ impl MenuBar {
         self.paint_volume_preview(gfx)
     }
 
-    pub fn scroll_usage_at(&mut self, point: POINT, delta: i16) -> Result<bool> {
+    pub fn scroll_at(&mut self, gfx: &Gfx, point: POINT, delta: i16) -> Result<bool> {
         if !self.visible || (self.auto_hide && !self.revealed) || delta == 0 {
+            return Ok(false);
+        }
+        let window_top = self.bounds.bottom - self.visual_height;
+        let (x, y) = (
+            (point.x - self.bounds.left) as f32,
+            (point.y - window_top) as f32,
+        );
+        let bar_y = (self.visual_height - (self.bounds.bottom - self.bounds.top)).max(0) as f32;
+        let on_sound_icon = y >= bar_y
+            && y < self.visual_height as f32
+            && self
+                .zones
+                .iter()
+                .any(|(left, right, action)| *action == Action::Sound && x >= *left && x < *right);
+        let on_volume_panel = self.panel == Some(Island::Volume)
+            && x >= self.panel_span.left
+            && x < self.panel_span.right
+            && point.y >= PANEL_TOP.load(Ordering::Relaxed)
+            && point.y < self.bounds.top;
+        if on_sound_icon || on_volume_panel {
+            if let Some(volume) = self.status.volume {
+                let step = if delta.abs() >= 120 {
+                    (i32::from(delta) / 120) * 4
+                } else {
+                    i32::from(delta.signum()) * 2
+                };
+                let current = self.volume_target.unwrap_or(volume.percent);
+                let next = (i32::from(current) + step).clamp(0, 100) as u8;
+                if let Some(audio) = &mut self.audio {
+                    audio.set_percent(next)?;
+                }
+                self.audio_changed(gfx)?;
+                return Ok(true);
+            }
             return Ok(false);
         }
         let Some(viewport) = &self.usage_viewport else {
             return Ok(false);
         };
-        let (x, y) = (
-            (point.x - self.bounds.left) as f32,
-            (point.y - self.bounds.top) as f32,
-        );
         let (left, top, right, bottom) = viewport.bounds;
         if x < left || x >= right || y < top || y >= bottom {
             return Ok(false);

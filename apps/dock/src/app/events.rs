@@ -11,14 +11,16 @@ use windows::Win32::{
         Accessibility::HWINEVENTHOOK,
         Input::KeyboardAndMouse::GetCapture,
         WindowsAndMessaging::{
-            DefWindowProcW, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_LOCATIONCHANGE,
-            EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
-            EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, HMENU, KillTimer, MA_ACTIVATE,
-            MA_NOACTIVATE, OBJID_WINDOW, PostMessageW, PostQuitMessage, SPI_SETDESKWALLPAPER,
-            SetTimer, WM_CAPTURECHANGED, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
-            WM_DWMCOLORIZATIONCOLORCHANGED, WM_INITMENUPOPUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-            WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_RBUTTONUP,
-            WM_SETTINGCHANGE, WM_THEMECHANGED, WM_TIMER, WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK,
+            DefWindowProcW, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
+            EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED,
+            EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
+            EVENT_SYSTEM_MOVESIZEEND, GetWindowTextLengthW, HMENU, IsWindowVisible, KillTimer,
+            MA_ACTIVATE, MA_NOACTIVATE, OBJID_WINDOW, PostMessageW, PostQuitMessage,
+            RegisterShellHookWindow, SPI_SETDESKWALLPAPER, SetTimer, WM_CAPTURECHANGED, WM_DESTROY,
+            WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED, WM_INITMENUPOPUP,
+            WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE,
+            WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_THEMECHANGED, WM_TIMER,
+            WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK,
         },
     },
 };
@@ -28,21 +30,32 @@ use crate::{edge_watch, folder_menu};
 use super::{
     APPBAR_CALLBACK, ASSETS_DELAY_MS, ASSETS_READY, ASSETS_TIMER, App, BIN_CHANGED, BIN_DELAY_MS,
     BIN_STATE, BIN_TIMER, BREAK_TIMER, CONFIG_CHANGED, DRAG_CANCELLED, DRAG_TIMER, DROP_RUN,
-    EDGE_TIMER, FULLSCREEN_TIMER, HEALTH_CHECK, HIDE_TIMER, HSHELL_FLASH, HSHELL_LANGUAGE,
-    HSHELL_REDRAW, HSHELL_RUDEAPPACTIVATED, HSHELL_WINDOWACTIVATED, HSHELL_WINDOWDESTROYED,
-    LAST_FRONT, MASCOT_TIMER, Outside, PBT_APMPOWERSTATUSCHANGE, PBT_APMRESUMEAUTOMATIC,
-    PBT_POWERSETTINGCHANGE, PINS_CHANGED, PINS_DELAY_MS, PINS_TIMER, RAISE_DELAY_MS, RAISE_TIMER,
-    REFRESH_DELAY_MS, REFRESH_TIMER, SHELL_HOOK, SPI_SETWORKAREA, SPRING_TIMER, SWITCHER_TIMER,
-    SYNC_DELAY_MS, SYNC_TIMER, TASKBAR_CREATED, TASKBAR_DELAY_MS, TASKBAR_PREFS_CHANGED,
-    TASKBAR_TAKEN, TASKBAR_TIMER, TRIM_TIMER, UPDATE_TIMER, WELCOME_TIMER, WM_MOUSELEAVE,
-    WM_POWERBROADCAST,
+    EDGE_TIMER, FULLSCREEN_TIMER, HEALTH_CHECK, HIDE_TIMER, HOVER_LABEL_TIMER, HSHELL_FLASH,
+    HSHELL_LANGUAGE, HSHELL_REDRAW, HSHELL_RUDEAPPACTIVATED, HSHELL_WINDOWACTIVATED,
+    HSHELL_WINDOWCREATED, HSHELL_WINDOWDESTROYED, LAST_FRONT, MASCOT_TIMER, Outside,
+    PBT_APMPOWERSTATUSCHANGE, PBT_APMRESUMEAUTOMATIC, PBT_POWERSETTINGCHANGE, PINS_CHANGED,
+    PINS_DELAY_MS, PINS_TIMER, PROCESS_WATCH_TIMER, RAISE_DELAY_MS, RAISE_TIMER, REFRESH_DELAY_MS,
+    REFRESH_TIMER, SHELL_HOOK, SPI_SETWORKAREA, SPRING_TIMER, SWITCHER_TIMER, SYNC_DELAY_MS,
+    SYNC_NOW, SYNC_TIMER, TASKBAR_CREATED, TASKBAR_DELAY_MS, TASKBAR_PREFS_CHANGED, TASKBAR_TAKEN,
+    TASKBAR_TIMER, TRIM_TIMER, UPDATE_TIMER, WELCOME_TIMER, WM_MOUSELEAVE, WM_POWERBROADCAST,
     feedback::query_bin_in_background,
-    lifecycle::{is_tracked, main_window},
+    lifecycle::{is_tracked, is_tracked_window, main_window},
     with_app, with_app_now, with_app_then,
 };
 
 const BACKDROP_REFRESH: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 11;
 static BACKDROP_PENDING: AtomicBool = AtomicBool::new(false);
+static SYNC_PENDING: AtomicBool = AtomicBool::new(false);
+
+fn queue_sync_now(hwnd: HWND) {
+    if hwnd.0.is_null() || SYNC_PENDING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    // SAFETY: Only a payload-free notification is queued to our own live UI window.
+    if unsafe { PostMessageW(Some(hwnd), SYNC_NOW, WPARAM(0), LPARAM(0)) }.is_err() {
+        SYNC_PENDING.store(false, Ordering::Relaxed);
+    }
+}
 
 fn queue_backdrop_refresh(hwnd: HWND) {
     if hwnd.0.is_null() || BACKDROP_PENDING.swap(true, Ordering::Relaxed) {
@@ -115,6 +128,20 @@ pub(super) unsafe extern "system" fn on_win_event(
         unsafe {
             SetTimer(Some(main_window()), SYNC_TIMER, SYNC_DELAY_MS, None);
         }
+    } else if matches!(event, EVENT_OBJECT_DESTROY | EVENT_OBJECT_HIDE) && child == 0 {
+        let raw = hwnd.0 as isize;
+        if is_tracked_window(raw) {
+            with_app("window closed", move |app| app.forget_attention(raw));
+            queue_sync_now(main_window());
+        }
+    } else if event == EVENT_OBJECT_SHOW && child == 0 {
+        let raw = hwnd.0 as isize;
+        // SAFETY: Read-only window state queries on a newly shown top-level window.
+        if !is_tracked_window(raw)
+            && unsafe { IsWindowVisible(hwnd).as_bool() && GetWindowTextLengthW(hwnd) > 0 }
+        {
+            queue_sync_now(main_window());
+        }
     }
 }
 
@@ -158,8 +185,8 @@ pub fn menu_bar_volume_press(x: f32, y: f32) {
 }
 
 pub fn menu_bar_scrolled(point: POINT, delta: i16) -> bool {
-    with_app_value("scroll AI usage", |app| match &mut app.menubar {
-        Some(bar) => bar.scroll_usage_at(point, delta),
+    with_app_value("scroll menu bar", |app| match &mut app.menubar {
+        Some(bar) => bar.scroll_at(&app.gfx, point, delta),
         None => Ok(false),
     })
 }
@@ -213,23 +240,35 @@ pub fn menu_bar_bluetooth_changed() {
     });
 }
 
-/// A right click on the bar: `true` if it was on an icon, whose menu opens.
+/// A right click on the bar: `true` if handled (either an icon menu or
+/// Navalia's dock context menu on empty space).
 pub fn menu_bar_right_clicked(x: f32, y: f32, shift: bool) -> bool {
     let mut handled = false;
     with_app_now("menu bar icon menu", |app| {
         let Some(bar) = &mut app.menubar else {
             return Ok(None);
         };
-        let Some(menu) = bar.right_click(&app.gfx, x, y)? else {
-            return Ok(None);
+        if let Some(menu) = bar.right_click(&app.gfx, x, y)? {
+            handled = true;
+            return Ok(Some(Outside::MenuBarItemMenu {
+                gfx: app.gfx.clone(),
+                menu,
+                manage_icon: shift,
+                dark: !crate::appearance::menu_bar_light(),
+            }));
+        }
+        bar.dismiss_island(&app.gfx)?;
+        let bounds = bar.bounds();
+        let anchor = POINT {
+            x: bounds.left + x.round() as i32,
+            y: bounds.top - 6,
         };
         handled = true;
-        Ok(Some(Outside::MenuBarItemMenu {
-            gfx: app.gfx.clone(),
-            menu,
-            manage_icon: shift,
-            dark: !crate::appearance::menu_bar_light(),
-        }))
+        Ok(Some(app.dock_context_menu(
+            anchor,
+            crate::menu::Placement::Above,
+            !crate::appearance::menu_bar_light(),
+        )))
     });
     handled
 }
@@ -561,6 +600,27 @@ pub(super) unsafe extern "system" fn wndproc(
                 Ok(())
             });
         }
+        SYNC_NOW => {
+            SYNC_PENDING.store(false, Ordering::Relaxed);
+            // SAFETY: `hwnd` is this live window on its owning UI thread.
+            unsafe {
+                let _ = KillTimer(Some(hwnd), SYNC_TIMER);
+            }
+            with_app("window sync", App::sync);
+        }
+        WM_TIMER if w.0 == PROCESS_WATCH_TIMER => {
+            with_app("process exit check", App::check_windowless_processes);
+        }
+        WM_TIMER if w.0 == HOVER_LABEL_TIMER => {
+            // SAFETY: `hwnd` is this live window on its owning UI thread.
+            unsafe {
+                let _ = KillTimer(Some(hwnd), HOVER_LABEL_TIMER);
+            }
+            with_app("hover label", |app| {
+                app.hover_label_ready = true;
+                app.render()
+            });
+        }
         WM_TIMER if [REFRESH_TIMER, SYNC_TIMER, TASKBAR_TIMER].contains(&w.0) => {
             // SAFETY: `hwnd` is this live window on its owning UI thread.
             unsafe {
@@ -612,6 +672,10 @@ pub(super) unsafe extern "system" fn wndproc(
             crate::overlays::reclaim();
             with_app("Explorer restarted", |app| {
                 app.taskbar_attempts = 0;
+                // SAFETY: `app.input` is our live window on this UI thread.
+                unsafe {
+                    let _ = RegisterShellHookWindow(app.input);
+                }
                 Ok(())
             });
             // SAFETY: `hwnd` is this live window on its owning UI thread.
@@ -629,19 +693,27 @@ pub(super) unsafe extern "system" fn wndproc(
                 with_app("active window", App::on_foreground_changed);
             }
             // Terminals and browsers retitle their windows many times a minute.
-            // The dock shows no titles, so only a window it does not list yet
-            // (an app that declares its identity late) needs a new look.
-            HSHELL_REDRAW if is_tracked(l.0) => {}
+            // Check whether a tracked window swapped its runtime icon (e.g.
+            // ThrottleStop red/green) without rebuilding for title-only changes.
+            HSHELL_REDRAW if is_tracked(l.0) => {
+                with_app("window icon", move |app| app.refresh_live_icon(l.0));
+            }
             // The input language indicator of the menu bar.
             HSHELL_LANGUAGE => menu_bar_refresh(),
             code => {
                 if code == HSHELL_FLASH {
                     with_app("attention notice", move |app| app.on_attention(l.0));
+                    // SAFETY: `hwnd` is this live window on its owning UI thread.
+                    unsafe { SetTimer(Some(hwnd), SYNC_TIMER, SYNC_DELAY_MS, None) };
                 } else if code == HSHELL_WINDOWDESTROYED {
                     with_app("window closed", move |app| app.forget_attention(l.0));
+                    queue_sync_now(main_window());
+                } else if code == HSHELL_WINDOWCREATED {
+                    queue_sync_now(main_window());
+                } else {
+                    // SAFETY: `hwnd` is this live window on its owning UI thread.
+                    unsafe { SetTimer(Some(hwnd), SYNC_TIMER, SYNC_DELAY_MS, None) };
                 }
-                // SAFETY: `hwnd` is this live window on its owning UI thread.
-                unsafe { SetTimer(Some(hwnd), SYNC_TIMER, SYNC_DELAY_MS, None) };
             }
         },
         _ => return unsafe { DefWindowProcW(hwnd, msg, w, l) },

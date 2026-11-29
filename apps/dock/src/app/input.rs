@@ -121,6 +121,9 @@ impl App {
     /// the pointer went meanwhile. Settle the magnifier on where it is now.
     pub(super) fn after_menu(&mut self) -> Result<()> {
         self.menu_open = false;
+        if !self.fullscreen {
+            let _ = self.raise_above_taskbar();
+        }
         let mut point = POINT::default();
         // SAFETY: Read-only queries.
         let over = unsafe {

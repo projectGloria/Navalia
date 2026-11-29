@@ -23,8 +23,9 @@ use windows::Win32::{
 use crate::flight::Flight;
 
 use super::{
-    App, HIDE_TIMER, LAST_FRONT, Outside, Role, SWITCHER_APPEAR, SWITCHER_ECHO, SWITCHER_POLL_MS,
-    SWITCHER_TIMER, SwitcherFollow,
+    App, HIDE_TIMER, LAST_FRONT, Outside, PROCESS_WATCH_FAST_MS, PROCESS_WATCH_SLOW_MS,
+    PROCESS_WATCH_TIMER, Role, SWITCHER_APPEAR, SWITCHER_ECHO, SWITCHER_POLL_MS, SWITCHER_TIMER,
+    SwitcherFollow,
     feedback::active_attention_window,
     preferences::{explorer_id, save_settings},
     window_id,
@@ -516,7 +517,7 @@ impl App {
             .collect()
     }
 
-    fn running_app_ids(&self) -> Vec<String> {
+    fn running_app_ids(&self) -> (Vec<String>, Vec<String>) {
         let mut running: Vec<String> = self
             .windows
             .iter()
@@ -529,23 +530,53 @@ impl App {
             .into_iter()
             .filter(|id| *id != explorer && !running.contains(id))
             .collect();
-        running.extend(tracker::running_processes(&candidates));
-        running
+        let windowless = tracker::running_processes(&candidates);
+        running.extend(windowless.iter().cloned());
+        (running, windowless)
     }
 
     /// Refreshes open windows and recomposes the dock if anything changed.
     pub(super) fn sync(&mut self) -> Result<()> {
+        let prev_hwnds: Vec<isize> = self.windows.iter().map(|window| window.hwnd).collect();
         let attention_changed = self.read_windows();
         let windows = &self.windows;
         self.last_rects
             .retain(|hwnd, _| windows.iter().any(|window| window.hwnd == *hwnd));
+        let mut live_pruned = false;
+        self.live_icons.retain(|id, _| {
+            let keep = windows.iter().any(|window| window.app_id == *id);
+            if !keep {
+                live_pruned = true;
+                self.assets.remove(id);
+            }
+            keep
+        });
         let tracked: Vec<isize> = self.windows.iter().map(|window| window.hwnd).collect();
         for hwnd in tracked {
             self.remember_rect(hwnd);
+            if !prev_hwnds.contains(&hwnd)
+                && let Some((hicon, image)) = navalia_shell::icons::dynamic_window_icon(hwnd)
+                && let Some(app_id) = self
+                    .windows
+                    .iter()
+                    .find(|window| window.hwnd == hwnd)
+                    .map(|window| window.app_id.clone())
+                && !self
+                    .live_icons
+                    .get(&app_id)
+                    .is_some_and(|(old_hicon, old_img)| *old_hicon == hicon && *old_img == image)
+            {
+                self.live_icons.insert(app_id.clone(), (hicon, image));
+                self.assets.remove(&app_id);
+                live_pruned = true;
+            }
         }
         self.calm_windows();
         let recent_before = self.roster.recent().to_vec();
-        let running = self.running_app_ids();
+        let had_windowless = !self.windowless_apps.is_empty();
+        let (running, windowless) = self.running_app_ids();
+        self.windowless_apps = windowless;
+        let has_windowless = !self.windowless_apps.is_empty();
         let changed = self.roster.sync(running.iter().map(String::as_str));
         if !self.config.pin_explorer {
             self.roster.forget_recent(&explorer_id());
@@ -585,8 +616,26 @@ impl App {
         let minimized = &self.minimized;
         self.snapshots.retain(|(hwnd, _)| minimized.contains(hwnd));
 
-        if changed || self.minimized != minimized_before {
+        if live_pruned {
+            self.stage = None;
+        }
+        if changed || self.minimized != minimized_before || live_pruned {
             self.refresh()?;
+        }
+        // SAFETY: `self.input` is our live window on this UI thread.
+        unsafe {
+            if has_windowless {
+                if !had_windowless || changed {
+                    SetTimer(
+                        Some(self.input),
+                        PROCESS_WATCH_TIMER,
+                        PROCESS_WATCH_FAST_MS,
+                        None,
+                    );
+                }
+            } else {
+                let _ = KillTimer(Some(self.input), PROCESS_WATCH_TIMER);
+            }
         }
         let newly_minimized: Vec<isize> = self
             .minimized
@@ -606,6 +655,31 @@ impl App {
         self.update_fullscreen()
     }
 
+    pub(super) fn check_windowless_processes(&mut self) -> Result<()> {
+        if self.windowless_apps.is_empty() {
+            // SAFETY: `self.input` is our live window on this UI thread.
+            unsafe {
+                let _ = KillTimer(Some(self.input), PROCESS_WATCH_TIMER);
+            }
+            return Ok(());
+        }
+        self.sync()?;
+        // SAFETY: `self.input` is our live window on this UI thread.
+        unsafe {
+            if !self.windowless_apps.is_empty() {
+                SetTimer(
+                    Some(self.input),
+                    PROCESS_WATCH_TIMER,
+                    PROCESS_WATCH_SLOW_MS,
+                    None,
+                );
+            } else {
+                let _ = KillTimer(Some(self.input), PROCESS_WATCH_TIMER);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn on_foreground_changed(&mut self) -> Result<()> {
         let foreground = tracker::foreground_window();
         self.flights.retain(|flight| flight.is_current(foreground));
@@ -613,8 +687,12 @@ impl App {
         // Refresh their order so the next dock activation selects the actual
         // most recently used window rather than a stale group leader.
         let attention_changed = self.read_windows();
-        let running = self.running_app_ids();
-        if self.roster.sync(running.iter().map(String::as_str)) {
+        let running = self
+            .windows
+            .iter()
+            .map(|window| window.app_id.as_str())
+            .chain(self.windowless_apps.iter().map(String::as_str));
+        if self.roster.sync(running) {
             return self.sync();
         }
         #[cfg(feature = "recover-browser-z-order")]

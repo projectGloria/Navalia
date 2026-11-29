@@ -148,7 +148,7 @@ pub(super) fn run_outside(outside: Outside) {
                 app.menu_open = true;
                 Ok(())
             });
-            let chosen = menu::show_below(&gfx, owner, &items, anchor, dark);
+            let chosen = menu::show(&gfx, owner, &items, anchor, dark, menu::Placement::Above);
             with_app("close keyboard switcher", App::after_menu);
             if chosen == Some(SETTINGS) {
                 submit(ShellAction::Open {
@@ -211,7 +211,14 @@ pub(super) fn run_outside(outside: Outside) {
                 app.menu_open = true;
                 Ok(())
             });
-            let chosen = menu::show_below(&gfx, owner, &items, menu.anchor, dark);
+            let chosen = menu::show(
+                &gfx,
+                owner,
+                &items,
+                menu.anchor,
+                dark,
+                menu::Placement::Above,
+            );
             with_app("close menu bar icon menu", App::after_menu);
             match chosen {
                 Some(APP_MENU) => {
@@ -348,6 +355,38 @@ impl App {
         Ok(Some(Outside::Open(id)))
     }
 
+    pub(super) fn dock_context_menu(
+        &self,
+        anchor: POINT,
+        placement: menu::Placement,
+        dark: bool,
+    ) -> Outside {
+        let hiding = if self.config.hides_automatically() {
+            text().turn_hiding_off
+        } else {
+            text().turn_hiding_on
+        };
+        let items = vec![
+            MenuItem::action(CMD_TOGGLE_HIDING, hiding),
+            MenuItem::action(CMD_SHOW_DESKTOP, text().show_desktop),
+            MenuItem::Separator,
+            MenuItem::action(CMD_TASK_MANAGER, text().task_manager),
+            MenuItem::action(CMD_TASKBAR_SETTINGS, text().taskbar_settings),
+            MenuItem::Separator,
+            MenuItem::action(CMD_SETTINGS, text().settings),
+            MenuItem::Separator,
+            MenuItem::action(CMD_QUIT_DOCK, text().quit_dock),
+        ];
+        Outside::Menu(MenuRequest {
+            gfx: self.gfx.clone(),
+            target: MenuTarget::Dock,
+            items,
+            anchor,
+            placement,
+            dark,
+        })
+    }
+
     /// Right-click prepares the menu for the item under the cursor, or the dock
     /// menu when over empty space or a divider.
     pub(super) fn on_right_click(&mut self) -> Result<Option<Outside>> {
@@ -374,13 +413,14 @@ impl App {
         let gap = (stage.gap / 2.0).round() as i32;
         let stage_placement = stage.menu_placement();
 
-        let (target, items, anchor) = match target_entry {
+        match target_entry {
             Some((id, role, rect)) => {
                 let windows = self.windows_of(&id);
                 let anchor = stage.beside(rect, gap);
                 let (items, end_task, jump) = self.entry_menu(&id, role, &windows);
-                (
-                    MenuTarget::Entry {
+                Ok(Some(Outside::Menu(MenuRequest {
+                    gfx: self.gfx.clone(),
+                    target: MenuTarget::Entry {
                         id,
                         role,
                         windows,
@@ -389,7 +429,9 @@ impl App {
                     },
                     items,
                     anchor,
-                )
+                    placement: stage_placement,
+                    dark: !crate::appearance::light(),
+                })))
             }
             None => {
                 let anchor = stage.beside(
@@ -401,34 +443,13 @@ impl App {
                     },
                     gap,
                 );
-                let hiding = if self.config.hides_automatically() {
-                    text().turn_hiding_off
-                } else {
-                    text().turn_hiding_on
-                };
-                let items = vec![
-                    MenuItem::action(CMD_TOGGLE_HIDING, hiding),
-                    MenuItem::action(CMD_SHOW_DESKTOP, text().show_desktop),
-                    MenuItem::Separator,
-                    MenuItem::action(CMD_TASK_MANAGER, text().task_manager),
-                    MenuItem::action(CMD_TASKBAR_SETTINGS, text().taskbar_settings),
-                    MenuItem::Separator,
-                    MenuItem::action(CMD_SETTINGS, text().settings),
-                    MenuItem::Separator,
-                    MenuItem::action(CMD_QUIT_DOCK, text().quit_dock),
-                ];
-                (MenuTarget::Dock, items, anchor)
+                Ok(Some(self.dock_context_menu(
+                    anchor,
+                    stage_placement,
+                    !crate::appearance::light(),
+                )))
             }
-        };
-
-        Ok(Some(Outside::Menu(MenuRequest {
-            gfx: self.gfx.clone(),
-            target,
-            items,
-            anchor,
-            placement: stage_placement,
-            dark: !crate::appearance::light(),
-        })))
+        }
     }
 
     /// The menu of a dock item, the app's prepared End Task and what its jump

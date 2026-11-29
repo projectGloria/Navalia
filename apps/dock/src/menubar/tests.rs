@@ -1502,8 +1502,32 @@ mod island_tests {
 
     #[test]
     fn losing_a_session_closes_its_panel_without_opening_the_other() {
-        assert_eq!(available_panel(Some(Island::Music), false, true), None);
-        assert_eq!(available_panel(Some(Island::Usage), true, false), None);
+        assert_eq!(
+            available_panel(Some(Island::Music), false, true, true),
+            None
+        );
+        assert_eq!(
+            available_panel(Some(Island::Usage), true, false, true),
+            None
+        );
+        assert_eq!(
+            available_panel(Some(Island::Volume), true, true, false),
+            None
+        );
+        assert_eq!(
+            available_panel(Some(Island::Volume), false, false, true),
+            Some(Island::Volume)
+        );
+    }
+
+    #[test]
+    fn toggling_volume_panel_opens_and_closes_independently() {
+        assert_eq!(toggle_panel(None, Island::Volume), Some(Island::Volume));
+        assert_eq!(toggle_panel(Some(Island::Volume), Island::Volume), None);
+        assert_eq!(
+            toggle_panel(Some(Island::Music), Island::Volume),
+            Some(Island::Volume)
+        );
     }
 
     #[test]

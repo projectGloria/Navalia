@@ -20,17 +20,17 @@ use windows::{
             },
             Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW},
             WindowsAndMessaging::{
-                ASFW_ANY, AllowSetForegroundWindow, FindWindowW, GWL_EXSTYLE, GetClassNameW,
-                GetForegroundWindow, GetShellWindow, GetWindowLongW, GetWindowRect,
+                ASFW_ANY, AllowSetForegroundWindow, EnumChildWindows, FindWindowW, GWL_EXSTYLE,
+                GetClassNameW, GetForegroundWindow, GetShellWindow, GetWindowLongW, GetWindowRect,
                 GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
                 SMTO_ABORTIFHUNG, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, SWP_ASYNCWINDOWPOS,
                 SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
                 SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, ShowWindowAsync,
-                SwitchToThisWindow, WM_CLOSE, WM_NULL, WS_EX_TOPMOST,
+                SwitchToThisWindow, WM_CLOSE, WM_MOUSEMOVE, WM_NULL, WS_EX_TOPMOST,
             },
         },
     },
-    core::{HSTRING, PCWSTR, w},
+    core::{BOOL, HSTRING, PCWSTR, w},
 };
 
 #[derive(Debug, Error)]
@@ -76,16 +76,26 @@ pub(crate) fn allow_foreground() {
 }
 
 pub fn open(id: &str) -> Result<(), LaunchError> {
-    shell_execute(w!("open"), id, None)
+    shell_execute(w!("open"), id, None, false)
+}
+
+/// Launches `id` without waiting for DDE/activation, for persistent worker threads.
+pub fn open_fast(id: &str) -> Result<(), LaunchError> {
+    shell_execute(w!("open"), id, None, true)
 }
 
 /// Opens `id` as administrator, with the UAC prompt, as the taskbar's
 /// "Run as administrator" and Ctrl+Shift+click do.
 pub fn open_as_admin(id: &str) -> Result<(), LaunchError> {
-    shell_execute(w!("runas"), id, None)
+    shell_execute(w!("runas"), id, None, false)
 }
 
-fn shell_execute(verb: PCWSTR, id: &str, arguments: Option<&str>) -> Result<(), LaunchError> {
+fn shell_execute(
+    verb: PCWSTR,
+    id: &str,
+    arguments: Option<&str>,
+    async_launch: bool,
+) -> Result<(), LaunchError> {
     allow_foreground();
     // SAFETY: Suppresses system modal error popups (e.g. broken shell extensions or missing ordinals).
     unsafe {
@@ -93,12 +103,17 @@ fn shell_execute(verb: PCWSTR, id: &str, arguments: Option<&str>) -> Result<(), 
     }
     let file = HSTRING::from(id);
     let arguments = arguments.map(HSTRING::from);
+    let f_mask = if async_launch {
+        SEE_MASK_FLAG_NO_UI
+    } else {
+        SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI
+    };
     let mut request = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         // A disposable caller must finish activation (including DDE) before
         // its thread exits. This does not wait for the launched app to close.
         // SEE_MASK_FLAG_NO_UI suppresses shell error dialogs without hiding UAC prompts.
-        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        fMask: f_mask,
         lpVerb: verb,
         lpFile: PCWSTR(file.as_ptr()),
         lpParameters: arguments
@@ -117,7 +132,7 @@ fn shell_execute(verb: PCWSTR, id: &str, arguments: Option<&str>) -> Result<(), 
 /// Opens `files` with the executable `app`.
 pub fn open_with(app: &str, files: &[String]) -> Result<(), LaunchError> {
     let arguments: Vec<String> = files.iter().map(|file| quote_arg(file)).collect();
-    shell_execute(w!("open"), app, Some(&arguments.join(" ")))
+    shell_execute(w!("open"), app, Some(&arguments.join(" ")), false)
 }
 
 /// `true` if the window in front belongs to a program running as
@@ -473,6 +488,8 @@ pub fn toggle_hidden_icons(anchor: (i32, i32)) {
 fn hold_under_arrow(anchor: (i32, i32)) {
     let until = Instant::now() + HIDDEN_ICONS_HOLD;
     let mut focused = false;
+    let mut cue_cleared_at: Option<Instant> = None;
+    let mut cue_recleared = false;
     while Instant::now() < until {
         if let Some(flyout) = open_overflow() {
             // SAFETY: A read-only lookup and one focus request on a live
@@ -482,10 +499,52 @@ fn hold_under_arrow(anchor: (i32, i32)) {
                     bring_to_front(flyout);
                 }
             }
+            if !focused {
+                clear_overflow_focus_cue(flyout);
+                cue_cleared_at = Some(Instant::now());
+            } else if !cue_recleared
+                && cue_cleared_at.is_some_and(|at| at.elapsed() >= Duration::from_millis(40))
+            {
+                clear_overflow_focus_cue(flyout);
+                cue_recleared = true;
+            }
             focused = true;
             keep_above(flyout, anchor);
         }
         std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Suppresses the keyboard focus rectangle that UIA Invoke / Win+B+Space
+/// leaves on the first icon of the Windows 11 overflow flyout.
+fn clear_overflow_focus_cue(flyout: HWND) {
+    const WM_CHANGEUISTATE: u32 = 0x0127;
+    const UIS_SET: usize = 1;
+    const UISF_HIDEFOCUS: usize = 0x1;
+    const UISF_HIDEACCEL: usize = 0x2;
+    let ui_state = WPARAM(UIS_SET | ((UISF_HIDEFOCUS | UISF_HIDEACCEL) << 16));
+    let corner = LPARAM((1 << 16) | 1);
+
+    unsafe extern "system" fn clear_child(hwnd: HWND, ui_state: LPARAM) -> BOOL {
+        let corner = LPARAM((1 << 16) | 1);
+        // SAFETY: Asynchronous posts to live child windows of the flyout.
+        unsafe {
+            let _ = PostMessageW(
+                Some(hwnd),
+                WM_CHANGEUISTATE,
+                WPARAM(ui_state.0 as usize),
+                LPARAM(0),
+            );
+            let _ = PostMessageW(Some(hwnd), WM_MOUSEMOVE, WPARAM(0), corner);
+        }
+        true.into()
+    }
+
+    // SAFETY: Asynchronous posts to the live flyout window and its children.
+    unsafe {
+        let _ = PostMessageW(Some(flyout), WM_CHANGEUISTATE, ui_state, LPARAM(0));
+        let _ = PostMessageW(Some(flyout), WM_MOUSEMOVE, WPARAM(0), corner);
+        let _ = EnumChildWindows(Some(flyout), Some(clear_child), LPARAM(ui_state.0 as isize));
     }
 }
 
@@ -613,6 +672,7 @@ pub fn reveal(path: &str) -> Result<(), LaunchError> {
         w!("open"),
         "explorer.exe",
         Some(&format!("/select,{}", quote_arg(path))),
+        false,
     )
 }
 
@@ -659,7 +719,7 @@ fn activate_with(windows: &[isize], request_focus: impl FnOnce(HWND) -> bool) {
         }
         // Restoration and focus are separate requests. A transient shell
         // flyout can reject activation, but must not leave the app minimized.
-        if !request_focus(front) {
+        if !request_focus(front) || windows.len() <= 1 {
             return;
         }
         // Foreground activation is asynchronous across input queues. Wait
