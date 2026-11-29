@@ -247,6 +247,7 @@ const RAISE_DELAY_MS: u32 = 16;
 const PROCESS_WATCH_TIMER: usize = 20;
 const PROCESS_WATCH_SLOW_MS: u32 = 5_000;
 const HOVER_LABEL_TIMER: usize = 21;
+const LIVE_ICON_TIMER: usize = 22;
 const DRAG_POLL_MS: u32 = 16;
 
 /// Screen-edge strip that reveals a hidden dock, in physical pixels.
@@ -702,6 +703,8 @@ pub(crate) struct App {
     assets: HashMap<String, Asset>,
     /// Live runtime window icons (e.g. ThrottleStop red/green) keyed by app_id.
     live_icons: HashMap<String, (isize, navalia_shell::icons::IconImage)>,
+    // When last checked and whether a redraw arrived during the cooldown.
+    live_icon_checks: HashMap<isize, (Instant, bool)>,
     /// Scale, theme, icon size, dock edge, and label visibility the cached
     /// assets were drawn for (labels point at their icon, so they depend on the edge).
     assets_for: (f32, bool, u32, DockEdge, bool),
@@ -761,7 +764,6 @@ pub(crate) struct App {
     render_dirty: bool,
     lift_scratch: Vec<f32>,
     magnified_scratch: Magnified,
-    live_icon_checked: HashMap<isize, Instant>,
     /// A group's apps, unfolded above it after a click.
     group_view: Option<GroupView>,
     /// The group whose view a press on the dock closed: releasing on that

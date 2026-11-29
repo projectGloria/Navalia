@@ -346,20 +346,27 @@ pub fn link_target(link: &Path) -> Option<String> {
 /// Requires COM to be initialized on the calling thread.
 #[must_use]
 pub fn shortcut_id(link: &Path) -> Option<String> {
-    let details = read_link_details(link)?;
-    let target = details.target.filter(|target| Path::new(target).exists())?;
+    id_from_details(link, &read_link_details(link)?)
+}
+
+fn id_from_details(link: &Path, details: &LinkDetails) -> Option<String> {
+    let target = details
+        .target
+        .as_deref()
+        .filter(|target| Path::new(target).exists())?;
     // A web app's shortcut opens a launcher (`msedge_proxy.exe`), but the
     // app's windows carry its own identity: pinned by it, they gather under
     // the pin, as on the taskbar.
     if let Some(app) = details
         .app_id
-        .filter(|app| details.arguments.contains("--app-id=") || is_separate_app(app, &target))
+        .as_deref()
+        .filter(|app| details.arguments.contains("--app-id=") || is_separate_app(app, target))
         .filter(|app| app_exists(&format!("{APPS_FOLDER}{app}")))
     {
         return Some(format!("{APPS_FOLDER}{app}"));
     }
-    Some(if is_program(&target) {
-        normalize_id(&target)
+    Some(if is_program(target) {
+        normalize_id(target)
     } else {
         normalize_id(&link.to_string_lossy())
     })
@@ -656,18 +663,7 @@ fn taskbar_folder() -> Option<PathBuf> {
 #[must_use]
 pub fn keep_shortcut(link: &Path) -> Option<String> {
     let details = read_link_details(link)?;
-    let target = details.target.filter(|target| Path::new(target).exists())?;
-    let id = if let Some(app) = details
-        .app_id
-        .filter(|app| details.arguments.contains("--app-id=") || is_separate_app(app, &target))
-        .filter(|app| app_exists(&format!("{APPS_FOLDER}{app}")))
-    {
-        format!("{APPS_FOLDER}{app}")
-    } else if is_program(&target) {
-        normalize_id(&target)
-    } else {
-        normalize_id(&link.to_string_lossy())
-    };
+    let id = id_from_details(link, &details)?;
     let is_link = crate::tracker::is_shortcut(&id);
     if !is_link && details.arguments.is_empty() {
         return Some(id);

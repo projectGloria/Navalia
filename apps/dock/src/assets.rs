@@ -134,13 +134,26 @@ impl Visuals {
         {
             self.ready.remove(&request);
         }
-        if !self.ready.contains_key(&request)
-            && !self.pending.contains(&request)
+        self.request(&request);
+        self.ready.get(&request).and_then(Option::as_ref)
+    }
+
+    /// Retries a cache miss if the worker queue was full when the asset was built.
+    /// Uploaded icons still have a ready entry even after their pixels are dropped.
+    pub fn request_if_missing(&mut self, id: &str, variant: &'static str) {
+        self.request(&Request {
+            id: id.to_owned(),
+            variant,
+        });
+    }
+
+    fn request(&mut self, request: &Request) {
+        if !self.ready.contains_key(request)
+            && !self.pending.contains(request)
             && self.requests.try_send(request.clone()).is_ok()
         {
             self.pending.insert(request.clone());
         }
-        self.ready.get(&request).and_then(Option::as_ref)
     }
 
     /// Drops the cached CPU pixel buffer once the GPU texture is uploaded, keeping
@@ -282,6 +295,11 @@ mod tests {
             Some("full")
         );
         assert!(visuals.pending.is_empty());
+        visuals.drop_pixels("bin", "empty");
+        visuals.request_if_missing("bin", "empty");
+        assert!(visuals.pending.is_empty());
+        assert!(visuals.get("bin", "empty").is_none());
+        assert_eq!(visuals.pending.len(), 1);
         visuals.retain(|_| false);
         assert!(visuals.ready.is_empty());
         Ok(())

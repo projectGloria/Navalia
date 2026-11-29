@@ -987,7 +987,7 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         // Commands, hotkeys, private and registered messages apps send the
         // taskbar (show the desktop, for one) are Explorer's to answer. Its
         // own `TaskbarCreated` broadcast is not sent back to it.
-        WM_COMMAND | WM_HOTKEY | WM_USER.. if !is_taskbar_created(msg) => {
+        WM_COMMAND | WM_HOTKEY | WM_USER.. if msg != SET_PAUSED && !is_taskbar_created(msg) => {
             forward(msg, w, l).unwrap_or(LRESULT(0))
         }
         SET_PAUSED => {

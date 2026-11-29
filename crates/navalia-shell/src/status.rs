@@ -163,6 +163,7 @@ impl IMMNotificationClient_Impl for DeviceChanged_Impl {
 /// The default speakers' volume, followed across device changes.
 pub struct AudioWatch {
     default_changed: Arc<AtomicBool>,
+    default_change_pending: bool,
     enumerator: IMMDeviceEnumerator,
     devices: IMMNotificationClient,
     /// Current default device, its volume control and our callback on it.
@@ -194,6 +195,7 @@ impl AudioWatch {
         };
         Some(Self {
             default_changed,
+            default_change_pending: false,
             enumerator,
             devices,
             endpoint: None,
@@ -202,8 +204,8 @@ impl AudioWatch {
         })
     }
 
-    pub fn take_default_changed(&self) -> bool {
-        self.default_changed.swap(false, Ordering::AcqRel)
+    pub fn take_default_changed(&mut self) -> bool {
+        std::mem::take(&mut self.default_change_pending)
     }
 
     /// Current volume of the default speakers, or `None` without any.
@@ -262,7 +264,9 @@ impl AudioWatch {
 
     /// Moves the volume callback to the default device if it changed.
     fn follow_default(&mut self) {
-        if !self.take_default_changed() && self.endpoint.is_some() {
+        let changed = self.default_changed.swap(false, Ordering::AcqRel);
+        self.default_change_pending |= changed;
+        if !changed && self.endpoint.is_some() {
             return;
         }
         // SAFETY: COM calls on live objects; the id string is freed with

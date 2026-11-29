@@ -411,9 +411,9 @@ impl App {
                 .and_then(|()| {
                     bar.set_accessories_enabled(&self.gfx, self.config.accessory_battery)
                 })
-                .and_then(|()| bar.set_visible(!covered))
-                .and_then(|()| bar.end_batch(&self.gfx));
-            if let Err(error) = applied {
+                .and_then(|()| bar.set_visible(!covered));
+            let flushed = bar.end_batch(&self.gfx);
+            for error in [applied.err(), flushed.err()].into_iter().flatten() {
                 navalia_shell::log::line(&format!("menu bar: {error:#}"));
             }
         }

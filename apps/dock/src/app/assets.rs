@@ -1,15 +1,20 @@
 //! DPI/theme-aware icon and label cache; bounded shell asset delivery.
 
+use std::time::{Duration, Instant};
+
 use anyhow::Result;
 use navalia_core::frame::DockEdge;
 use navalia_shell::{icons::IconImage, recycle_bin, tracker};
+use windows::Win32::UI::WindowsAndMessaging::SetTimer;
 
 use crate::{assets::fallback_name, strings::text};
 
 use super::{
-    App, Asset, GROUP_LABEL_CHARS, Role, START_ID, WINDOW_TITLE_CHARS, preferences::explorer_id,
-    shorten, window_of,
+    App, Asset, GROUP_LABEL_CHARS, LIVE_ICON_TIMER, Role, START_ID, WINDOW_TITLE_CHARS,
+    preferences::explorer_id, shorten, window_of,
 };
+
+const LIVE_ICON_COOLDOWN: Duration = Duration::from_millis(150);
 
 impl App {
     /// `wanted` is the pixel side icons are drawn at: their magnified size.
@@ -102,12 +107,10 @@ impl App {
             } else {
                 ""
             };
-            let visual = if id == START_ID || window_of(id).is_some() {
-                None
-            } else {
-                self.icons.get(id, variant)
-            };
             if self.assets.contains_key(id) {
+                if id != START_ID && window_of(id).is_none() {
+                    self.icons.request_if_missing(id, variant);
+                }
                 continue;
             }
             if let Some(hwnd) = window_of(id) {
@@ -142,6 +145,7 @@ impl App {
                 );
                 continue;
             }
+            let visual = self.icons.get(id, variant);
             // A missing icon should not prevent the rest of the dock from rendering.
             let live_image = self
                 .live_icons
@@ -231,6 +235,42 @@ impl App {
         self.refresh()
     }
 
+    fn schedule_live_icon_check(&self) {
+        let next_due = self
+            .live_icon_checks
+            .values()
+            .filter(|(_, pending)| *pending)
+            .map(|(checked, _)| *checked + LIVE_ICON_COOLDOWN)
+            .min();
+        if let Some(due) = next_due {
+            let wait = due.saturating_duration_since(Instant::now());
+            // SAFETY: The dock owns this timer on its visual window.
+            unsafe {
+                SetTimer(
+                    Some(self.visual),
+                    LIVE_ICON_TIMER,
+                    wait.as_millis() as u32 + 1,
+                    None,
+                )
+            };
+        }
+    }
+
+    pub(super) fn flush_live_icon_checks(&mut self) -> Result<()> {
+        let due: Vec<_> = self
+            .live_icon_checks
+            .iter()
+            .filter(|(_, (checked, pending))| *pending && checked.elapsed() >= LIVE_ICON_COOLDOWN)
+            .map(|(&hwnd, _)| hwnd)
+            .collect();
+        let mut result = Ok(());
+        for hwnd in due {
+            result = result.and(self.refresh_live_icon(hwnd));
+        }
+        self.schedule_live_icon_check();
+        result
+    }
+
     pub(super) fn refresh_live_icon(&mut self, hwnd: isize) -> Result<()> {
         let Some(app_id) = self
             .windows
@@ -238,15 +278,19 @@ impl App {
             .find(|window| window.hwnd == hwnd)
             .map(|window| window.app_id.clone())
         else {
+            self.live_icon_checks.remove(&hwnd);
             return Ok(());
         };
-        let now = std::time::Instant::now();
-        if self.live_icon_checked.get(&hwnd).is_some_and(|at| {
-            now.saturating_duration_since(*at) < std::time::Duration::from_millis(150)
-        }) {
+        if let Some((checked, pending)) = self.live_icon_checks.get_mut(&hwnd)
+            && checked.elapsed() < LIVE_ICON_COOLDOWN
+        {
+            if !*pending {
+                *pending = true;
+                self.schedule_live_icon_check();
+            }
             return Ok(());
         }
-        self.live_icon_checked.insert(hwnd, now);
+        self.live_icon_checks.insert(hwnd, (Instant::now(), false));
         let cached_hicon = self.live_icons.get(&app_id).map(|(hicon, _)| *hicon);
         let Some((hicon, image)) =
             navalia_shell::icons::dynamic_window_icon_if_changed(hwnd, cached_hicon)

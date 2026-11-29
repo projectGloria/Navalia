@@ -1,4 +1,4 @@
-use super::*;
+use super::{draw::bar_bounds, *};
 
 pub(super) fn same_volume_indicator(old: Option<Volume>, new: Option<Volume>) -> bool {
     old.map(|v| (v.level, v.muted)) == new.map(|v| (v.level, v.muted))
@@ -135,7 +135,7 @@ impl MenuBar {
         self.watch_network();
         let audio_changed = self
             .audio
-            .as_ref()
+            .as_mut()
             .is_some_and(AudioWatch::take_default_changed);
         let retry_due = Instant::now() >= self.accessory_retry_at
             && self.accessories.as_ref().is_none_or(|monitor| {
@@ -158,7 +158,7 @@ impl MenuBar {
         let volume = self.audio.as_mut().and_then(AudioWatch::volume);
         if self
             .audio
-            .as_ref()
+            .as_mut()
             .is_some_and(AudioWatch::take_default_changed)
             && self.accessories_enabled
         {
@@ -275,6 +275,20 @@ impl MenuBar {
     /// Redraws the bar if anything it shows has changed.
     pub fn refresh(&mut self, gfx: &Gfx) -> Result<()> {
         if self.defer_if_hidden() {
+            // Keep the reveal edge on the current display while drawing is deferred.
+            if self.auto_hide
+                && !self.revealed
+                && let Some(monitor) = system::primary_monitor()
+            {
+                let bounds = bar_bounds(monitor.screen, monitor.scale, self.taskbar_backdrop);
+                if bounds != self.bounds {
+                    let previous = std::mem::replace(&mut self.bounds, bounds);
+                    if let Err(error) = self.place() {
+                        self.bounds = previous;
+                        return Err(error);
+                    }
+                }
+            }
             return Ok(());
         }
         let Some(monitor) = system::primary_monitor() else {
@@ -538,7 +552,7 @@ impl MenuBar {
         }
         let clock_only = self.look.as_ref().is_some_and(|old| {
             old.clock != look.clock && {
-                let mut probe = look.clock.clone();
+                let mut probe = old.clock.clone();
                 std::mem::swap(&mut probe, &mut look.clock);
                 let eq = *old == look;
                 std::mem::swap(&mut probe, &mut look.clock);

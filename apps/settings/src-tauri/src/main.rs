@@ -73,7 +73,7 @@ struct WindowsPreferences {
 #[tauri::command]
 async fn windows_preferences() -> WindowsPreferences {
     tauri::async_runtime::spawn_blocking(|| WindowsPreferences {
-        animations: navalia_shell::system::animations_enabled(),
+        animations: navalia_shell::system::query_animations_enabled(),
     })
     .await
     .unwrap_or(WindowsPreferences { animations: true })

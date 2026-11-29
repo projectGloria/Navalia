@@ -5,8 +5,11 @@
 use std::{
     ffi::c_void,
     io::{self, Read},
-    sync::Arc,
-    time::Duration,
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Receiver, Sender},
+    },
+    time::{Duration, Instant},
 };
 
 use thiserror::Error;
@@ -14,22 +17,29 @@ use windows::{
     Win32::{
         Foundation::{ERROR_INSUFFICIENT_BUFFER, GetLastError},
         Networking::WinHttp::{
-            SECURITY_FLAG_IGNORE_CERT_CN_INVALID, SECURITY_FLAG_IGNORE_CERT_DATE_INVALID,
-            SECURITY_FLAG_IGNORE_UNKNOWN_CA, URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE, WINHTTP_INTERNET_SCHEME,
+            ERROR_WINHTTP_TIMEOUT, SECURITY_FLAG_IGNORE_CERT_CN_INVALID,
+            SECURITY_FLAG_IGNORE_CERT_DATE_INVALID, SECURITY_FLAG_IGNORE_UNKNOWN_CA,
+            URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ASYNC_RESULT,
+            WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE, WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING,
+            WINHTTP_CALLBACK_STATUS_HANDLE_CREATED, WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE,
+            WINHTTP_CALLBACK_STATUS_READ_COMPLETE, WINHTTP_CALLBACK_STATUS_REQUEST_ERROR,
+            WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE, WINHTTP_DISABLE_REDIRECTS,
+            WINHTTP_FLAG_ASYNC, WINHTTP_FLAG_SECURE, WINHTTP_INTERNET_SCHEME,
             WINHTTP_INTERNET_SCHEME_HTTP, WINHTTP_INTERNET_SCHEME_HTTPS,
-            WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_DISABLE_FEATURE,
-            WINHTTP_OPTION_SECURITY_FLAGS, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER,
-            WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect,
-            WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
-            WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
-            WinHttpSetOption, WinHttpSetTimeouts,
+            WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_CONTEXT_VALUE,
+            WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_OPTION_SECURITY_FLAGS,
+            WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION,
+            WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl,
+            WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders,
+            WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
+            WinHttpSetStatusCallback, WinHttpSetTimeouts,
         },
     },
-    core::{HSTRING, PCWSTR, PWSTR},
+    core::{HRESULT, HSTRING, PCWSTR, PWSTR},
 };
 
 const MAX_TEXT_BYTES: usize = 8 * 1024 * 1024;
+const READ_CHUNK_BYTES: usize = 16 * 1024;
 const WINHTTP_DEFAULT_ACCEPT_TYPES: *const PCWSTR = std::ptr::null();
 
 #[derive(Debug, Error)]
@@ -42,8 +52,12 @@ pub enum HttpError {
     InvalidHeader,
     #[error("too many redirects")]
     TooManyRedirects,
+    #[error("HTTP request timed out")]
+    Timeout,
     #[error("request failed ({status})")]
     Status { status: u16 },
+    #[error("HTTP response is closed")]
+    ResponseClosed,
     #[error("response body exceeds {MAX_TEXT_BYTES} bytes")]
     ResponseTooLarge,
     #[error("invalid UTF-8 in response body")]
@@ -54,7 +68,7 @@ pub enum HttpError {
 
 struct WinHttpHandle(*mut c_void);
 
-// SAFETY: Synchronous WinHTTP session/request handles can move between threads.
+// SAFETY: WinHTTP handles can move between threads.
 unsafe impl Send for WinHttpHandle {}
 // SAFETY: Shared session handle (`WinHttpOpen`) supports concurrent requests.
 unsafe impl Sync for WinHttpHandle {}
@@ -67,6 +81,160 @@ impl Drop for WinHttpHandle {
                 let _ = WinHttpCloseHandle(self.0);
             }
         }
+    }
+}
+
+struct RequestState {
+    completion: Sender<Result<u32, HttpError>>,
+    body: Box<[u8]>,
+    read_buffer: Mutex<Vec<u8>>,
+}
+
+struct Request {
+    handle: WinHttpHandle,
+    state: Arc<RequestState>,
+    completion: Receiver<Result<u32, HttpError>>,
+    deadline: Instant,
+}
+
+impl Request {
+    fn new(
+        handle: WinHttpHandle,
+        body: Option<&[u8]>,
+        deadline: Instant,
+    ) -> Result<Self, HttpError> {
+        let (tx, completion) = mpsc::channel();
+        let state = Arc::new(RequestState {
+            completion: tx,
+            body: body.unwrap_or_default().into(),
+            read_buffer: Mutex::new(Vec::new()),
+        });
+        // SAFETY: The request is live, with no operations pending. Once installed,
+        // the context keeps its own reference until the final HANDLE_CLOSING callback.
+        unsafe {
+            let previous = WinHttpSetStatusCallback(
+                handle.0,
+                Some(request_callback),
+                WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE
+                    | WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE
+                    | WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE
+                    | WINHTTP_CALLBACK_STATUS_READ_COMPLETE
+                    | WINHTTP_CALLBACK_STATUS_REQUEST_ERROR
+                    | WINHTTP_CALLBACK_STATUS_HANDLE_CREATED
+                    | WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING,
+                0,
+            );
+            // WINHTTP_INVALID_STATUS_CALLBACK is ((WINHTTP_STATUS_CALLBACK)-1).
+            if previous.is_some_and(|callback| callback as usize == usize::MAX) {
+                return Err(windows::core::Error::from_thread().into());
+            }
+            let native_state = Arc::clone(&state);
+            let context = Arc::as_ptr(&native_state) as usize;
+            WinHttpSetOption(
+                Some(handle.0),
+                WINHTTP_OPTION_CONTEXT_VALUE,
+                Some(&context.to_ne_bytes()),
+            )?;
+            let _ = Arc::into_raw(native_state);
+        }
+        Ok(Self {
+            handle,
+            state,
+            completion,
+            deadline,
+        })
+    }
+
+    fn perform(
+        &self,
+        start: impl FnOnce(*mut c_void) -> windows::core::Result<()>,
+    ) -> Result<u32, HttpError> {
+        remaining(self.deadline)?;
+        start(self.handle.0).map_err(request_error)?;
+        let budget = remaining(self.deadline)?;
+        let result = self
+            .completion
+            .recv_timeout(budget)
+            .map_err(|_| HttpError::Timeout)?;
+        remaining(self.deadline)?;
+        result
+    }
+
+    fn read(&self, buf: &mut [u8]) -> Result<usize, HttpError> {
+        // SAFETY: In async mode WinHTTP reports the size through the callback.
+        let available = self
+            .perform(|handle| unsafe { WinHttpQueryDataAvailable(handle, std::ptr::null_mut()) })?;
+        if available == 0 {
+            return Ok(0);
+        }
+        let count = (available as usize).min(buf.len()).min(READ_CHUNK_BYTES);
+        let mut buffer = self
+            .state
+            .read_buffer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        buffer.resize(count, 0);
+        let ptr = buffer.as_mut_ptr();
+        // SAFETY: The callback context keeps the buffer allocated until WinHTTP
+        // finishes, including after cancellation. We access the bytes only after
+        // the completion notification synchronizes with this thread.
+        let read = self.perform(|handle| unsafe {
+            WinHttpReadData(handle, ptr.cast(), count as u32, std::ptr::null_mut())
+        })? as usize;
+        buf[..read].copy_from_slice(&buffer[..read]);
+        Ok(read)
+    }
+}
+
+unsafe extern "system" fn request_callback(
+    _handle: *mut c_void,
+    context: usize,
+    status: u32,
+    info: *mut c_void,
+    len: u32,
+) {
+    let state = context as *const RequestState;
+    if state.is_null() {
+        return;
+    }
+    // SAFETY: WinHTTP holds one raw Arc reference for this context. Closing is
+    // the last callback and cannot overlap another callback for this request.
+    unsafe {
+        let result = match status {
+            WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING => {
+                drop(Arc::from_raw(state));
+                return;
+            }
+            WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE
+            | WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE => Ok(0),
+            WINHTTP_CALLBACK_STATUS_READ_COMPLETE => Ok(len),
+            WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE => Ok(*info.cast::<u32>()),
+            WINHTTP_CALLBACK_STATUS_REQUEST_ERROR => {
+                let error = (*info.cast::<WINHTTP_ASYNC_RESULT>()).dwError;
+                Err(request_error(windows::core::Error::from_hresult(
+                    HRESULT::from_win32(error),
+                )))
+            }
+            _ => return,
+        };
+        let _ = (*state).completion.send(result);
+    }
+}
+
+fn request_error(error: windows::core::Error) -> HttpError {
+    if error.code() == HRESULT::from_win32(ERROR_WINHTTP_TIMEOUT) {
+        HttpError::Timeout
+    } else {
+        HttpError::Windows(error)
+    }
+}
+
+fn remaining(deadline: Instant) -> Result<Duration, HttpError> {
+    let budget = deadline.saturating_duration_since(Instant::now());
+    if budget.is_zero() {
+        Err(HttpError::Timeout)
+    } else {
+        Ok(budget)
     }
 }
 
@@ -91,7 +259,7 @@ impl Client {
                 WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                 PCWSTR::null(),
                 PCWSTR::null(),
-                0,
+                WINHTTP_FLAG_ASYNC,
             )
         };
         if handle.is_null() {
@@ -125,6 +293,7 @@ impl Client {
         self
     }
 
+    /// Sets one deadline from the start of the request through the full body.
     #[must_use]
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout_ms = timeout_ms(timeout);
@@ -159,6 +328,7 @@ impl Client {
         headers: &[(&str, &str)],
         body: Option<&[u8]>,
     ) -> Result<Response, HttpError> {
+        let deadline = Instant::now() + Duration::from_millis(self.request_timeout_ms as u64);
         let mut current_url = url.to_owned();
         let mut current_method = method.to_owned();
         let mut current_body = body;
@@ -166,6 +336,7 @@ impl Client {
         let mut redirects = 0usize;
 
         loop {
+            remaining(deadline)?;
             let parsed = parse_url(&current_url)?;
             let is_https = match parsed.scheme {
                 WINHTTP_INTERNET_SCHEME_HTTPS => true,
@@ -205,15 +376,11 @@ impl Client {
 
             // Disable automatic redirects so HTTPS downgrade checks apply on each hop.
             let disable = WINHTTP_DISABLE_REDIRECTS;
+            let budget = timeout_ms(remaining(deadline)?);
+            let connect_timeout = self.connect_timeout_ms.min(budget);
             // SAFETY: Live request handle; options point to initialized scalars/slices.
             unsafe {
-                WinHttpSetTimeouts(
-                    request.0,
-                    self.connect_timeout_ms,
-                    self.connect_timeout_ms,
-                    self.request_timeout_ms,
-                    self.request_timeout_ms,
-                )?;
+                WinHttpSetTimeouts(request.0, connect_timeout, connect_timeout, budget, budget)?;
                 WinHttpSetOption(
                     Some(request.0),
                     WINHTTP_OPTION_DISABLE_FEATURE,
@@ -235,24 +402,35 @@ impl Client {
                         )),
                     )?;
                 }
-                let header_slice = formatted_headers.as_deref();
-                let (opt_ptr, opt_len) = match current_body {
-                    Some(bytes) if !bytes.is_empty() => (
-                        Some(bytes.as_ptr().cast::<c_void>()),
-                        u32::try_from(bytes.len()).unwrap_or(u32::MAX),
-                    ),
-                    _ => (None, 0),
-                };
-                WinHttpSendRequest(request.0, header_slice, opt_ptr, opt_len, opt_len, 0)?;
-                WinHttpReceiveResponse(request.0, std::ptr::null_mut())?;
             }
+            let request = Request::new(request, current_body, deadline)?;
+            let body = &request.state.body;
+            let body_ptr = (!body.is_empty()).then(|| body.as_ptr().cast::<c_void>());
+            let body_len = u32::try_from(body.len()).unwrap_or(u32::MAX);
+            // SAFETY: The callback context keeps the body alive through completion
+            // or cancellation.
+            request.perform(|handle| unsafe {
+                WinHttpSendRequest(
+                    handle,
+                    formatted_headers.as_deref(),
+                    body_ptr,
+                    body_len,
+                    body_len,
+                    Arc::as_ptr(&request.state) as usize,
+                )
+            })?;
+            // SAFETY: The send operation has completed and the reserved pointer is null.
+            request.perform(|handle| unsafe {
+                WinHttpReceiveResponse(handle, std::ptr::null_mut())
+            })?;
 
-            let status = query_status_code(request.0)?;
+            let status = query_status_code(request.handle.0)?;
             if matches!(status, 301 | 302 | 303 | 307 | 308) {
                 if redirects >= self.max_redirects {
                     return Err(HttpError::TooManyRedirects);
                 }
-                let Some(location) = query_string_header(request.0, WINHTTP_QUERY_LOCATION) else {
+                let Some(location) = query_string_header(request.handle.0, WINHTTP_QUERY_LOCATION)
+                else {
                     return Err(HttpError::Status { status });
                 };
                 current_url = resolve_redirect(&current_url, &location)?;
@@ -264,15 +442,16 @@ impl Client {
                 continue;
             }
 
-            let content_length = query_string_header(request.0, WINHTTP_QUERY_CONTENT_LENGTH)
-                .and_then(|value| value.trim().parse::<u64>().ok());
+            let content_length =
+                query_string_header(request.handle.0, WINHTTP_QUERY_CONTENT_LENGTH)
+                    .and_then(|value| value.trim().parse::<u64>().ok());
 
             return Ok(Response {
                 status,
                 content_length,
-                _session: Arc::clone(&self.session),
+                request: Some(request),
                 _connect: connect,
-                request,
+                _session: Arc::clone(&self.session),
                 eof: false,
             });
         }
@@ -282,9 +461,9 @@ impl Client {
 pub struct Response {
     status: u16,
     content_length: Option<u64>,
-    _session: Arc<WinHttpHandle>,
+    request: Option<Request>,
     _connect: WinHttpHandle,
-    request: WinHttpHandle,
+    _session: Arc<WinHttpHandle>,
     eof: bool,
 }
 
@@ -313,12 +492,7 @@ impl Response {
         let mut bytes = Vec::new();
         let mut chunk = [0u8; 8192];
         loop {
-            let n = self.read(&mut chunk).map_err(|err| {
-                HttpError::Windows(windows::core::Error::new(
-                    windows::Win32::Foundation::E_FAIL,
-                    err.to_string(),
-                ))
-            })?;
+            let n = self.read_chunk(&mut chunk)?;
             if n == 0 {
                 break;
             }
@@ -329,37 +503,35 @@ impl Response {
         }
         String::from_utf8(bytes).map_err(|_| HttpError::InvalidUtf8)
     }
+
+    fn read_chunk(&mut self, buf: &mut [u8]) -> Result<usize, HttpError> {
+        if self.eof || buf.is_empty() {
+            return Ok(0);
+        }
+        let Some(request) = &self.request else {
+            return Err(HttpError::ResponseClosed);
+        };
+        match request.read(buf) {
+            Ok(read) => {
+                self.eof = read == 0;
+                Ok(read)
+            }
+            Err(error) => {
+                // Closing the async request cancels any pending operation.
+                self.request = None;
+                Err(error)
+            }
+        }
+    }
 }
 
 impl Read for Response {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.eof || buf.is_empty() {
-            return Ok(0);
-        }
-        let mut available = 0u32;
-        // SAFETY: `self.request` is an active received response handle.
-        unsafe { WinHttpQueryDataAvailable(self.request.0, &mut available) }
-            .map_err(|e| io::Error::other(e.to_string()))?;
-        if available == 0 {
-            self.eof = true;
-            return Ok(0);
-        }
-        let want = (available as usize).min(buf.len()).min(u32::MAX as usize) as u32;
-        let mut read = 0u32;
-        // SAFETY: `buf` has at least `want` bytes available for writing.
-        unsafe {
-            WinHttpReadData(
-                self.request.0,
-                buf.as_mut_ptr().cast::<c_void>(),
-                want,
-                &mut read,
-            )
-        }
-        .map_err(|e| io::Error::other(e.to_string()))?;
-        if read == 0 {
-            self.eof = true;
-        }
-        Ok(read as usize)
+        self.read_chunk(buf).map_err(|error| match error {
+            HttpError::Timeout => io::Error::new(io::ErrorKind::TimedOut, error),
+            HttpError::ResponseClosed => io::Error::new(io::ErrorKind::BrokenPipe, error),
+            _ => io::Error::other(error),
+        })
     }
 }
 
@@ -532,6 +704,81 @@ fn query_string_header(request: *mut c_void, level: u32) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::{TcpListener, TcpStream},
+        thread,
+    };
+
+    fn read_headers(stream: &mut TcpStream) -> io::Result<BufReader<&mut TcpStream>> {
+        stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if reader.read_line(&mut line)? == 0 || line == "\r\n" {
+                return Ok(reader);
+            }
+        }
+    }
+
+    #[test]
+    fn native_client_sends_post_body_and_reads_response() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("http://{}/post", listener.local_addr()?);
+        let server = thread::spawn(move || -> io::Result<()> {
+            let (mut stream, _) = listener.accept()?;
+            let mut reader = read_headers(&mut stream)?;
+            let mut body = [0; 4];
+            reader.read_exact(&mut body)?;
+            assert_eq!(&body, b"ping");
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\npong")
+        });
+        let response = Client::new("navalia-test")?.post(&url, &[], b"ping")?;
+        assert_eq!(response.text()?, "pong");
+        server
+            .join()
+            .map_err(|_| io::Error::other("HTTP test server panicked"))??;
+        Ok(())
+    }
+
+    #[test]
+    fn deadline_expires_while_body_is_still_arriving() -> Result<(), Box<dyn std::error::Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("http://{}/slow", listener.local_addr()?);
+        let (done, stop) = mpsc::channel();
+        let server = thread::spawn(move || -> io::Result<()> {
+            let (mut stream, _) = listener.accept()?;
+            read_headers(&mut stream)?;
+            stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 60\r\nConnection: close\r\n\r\nx",
+            )?;
+            for _ in 1..60 {
+                if !matches!(
+                    stop.recv_timeout(Duration::from_millis(40)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ) || stream.write_all(b"x").is_err()
+                {
+                    break;
+                }
+            }
+            Ok(())
+        });
+        let client = Client::new("navalia-test")?.with_timeout(Duration::from_secs(1));
+        let mut response = client.get(&url, &[])?;
+        let mut first = [0; 1];
+        response.read_exact(&mut first)?;
+        assert_eq!(&first, b"x");
+        let result = response.text();
+        let _ = done.send(());
+        server
+            .join()
+            .map_err(|_| io::Error::other("HTTP test server panicked"))??;
+        assert!(matches!(result, Err(HttpError::Timeout)), "{result:?}");
+        Ok(())
+    }
 
     #[test]
     fn parse_url_extracts_scheme_host_port_and_query() -> Result<(), HttpError> {

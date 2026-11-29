@@ -321,19 +321,23 @@ fn ui_language_from_id(language: u16) -> UiLanguage {
 /// `false` if the user turned off "Animation effects" in Windows settings.
 #[must_use]
 pub fn animations_enabled() -> bool {
-    cached_bool(&ANIMATIONS_CACHE, || {
-        let mut enabled = BOOL::from(true);
-        // SAFETY: `enabled` is a valid BOOL the call writes to.
-        unsafe {
-            let _ = SystemParametersInfoW(
-                SPI_GETCLIENTAREAANIMATION,
-                0,
-                Some((&raw mut enabled).cast()),
-                Default::default(),
-            );
-        }
-        enabled.as_bool()
-    })
+    cached_bool(&ANIMATIONS_CACHE, query_animations_enabled)
+}
+
+/// Reads the current preference in processes that do not invalidate the cache.
+#[must_use]
+pub fn query_animations_enabled() -> bool {
+    let mut enabled = BOOL::from(true);
+    // SAFETY: `enabled` is a valid BOOL the call writes to.
+    unsafe {
+        let _ = SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&raw mut enabled).cast()),
+            Default::default(),
+        );
+    }
+    enabled.as_bool()
 }
 
 /// Enables or disables the DWM transitions (minimize, maximize, close

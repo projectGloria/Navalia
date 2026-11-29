@@ -529,6 +529,17 @@ pub(super) fn usage_row_height(usage: &ProviderUsage) -> f32 {
     ISLAND_ROW_HEIGHT + usage.windows.len().saturating_sub(2) as f32 * 26.0
 }
 
+pub(super) fn bar_bounds(mut screen: RECT, scale: f32, backdrop: TaskbarBackdrop) -> RECT {
+    let height = MenuBar::strip_height(scale);
+    let height = if backdrop.style == navalia_config::TaskbarStyle::Clear {
+        height
+    } else {
+        height.max(backdrop.height)
+    };
+    screen.top = screen.bottom - height;
+    screen
+}
+
 impl MenuBar {
     pub(super) fn build(&mut self, gfx: &Gfx, look: &Look) -> Result<()> {
         let c = &gfx.compositor;
@@ -536,12 +547,9 @@ impl MenuBar {
         let px = |logical: f32| (logical * scale).round();
         let screen = look.screen;
         let has_backdrop = look.taskbar_backdrop.style != navalia_config::TaskbarStyle::Clear;
-        let bar_h = if has_backdrop && look.taskbar_backdrop.height > 0 {
-            (look.taskbar_backdrop.height as f32).max(px(HEIGHT))
-        } else {
-            px(HEIGHT)
-        };
-        let (width, height) = ((screen.right - screen.left) as f32, bar_h);
+        let bounds = bar_bounds(screen, scale, look.taskbar_backdrop);
+        let width = (bounds.right - bounds.left) as f32;
+        let height = (bounds.bottom - bounds.top) as f32;
         let panel_h = px(look.panel_height());
         let visual_height = if look.panel.is_some() {
             px(PANEL_SHADOW_MARGIN) + panel_h + px(PANEL_GAP) + height
@@ -1008,12 +1016,7 @@ impl MenuBar {
         contents.InsertAtTop(&root)?;
         let has_panel = self.panel_span.width() > 0.0;
         self.visual_height = if has_panel { visual_height } else { height } as i32;
-        self.bounds = RECT {
-            left: screen.left,
-            top: screen.bottom - height as i32,
-            right: screen.right,
-            bottom: screen.bottom,
-        };
+        self.bounds = bounds;
         let active_triggers = match look.panel {
             Some(Island::Music) => self.music_trigger_span,
             Some(Island::Usage) => self.usage_trigger_span,

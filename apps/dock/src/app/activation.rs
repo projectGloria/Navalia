@@ -548,7 +548,7 @@ impl App {
         let windows = &self.windows;
         self.last_rects
             .retain(|hwnd, _| windows.iter().any(|window| window.hwnd == *hwnd));
-        self.live_icon_checked
+        self.live_icon_checks
             .retain(|hwnd, _| windows.iter().any(|window| window.hwnd == *hwnd));
         let mut live_pruned = false;
         self.live_icons.retain(|id, _| {
