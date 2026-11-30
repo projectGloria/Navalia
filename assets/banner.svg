@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="320" viewBox="0 0 1200 320" role="img" aria-labelledby="title desc">
+  <title id="title">Navalia</title>
+  <desc id="desc">A customizable dock and menu bar for Windows, with app groups, Genie minimize, and smart hide.</desc>
+  <defs>
+    <radialGradient id="glow" cx="0" cy="45%" r="68%" gradientTransform="scale(1 1.5)">
+      <stop stop-color="#38bdf8" stop-opacity="0.28"/>
+      <stop offset="1" stop-color="#38bdf8" stop-opacity="0"/>
+    </radialGradient>
+    <clipPath id="frame">
+      <rect x="0.5" y="0.5" width="1199" height="319" rx="18"/>
+    </clipPath>
+  </defs>
+  <rect x="0.5" y="0.5" width="1199" height="319" rx="18" fill="#111216" stroke="#262830"/>
+  <g clip-path="url(#frame)">
+    <rect width="1200" height="320" fill="url(#glow)"/>
+    <rect x="4" y="40" width="8" height="240" rx="4" fill="#38bdf8"/>
+    <path d="M 890 320 L 1085 0 M 950 320 L 1145 0 M 1010 320 L 1205 0" fill="none" stroke="#38bdf8" stroke-opacity="0.22" stroke-width="1.5"/>
+  </g>
+  <g font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif">
+    <text x="72" y="132" fill="#38bdf8" font-size="52" font-weight="800">Navalia</text>
+    <text x="72" y="177" fill="#D4D4D8" font-size="22">A customizable dock and menu bar for Windows</text>
+    <g fill="#E4E4E7" font-size="16">
+      <rect x="72" y="232" width="142" height="42" rx="10" fill="#181A20" stroke="#2C2F3A"/>
+      <circle cx="91" cy="253" r="5" fill="#38bdf8"/>
+      <text x="107" y="259">App groups</text>
+      <rect x="226" y="232" width="178" height="42" rx="10" fill="#181A20" stroke="#2C2F3A"/>
+      <circle cx="245" cy="253" r="5" fill="#38bdf8"/>
+      <text x="261" y="259">Genie minimize</text>
+      <rect x="416" y="232" width="124" height="42" rx="10" fill="#181A20" stroke="#2C2F3A"/>
+      <circle cx="435" cy="253" r="5" fill="#38bdf8"/>
+      <text x="451" y="259">Menu bar</text>
+      <rect x="552" y="232" width="142" height="42" rx="10" fill="#181A20" stroke="#2C2F3A"/>
+      <circle cx="571" cy="253" r="5" fill="#38bdf8"/>
+      <text x="587" y="259">Smart hide</text>
+    </g>
+  </g>
+</svg>

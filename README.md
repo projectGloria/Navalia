@@ -1,170 +1,121 @@
 <div align="center">
-  
-<img width="50%" alt="Frame 1116606779" src="https://github.com/user-attachments/assets/8c715a53-a0df-4780-9dd4-09ce3ccd9043" />
 
-### A lightweight, macOS-inspired dock for Windows 10 and 11
+<img src="assets/brand/navalia-1024.png" width="110" alt="Navalia icon" />
 
-  Navalia replaces the Windows taskbar with a customizable dock and an optional
-  macOS-style menu bar.
+# Navalia
+
+A macOS-inspired dock with an optional menu bar for Windows 10 and 11.
+
+<img src="https://img.shields.io/badge/Stack-Rust%20%2B%20Tauri-38bdf8?style=flat-square" alt="Stack: Rust and Tauri" />
+<img src="https://img.shields.io/badge/version-0.2.6-2b2d34?style=flat-square" alt="Source version: 0.2.6" />
+<img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-2b2d34?style=flat-square" alt="Platform: Windows 10 and 11 x64" />
+<img src="https://img.shields.io/github/last-commit/projectGloria/Navalia?style=flat-square&amp;color=38bdf8" alt="Last commit" />
+
+<br /><br />
+
+<img src="assets/banner.svg" alt="Navalia banner" width="100%" />
+
+<br /><br />
+
+[Features](#features) • [Screenshots](#screenshots) • [How it works](#how-it-works) • [Installation](#installation) • [Usage](#usage) • [Configuration](#configuration) • [Troubleshooting](#troubleshooting)
 
 </div>
 
-<img width="1500" height="436" alt="Frame 1116606780" src="https://github.com/user-attachments/assets/3c91b488-214d-453d-a8c2-a9e0dc7f245e" />
+## About
 
-<img width="1000" height="259" alt="ezgif-6345057d171e16ef" src="https://github.com/user-attachments/assets/e5b2ce63-cec1-4d1d-8ef1-a4fa1c668c40" />
-
-| Clawd Pet | Genie Effect on Minimize |
-| :---: | :---: |
-| ![GIF showing mascot the Dock and Menu Bar](https://github.com/user-attachments/assets/580b235e-6141-493a-a333-8f2b96f3acca) | ![GIF showing a window minimizing into the Dock with the Genie effect](https://github.com/user-attachments/assets/878503a8-7286-445d-826b-41c18da013bc) |
-| **Usage preview** | **Usage detail** |
-| ![GIF showing the Dock and Menu Bar automatically hiding and reappearing](https://github.com/user-attachments/assets/60a8f7c0-20fc-429b-977f-d5b4b7d97d88) | ![GIF showing a window minimizing into the Dock with the Genie effect](https://github.com/user-attachments/assets/fbf21cf6-c1c0-4173-9d68-ae883f0d2a45) |
+Navalia hides the Windows taskbar and draws its own dock and optional menu bar using Rust, Win32, Direct2D, and Windows composition. A separate Tauri 2 Settings app uses React and the Microsoft Edge WebView2 Runtime. Settings changes apply while the dock is running, and a watchdog restores the Windows taskbar if the dock exits unexpectedly.
 
 ## Features
 
-- Glass-style dock with smooth, cursor-based icon magnification.
-- Choose the dock's screen edge in Settings → Dock → *Position on screen*:
-  left, bottom, or right. Bottom is the default.
-- Launch, pin, reorder, and manage apps, including recent apps and open windows.
-- Group pinned apps into a single dock icon: drop one app onto another, click
-  the group to fan its apps out, and drag one out of the fan to take it back.
-- Minimized windows fold into their app's icon with the Genie effect; turn on
-  Settings → Windows → *Show minimized windows* to keep them as live thumbnails
-  on the right side of the dock instead.
-- Click the app already in front to minimize it, as on the Windows taskbar.
-- Right-click an app to see its jump list, with icons, as on the Windows
-  taskbar: pinned and recent items, the app's own categories and its tasks.
-- Drag and drop files onto apps, Downloads, or the Recycle Bin.
-- A shortcuts folder at the right of the dock: its contents open as a menu,
-  with a submenu for each folder inside, like a Windows 10 taskbar toolbar.
-- Dock and menu bar visibility: always visible, automatic, or intelligent
-  (hidden only while the active window reaches under them).
-- Appearance: follow Windows, or pick Light, Dark, Frosted glass, Clear or
-  Aurora; plus an offline wallpaper gallery.
-- An optional system monitor in the menu bar: CPU, memory and network speed.
-- A pixel-art mascot for moments worth it: AI plans, the battery, the network,
-  the recycle bin and a daily hello. Pick Claude's crab, a cat, a fox, a
-  capybara, a mochi or a girl; an optional break reminder is off by default.
-- Optional battery levels for compatible connected mice and headsets. Enable
-  Settings → Menu bar → *Show accessory battery*; it is off by default.
-- A top menu bar with the app in front, clock, network, volume and battery, the
-  input language, microphone/camera in use, the hidden tray icons, plus
-  the Search and Task View buttons if enabled on the Windows taskbar. The
-  Widgets button is off by default and can be enabled in Settings.
-- A curved island in the menu bar for usage limits from Claude Code, Codex,
-  OpenCode Go, Z.ai GLM Coding Plan, Gemini CLI, and Antigravity. Z.ai shows
-  its 5-hour and weekly limits; Gemini Pro and Flash quotas appear separately
-  when available.
-- Separate Settings app with live changes and a configurable Genie animation.
-  Eight languages: English, Spanish, French, Simplified Chinese, Hindi, Arabic,
-  Bengali and Portuguese. Pick a language or follow Windows automatically.
+- **Dock layout.** Place the dock on the bottom, left, or right edge. Adjust icon size, spacing, and hover magnification, or turn on edge auto-hide.
+- **App and file shortcuts.** Pin and reorder apps, group pinned apps, open Windows jump lists, and drag files onto apps, Downloads, or the Recycle Bin. Add a shortcuts folder to browse its contents from the dock.
+- **Window controls.** Switch to a running app or click the active app to minimize it. Use the Genie animation for minimize and restore, and optionally give minimized windows their own live thumbnails.
+- **Menu bar.** Show the clock, network, volume, and battery along the bottom of the primary display. Enable media controls, CPU and memory usage, network speed, or battery levels for compatible mice and headsets.
+- **AI Tools widget.** Show available plan usage for Claude Code, Codex, Antigravity, Gemini CLI, OpenCode Go, and Z.ai GLM. Choose providers, the refresh interval, and whether to show only running clients.
+- **Appearance.** Follow Windows or choose a light, dark, or glass theme. Set a separate menu bar theme, browse wallpaper previews, and choose from six pixel-art mascots.
 
-The Genie effect is **on by default** and can be turned off in Settings → Windows.
-While enabled, Navalia temporarily disables Windows window transitions for
-tracked windows so its minimize animation can run; those transitions are
-restored when Navalia exits.
+## Screenshots
 
-## Install
+<p align="center">
+  <img src="assets/screenshots/screenshot-settings.png" alt="Navalia Settings Dock page with position, size, spacing, and magnification controls" width="720" />
+  <br />
+  <em>The Dock page in Navalia Settings.</em>
+</p>
 
-**[Download Navalia-Setup.exe](https://github.com/projectGloria/Navalia/releases/latest/download/Navalia-Setup.exe)**
-(Windows 10 version 1903 or later, or Windows 11; 64-bit) or pick a version from
-[Releases](https://github.com/projectGloria/Navalia/releases).
+## How it works
 
-1. Run `Navalia-Setup.exe`. It installs for your user only: no administrator
-   rights, no wizard, about two seconds.
-2. Navalia is new, so Windows SmartScreen may not recognize it yet and say it
-   protected your PC. Choose **More info → Run anyway**. See the
-   [code-signing policy](https://navalia.crafter.run/code-signing-policy).
-3. Open **Navalia** from the Start menu, then choose **Dock** to
-   personalize the dock and top menu bar.
+```mermaid
+flowchart LR
+    A["Start Navalia"] --> B["Load preferences and start the taskbar watchdog"]
+    B --> C["Track Windows apps and render the dock"]
+    D["Change a preference in Settings"] --> E["Save config.json and notify the dock"]
+    E --> F["Reload preferences"]
+    F --> C
+    C --> G{"Menu bar enabled?"}
+    G -- "Yes" --> H["Render the menu bar and enabled widgets"]
+    G -- "No" --> I["Continue with the dock alone"]
+    C -- "On exit" --> J["Restore the Windows taskbar"]
+```
 
-## Try it on Windows
+## Installation
 
-### Prerequisites
+### Windows installer
 
-- Windows 10 (version 1903 or later) or Windows 11. On Windows 10 the dock and
-  menu bar are solid instead of glass: Windows 10 has no backdrop blur for
-  desktop apps.
-- Rust with the MSVC toolchain and Visual Studio C++ Build Tools
-- Node.js and pnpm
+Run the x64 installer, then open **Navalia** from the Start menu. The installer runs per user. Settings requires the Microsoft Edge WebView2 Runtime. [Download Navalia 0.2.6](https://github.com/projectGloria/Navalia/releases/download/v0.2.6/Navalia_0.2.6_x64-setup.exe) · [Latest release](https://github.com/projectGloria/Navalia/releases/latest)
 
-### Run the dock
+### Run from source
 
-From the repository root:
+Use Windows with the Rust MSVC toolchain, Visual Studio C++ Build Tools, and WebView2. The Settings CI uses Node.js 24 and pnpm 11.
+
+Run the dock from the repository root:
 
 ```powershell
 cargo run -p navalia
 ```
 
-The dock hides the taskbar while it is running. Press **Ctrl+C** in the
-terminal to exit; Navalia should restore the taskbar automatically. If you need
-to restore it manually:
+Keep it running and start Settings from a second terminal:
 
 ```powershell
-cargo run -p navalia -- --restore
+pnpm --dir apps/settings install --frozen-lockfile
+pnpm --dir apps/settings tauri dev
 ```
 
-### Run Settings
-
-Keep the dock running, open a second terminal, and run:
+For workspace checks, build the Settings frontend before running Cargo. The Tauri crate embeds `apps/settings/dist`.
 
 ```powershell
-cd apps\settings
-pnpm install
-pnpm tauri dev
-```
-
-This opens the native Settings window. Frontend changes hot-reload; after
-changing the Rust backend, restart `tauri dev`. Settings changes are applied to
-the running dock.
-
-## Build and test
-
-From the repository root:
-
-```powershell
-cargo fmt --all -- --check
+pnpm --dir apps/settings test
+pnpm --dir apps/settings build
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --locked
 ```
 
-To build the Settings frontend:
+## Usage
 
-```powershell
-cd apps\settings
-pnpm build
-```
+- Right-click an empty area of the dock and choose **Navalia Settings…**. Open **Dock** to change position, icon size, magnification, or auto-hide. Open **Menu bar** to choose which controls are shown.
+- To keep a running app in the dock, right-click it and choose **Keep in Dock**. To group pinned apps, drag one onto another. Click the group to open it.
+- Open **Windows** to adjust the **Genie effect** or enable **Show minimized windows**. Open **System** to turn on **Open Navalia at login**.
+- Choose **Quit Navalia** from the dock context menu to close the dock and return to the Windows taskbar.
 
-## Project layout
+## Configuration
 
-| Path | Purpose |
-|---|---|
-| `apps/dock` | Native Windows dock |
-| `apps/settings` | Tauri desktop settings app |
-| `crates/navalia-core` | Platform-independent layout and animation logic |
-| `crates/navalia-shell` | Windows shell integration |
-| `crates/navalia-config` | Shared settings and persistence |
-| `navalia` | Astro website |
+Navalia stores its preferences in `%APPDATA%\Navalia\config.json`. Settings and the dock share the same file. The defaults are defined in [navalia-config](crates/navalia-config/src/lib.rs).
 
-## Privacy
+| Setting | Default |
+| --- | --- |
+| Dock position | Bottom |
+| Icon and magnified size | 48 px and 77 px |
+| Genie effect | On, with Fast speed |
+| Separate minimized-window thumbnails | Off |
+| Menu bar | On |
+| Appearance and language | Follow Windows |
 
-Navalia collects no data, has no telemetry and never sends anything to the
-project. It makes three kinds of network requests, all optional:
+**System** controls automatic GitHub update checks and installation. **AI Tools** can use existing local sign-in sessions to request plan usage from the selected providers or their local services. Navalia does not save those credentials. Wallpaper previews are bundled, and full-size wallpapers download from GitHub when selected. Navalia checks their size and SHA-256 before use.
 
-- **Updates:** Settings asks GitHub Releases for a newer version when it
-  opens, and once a day, a couple of minutes after you turn on the computer,
-  Navalia does the same in the background and installs what it finds. Turn off the installing in Settings → System
-  → *Install updates automatically*, or everything with *Check for updates
-  automatically*.
-- **AI provider usage:** while a supported client is running, Navalia reads its
-  existing local sign-in and asks that provider for available plan limits
-  every five minutes while visible, or when you press Refresh. For Gemini CLI
-  and Antigravity, Gemini Pro and Flash quotas are shown separately when
-  available; Antigravity is queried through its local service. Credentials stay
-  in memory and are never stored by Navalia. For Z.ai Coding Plan, Navalia reads
-  the key from OpenCode's local `auth.json` or `ZAI_API_KEY` /
-  `ZHIPU_API_KEY`, then sends it to Z.ai's quota service. Turn usage queries
-  off in Settings → Menu bar → *Show AI provider usage*.
-- **Wallpapers:** the full-size built-in wallpapers are downloaded from this
-  project's GitHub repository only when you pick one in Settings, and each file
-  is checked against the size and SHA-256 built into your version.
+## Troubleshooting
 
-Details: [navalia.crafter.run/privacy](https://navalia.crafter.run/privacy).
+- **The Windows taskbar is still hidden.** Run `.\navalia.exe --restore` from the installed app directory in PowerShell, or `cargo run -p navalia -- --restore` from the repository root. This closes the dock and restores the taskbar.
+- **The Genie animation is absent.** Enable **Genie effect** in Navalia’s **Windows** page and **Animation effects** in Windows. Navalia follows the system animation preference.
+- **Glass looks solid.** On Windows 11, check Windows transparency effects and Energy Saver. Windows 10 uses solid surfaces for the glass themes.
+- **The local Settings build cannot find its frontend.** Run `pnpm --dir apps/settings build` before building or testing the Rust workspace.
+- **The dock fails to start.** Check `%LOCALAPPDATA%\Navalia\navalia.log` for startup and rendering errors.
