@@ -734,10 +734,37 @@ pub(crate) fn with_explorer_in_front<T>(f: impl FnOnce() -> T) -> T {
         }
         Some(host)
     } else {
+        if host_raw == 0 {
+            raise_explorer_tray();
+        }
         None
     };
     let _guard = YieldGuard { moved_host };
     f()
+}
+
+/// For processes without the tray host, such as the watchdog: the host may
+/// belong to a frozen dock, and a call that reaches it would never return.
+/// A dock that still runs puts its host back in front by itself.
+fn raise_explorer_tray() {
+    let Some(explorer) = crate::taskbar::explorer_tray() else {
+        return;
+    };
+    // SAFETY: A lookup and a z-order change on Explorer's taskbar; neither
+    // sends a message to the host's window.
+    unsafe {
+        if FindWindowW(TRAY_CLASS, None).ok() != Some(explorer) {
+            let _ = SetWindowPos(
+                explorer,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            );
+        }
+    }
 }
 
 fn run_host(shared: Arc<Shared>, ready: &mpsc::Sender<Option<isize>>) {

@@ -703,7 +703,8 @@ impl App {
             .and_then(|index| self.entries.get(index))
             .filter(|entry| entry.window_count > 1)
             .and_then(|entry| entry.id.as_deref());
-        if self.preview_for.as_deref() != preview_id {
+        // An open menu hides the hover; what it was on still counts after.
+        if !self.menu_open && self.preview_for.as_deref() != preview_id {
             self.preview_for = preview_id.map(str::to_owned);
             // SAFETY: The input window owns this one-shot hover timer.
             unsafe {

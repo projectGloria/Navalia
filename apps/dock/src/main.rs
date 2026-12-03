@@ -86,7 +86,10 @@ fn main() -> Result<()> {
             Ok(autostart::set(Some(&exe.to_string_lossy()))?)
         }
         ["--autostart", "off"] => Ok(autostart::set(None)?),
-        [guard::FLAG, pid] => guard::run(pid.parse().context("invalid pid")?),
+        [guard::FLAG, pid] => guard::run(pid.parse().context("invalid pid")?, false),
+        [guard::FLAG, pid, recovery::RECOVERED_FLAG] => {
+            guard::run(pid.parse().context("invalid pid")?, true)
+        }
         ["--usage-worker"] => usage::worker_main(None),
         ["--usage-worker", filter] => usage::worker_main(Some(filter)),
         [accessories::FLAG] => accessories::worker_main(None),
@@ -106,6 +109,7 @@ fn run_dock(recovered: bool) -> Result<()> {
         return Ok(());
     }
 
+    log_panics();
     recovery::configure(recovered);
     let startup = std::time::Instant::now();
     navalia_shell::log::line(concat!(
@@ -113,7 +117,7 @@ fn run_dock(recovered: bool) -> Result<()> {
         env!("CARGO_PKG_VERSION")
     ));
     // Keep the recovery channel alive through startup errors and final cleanup.
-    let _recovery_event = guard::spawn()?;
+    let _recovery_event = guard::spawn(recovered)?;
     let result = initialize_dock();
     if let Err(error) = &result {
         recovery::graphics_error(error);
@@ -123,8 +127,22 @@ fn run_dock(recovered: bool) -> Result<()> {
         ));
     }
     taskbar::give_back_on_exit();
+    if result.is_ok() {
+        navalia_shell::log::line("exited");
+    }
     navalia_shell::log::flush();
     result
+}
+
+/// The installed dock has no console and a release panic ends the process at
+/// once, so its message would be lost without this.
+fn log_panics() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        navalia_shell::log::line(&format!("panic: {info}"));
+        navalia_shell::log::flush();
+        default(info);
+    }));
 }
 
 fn initialize_dock() -> Result<()> {

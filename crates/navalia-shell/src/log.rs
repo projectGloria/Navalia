@@ -9,6 +9,7 @@ use std::{
     path::Path,
     sync::{
         OnceLock,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, SyncSender},
     },
     thread,
@@ -21,11 +22,17 @@ use windows::Win32::{Foundation::SYSTEMTIME, System::SystemInformation::GetLocal
 /// it never holds more than twice this.
 const LIMIT: u64 = 256 * 1024;
 const LINE_LIMIT: usize = 4096;
+static STDERR_ONLY: AtomicBool = AtomicBool::new(false);
 static WRITER: OnceLock<Option<SyncSender<Message>>> = OnceLock::new();
 
 enum Message {
     Line(SYSTEMTIME, String),
     Flush(mpsc::Sender<()>),
+}
+
+/// Keeps simulated failures in tests out of the user's log file.
+pub fn stderr_only() {
+    STDERR_ONLY.store(true, Ordering::Relaxed);
 }
 
 /// Queues diagnostic output. A slow disk or a full queue never holds the UI.
@@ -40,7 +47,9 @@ pub fn line(text: &str) {
                     match message {
                         Message::Line(now, text) => {
                             eprintln!("navalia: {text}");
-                            if let Some(path) = &path {
+                            if let Some(path) = &path
+                                && !STDERR_ONLY.load(Ordering::Relaxed)
+                            {
                                 let _ = write_record(path, now, &text);
                             }
                         }

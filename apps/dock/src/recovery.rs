@@ -29,7 +29,8 @@ pub fn configure(recovered: bool) {
     let _ = START.set((recovered, Instant::now()));
 }
 
-fn can_restart(recovered: bool, uptime: Duration) -> bool {
+/// A failure soon after a restart would only repeat, so it ends there.
+pub fn can_restart(recovered: bool, uptime: Duration) -> bool {
     !recovered || uptime >= STABLE_FOR
 }
 

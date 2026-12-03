@@ -137,6 +137,9 @@ const PINS_CHANGED: u32 = WM_APP + 7;
 const ASSETS_READY: u32 = WM_APP + 8;
 /// The guard also checks graphics health while the scene is otherwise idle.
 pub(crate) const HEALTH_CHECK: u32 = WM_APP + 9;
+/// `wParam` of [`HEALTH_CHECK`] once the dock answers again after a hang for
+/// which the watchdog gave the Windows taskbar back.
+pub(crate) const HEALTH_TASKBAR_GIVEN_BACK: usize = 1;
 const TASKBAR_PREFS_CHANGED: u32 = WM_APP + 10;
 const SYNC_NOW: u32 = WM_APP + 13;
 
@@ -404,6 +407,7 @@ pub(crate) enum Outside {
         gfx: Gfx,
         app_id: String,
         windows: Vec<isize>,
+        icon: RECT,
         anchor: POINT,
         placement: menu::Placement,
     },

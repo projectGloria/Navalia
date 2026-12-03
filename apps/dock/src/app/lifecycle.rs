@@ -629,6 +629,24 @@ impl App {
         Ok(())
     }
 
+    /// Runs with the watchdog's ping every 10 s, so a taskbar that Explorer
+    /// showed again, or could not be hidden earlier, never stays for good.
+    pub(super) fn check_taskbar(&mut self, given_back: bool) -> Result<()> {
+        if given_back {
+            self.taskbar_attempts = 0;
+            return self.request_taskbar(true);
+        }
+        if self.native_tray_until.is_some()
+            || self.consent_window.is_some()
+            || self.taskbar_worker.is_some()
+            || !taskbar::needs_visibility_repair()
+        {
+            return Ok(());
+        }
+        // A takeover that has not succeeded yet still owes the rebuild.
+        self.request_taskbar(self.taskbar_attempts > 0)
+    }
+
     pub(super) fn taskbar_taken(&mut self, rebuild: bool, hidden: bool) -> Result<()> {
         // The worker has finished its Explorer call and posted this reply.
         self.taskbar_worker = None;
@@ -646,9 +664,10 @@ impl App {
                 unsafe {
                     SetTimer(Some(self.input), TASKBAR_TIMER, TASKBAR_DELAY_MS, None);
                 }
-            } else {
+            } else if self.taskbar_attempts == TASKBAR_MAX_ATTEMPTS {
+                // From here on, only `check_taskbar` retries, quietly.
                 navalia_shell::log::line(
-                    "Windows taskbar still pending after 50 attempts; will retry when Explorer restarts or Windows resumes",
+                    "Windows taskbar still pending after 50 attempts; retrying every 10 seconds",
                 );
             }
             return Ok(());

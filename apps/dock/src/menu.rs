@@ -148,11 +148,17 @@ impl Placement {
     }
 }
 
+/// The windows of the app whose icon covers `icon` on the screen. Stays open
+/// while the pointer is on that icon or on the popup, so moving along the
+/// dock to another icon closes it. The X on a preview closes its window and
+/// leaves the others open.
+#[allow(clippy::too_many_arguments)]
 pub fn show_previews(
     gfx: &Gfx,
     owner: HWND,
     items: &[MenuItem],
     windows: &[isize],
+    icon: RECT,
     anchor: POINT,
     placement: Placement,
     dark: bool,
@@ -163,8 +169,12 @@ pub fn show_previews(
     const PAGE: usize = 4;
     const PREVIOUS: u32 = u32::MAX;
     const NEXT: u32 = u32::MAX - 1;
+    let (mut items, mut windows) = (items.to_vec(), windows.to_vec());
     let mut start = 0;
+    // Where the previews were when a window was closed from them.
+    let mut closed_in: Option<RECT> = None;
     loop {
+        let bounds;
         let end = (start + PAGE).min(items.len());
         let mut page = items[start..end].to_vec();
         if start > 0 {
@@ -182,12 +192,43 @@ pub fn show_previews(
             placement,
             &windows[start..end],
         ) {
-            Ok(popup) => popup.run(),
-            Err(_) => return show_native(owner, items, anchor, dark, placement),
+            Ok(mut popup) => {
+                popup.preview_icon = Some(icon_zone(icon, anchor));
+                popup.closed_one = closed_in.is_some();
+                // With a row less the popup can shrink away from the pointer;
+                // the place it had still counts as being on it.
+                if let (Some(area), Some(before)) = (&mut popup.preview_bounds, closed_in) {
+                    *area = joined(*area, before);
+                }
+                bounds = popup.preview_bounds;
+                popup.run()
+            }
+            Err(error) => {
+                navalia_shell::log::line(&format!("window previews: {error:#}"));
+                return show_native(owner, &items, anchor, dark, placement);
+            }
         };
         match choice {
             Some(PREVIOUS) => start = start.saturating_sub(PAGE),
             Some(NEXT) => start = end,
+            Some(command) if command & CLOSE_PREVIEW != 0 => {
+                let index = start + (command & !CLOSE_PREVIEW) as usize;
+                // An app may still ask to save; its window then keeps its
+                // place in the dock and only leaves this list.
+                if index < windows.len()
+                    && navalia_shell::tracker::request_close_window(windows[index])
+                {
+                    windows.remove(index);
+                    items.remove(index);
+                    closed_in = bounds;
+                }
+                if items.is_empty() {
+                    return None;
+                }
+                if start >= items.len() {
+                    start = start.saturating_sub(PAGE);
+                }
+            }
             other => return other,
         }
     }
@@ -213,8 +254,42 @@ fn show_at(
     }
 }
 
+/// The icon's box, stretched to where its popup hangs: the pointer crosses
+/// the gap between them on its way to the popup.
+fn icon_zone(icon: RECT, anchor: POINT) -> RECT {
+    RECT {
+        left: icon.left.min(anchor.x),
+        top: icon.top.min(anchor.y),
+        right: icon.right.max(anchor.x),
+        bottom: icon.bottom.max(anchor.y),
+    }
+}
+
+fn joined(a: RECT, b: RECT) -> RECT {
+    RECT {
+        left: a.left.min(b.left),
+        top: a.top.min(b.top),
+        right: a.right.max(b.right),
+        bottom: a.bottom.max(b.bottom),
+    }
+}
+
+/// Whether the pointer left both the previews and the icon they belong to.
+fn left_previews(popup: RECT, icon: Option<RECT>, pad: i32, point: POINT) -> bool {
+    let on = |area: RECT| {
+        point_in_rect(
+            area.left - pad,
+            area.top - pad,
+            area.right + pad,
+            area.bottom + pad,
+            point,
+        )
+    };
+    !on(popup) && !icon.is_some_and(on)
+}
+
 /// A screen reader or high contrast is on.
-fn needs_native_menu() -> bool {
+pub fn needs_native_menu() -> bool {
     let mut reader = BOOL::default();
     let mut contrast = HIGHCONTRASTW {
         cbSize: size_of::<HIGHCONTRASTW>() as u32,
@@ -261,6 +336,14 @@ const DARK_GLYPH: u8 = 0x1F;
 const TEXT_RIGHT: f32 = 24.0;
 const FONT: f32 = 13.5;
 const MIN_WIDTH: f32 = 180.0;
+/// The X of a window preview: its button, the gap to the popup's edge and to
+/// the title. It sits beside the thumbnail, as DWM draws those above all else.
+const CLOSE_SIDE: f32 = 24.0;
+const CLOSE_RIGHT: f32 = 12.0;
+const CLOSE_GAP: f32 = 8.0;
+const CLOSE_GLYPH: char = '\u{E8BB}';
+/// Marks a popup's answer as "close the preview in this row".
+const CLOSE_PREVIEW: u32 = 1 << 30;
 /// Space kept between the menu and the screen's edges.
 const MARGIN: f32 = 6.0;
 /// The release of the click that opened the menu must not pick an item.
@@ -329,11 +412,21 @@ struct Row {
     /// The label in the theme's ink, and in white over the selection.
     normal: Option<Visual>,
     selected: Option<Visual>,
+    /// Behind a window preview's X, shown while the pointer is on it.
+    close: Option<Visual>,
 }
 
 struct Popup {
     _thumbnails: crate::thumbnails::Thumbnails,
+    /// The popup's own box, when it shows window previews.
     preview_bounds: Option<RECT>,
+    /// The icon the previews belong to; the pointer may rest there too.
+    preview_icon: Option<RECT>,
+    /// A window was just closed from here, which can move the focus.
+    closed_one: bool,
+    /// The X under the pointer, and the one the button went down on.
+    hot_close: Option<usize>,
+    pressed_close: Option<usize>,
     hwnd: HWND,
     owner: HWND,
     _target: DesktopWindowTarget,
@@ -434,7 +527,12 @@ impl Popup {
         } else {
             TEXT_LEFT
         });
-        let width = (text_width + text_left + px(TEXT_RIGHT)).max(px(MIN_WIDTH));
+        let text_right = px(if previews.is_empty() {
+            TEXT_RIGHT
+        } else {
+            CLOSE_GAP + CLOSE_SIDE + CLOSE_RIGHT
+        });
+        let width = (text_width + text_left + text_right).max(px(MIN_WIDTH));
         let mut height = px(PAD_Y) * 2.0;
         for item in items {
             height += match item {
@@ -483,6 +581,30 @@ impl Popup {
                     Some(brushes),
                 ) => {
                     let row_height = row;
+                    let close = if rows.len() < previews.len() {
+                        let side = px(CLOSE_SIDE);
+                        let shape = c.CreateRoundedRectangleGeometry()?;
+                        shape.SetSize(Vector2::new(side, side))?;
+                        shape.SetCornerRadius(Vector2::new(
+                            px(SELECTION_RADIUS),
+                            px(SELECTION_RADIUS),
+                        ))?;
+                        let fill = c.CreateSpriteShapeWithGeometry(&shape)?;
+                        fill.SetFillBrush(&c.CreateColorBrushWithColor(rgba(255, 255, 255, 64))?)?;
+                        let visual = c.CreateShapeVisual()?;
+                        visual.Shapes()?.Append(&fill)?;
+                        visual.SetSize(Vector2::new(side, side))?;
+                        visual.SetOffset(Vector3::new(
+                            width - px(CLOSE_RIGHT) - side,
+                            top + ((row_height - side) / 2.0).round(),
+                            0.0,
+                        ))?;
+                        visual.SetIsVisible(false)?;
+                        layers.InsertAtTop(&visual)?;
+                        Some(visual.cast::<Visual>()?)
+                    } else {
+                        None
+                    };
                     let place = |brush: &LabelBrush| -> Result<Visual> {
                         let group = c.CreateContainerVisual()?;
                         let text_top = top + ((row_height - brush.height) / 2.0).round();
@@ -529,6 +651,24 @@ impl Popup {
                             )?;
                         }
                     }
+                    if close.is_some() {
+                        let side = px(CLOSE_SIDE);
+                        for (visual, close_ink) in std::iter::once((&normal, ink))
+                            .chain(selected.iter().map(|s| (s, Ink::Light)))
+                        {
+                            let glyph =
+                                gfx.glyph_brush(&[(CLOSE_GLYPH, 0.85)], scale * 0.7, close_ink)?;
+                            let group: ContainerVisual = visual.cast()?;
+                            add_sprite(
+                                &group.Children()?,
+                                glyph.brush.cast()?,
+                                width - px(CLOSE_RIGHT) - ((side + glyph.width) / 2.0).round(),
+                                top + ((row_height - glyph.height) / 2.0).round(),
+                                glyph.width,
+                                glyph.height,
+                            )?;
+                        }
+                    }
                     if *checked {
                         for (visual, mark_ink) in std::iter::once((&normal, ink))
                             .chain(selected.iter().map(|s| (s, Ink::Light)))
@@ -554,6 +694,7 @@ impl Popup {
                         height: row_height,
                         normal: Some(normal),
                         selected,
+                        close,
                     });
                     top += row_height;
                 }
@@ -581,6 +722,7 @@ impl Popup {
                         height: row_height,
                         normal: None,
                         selected: None,
+                        close: None,
                     });
                     top += row_height;
                 }
@@ -602,6 +744,7 @@ impl Popup {
                         height: row_height,
                         normal: None,
                         selected: None,
+                        close: None,
                     });
                     top += row_height;
                 }
@@ -657,7 +800,9 @@ impl Popup {
             let outside_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(outside_click_proc), None, 0)
                 .ok()
                 .map(OutsideClickHook);
-            SetTimer(Some(hwnd), FOCUS_TIMER, 250, None);
+            // Previews hold the dock still: let go soon after the pointer moves on.
+            let poll = if previews.is_empty() { 250 } else { 100 };
+            SetTimer(Some(hwnd), FOCUS_TIMER, poll, None);
             (previous, has_foreground, outside_hook)
         };
         let mut thumbnails = crate::thumbnails::Thumbnails::new(hwnd);
@@ -673,18 +818,20 @@ impl Popup {
         let preview_bounds = if previews.is_empty() {
             None
         } else {
-            let point = opening_pointer.unwrap_or(anchor);
-            let pad = px(6.0) as i32;
             Some(RECT {
-                left: left.min(point.x) - pad,
-                right: (left + w).max(point.x) + pad,
-                top: top.min(point.y) - pad,
-                bottom: (top + h).max(point.y) + pad,
+                left,
+                top,
+                right: left + w,
+                bottom: top + h,
             })
         };
         Ok(Self {
             _thumbnails: thumbnails,
             preview_bounds,
+            preview_icon: None,
+            closed_one: false,
+            hot_close: None,
+            pressed_close: None,
             hwnd,
             owner,
             _target: target,
@@ -752,7 +899,10 @@ impl Popup {
                     // SAFETY: Writes the current pointer position into p.
                     if unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut p) }
                         .is_ok()
-                        && !point_in_rect(area.left, area.top, area.right, area.bottom, p)
+                        // Turning a page can shrink the popup away from a
+                        // pointer that has not moved.
+                        && self.opening_pointer != Some(p)
+                        && left_previews(area, self.preview_icon, (6.0 * self.scale) as i32, p)
                     {
                         return Handled::Close(None);
                     }
@@ -767,7 +917,9 @@ impl Popup {
                     self.opened.elapsed() > ARM_DELAY,
                 );
                 self.has_foreground = next_has_foreground;
-                if close {
+                // Closing the active window hands the focus to another one;
+                // the previews stay for the rest until the pointer leaves.
+                if close && !self.closed_one {
                     return Handled::Close(None);
                 }
                 if !self.has_foreground && unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE.0)) < 0 } {
@@ -784,6 +936,7 @@ impl Popup {
                 if hot.is_some() || !self.inside(x, y) {
                     self.set_hot(hot);
                 }
+                self.set_hot_close(self.close_at(x, y));
                 if self.opened.elapsed() > ARM_DELAY {
                     self.armed = true;
                 }
@@ -801,6 +954,7 @@ impl Popup {
             }
             WM_MOUSELEAVE if own => {
                 self.set_hot(None);
+                self.set_hot_close(None);
                 Handled::Yes
             }
             WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN if own => {
@@ -808,11 +962,28 @@ impl Popup {
                     return Handled::Close(None);
                 }
                 self.armed = true;
+                self.pressed_close = if msg.message == WM_LBUTTONDOWN {
+                    self.close_at(x, y)
+                } else {
+                    None
+                };
                 Handled::Yes
             }
             WM_LBUTTONUP | WM_RBUTTONUP if own => {
                 if !self.armed && self.opened.elapsed() < ARM_DELAY {
                     return Handled::Yes;
+                }
+                let pressed = self.pressed_close.take();
+                let over = self.close_at(x, y);
+                if pressed.is_some() || over.is_some() {
+                    // The rows move up after a close: the second half of a
+                    // double click must not close the next window too.
+                    return match over {
+                        Some(index) if pressed == over && self.opened.elapsed() > ARM_DELAY => {
+                            Handled::Close(Some(CLOSE_PREVIEW | index as u32))
+                        }
+                        _ => Handled::Yes,
+                    };
                 }
                 match self.row_at(x, y) {
                     Some(index) => Handled::Close(self.rows[index].command),
@@ -910,6 +1081,29 @@ impl Popup {
         self.rows
             .iter()
             .position(|row| row.enabled && y >= row.top && y < row.top + row.height)
+    }
+
+    /// The window preview whose X is at this point.
+    fn close_at(&self, x: f32, y: f32) -> Option<usize> {
+        let px = |logical: f32| (logical * self.scale).round();
+        let (side, right) = (px(CLOSE_SIDE), self.width - px(CLOSE_RIGHT));
+        self.row_at(x, y).filter(|&index| {
+            let row = &self.rows[index];
+            let top = row.top + ((row.height - side) / 2.0).round();
+            row.close.is_some() && x >= right - side && x < right && y >= top && y < top + side
+        })
+    }
+
+    fn set_hot_close(&mut self, hot: Option<usize>) {
+        if hot == self.hot_close {
+            return;
+        }
+        for (index, on) in [(self.hot_close, false), (hot, true)] {
+            if let Some(visual) = index.and_then(|index| self.rows[index].close.as_ref()) {
+                let _ = visual.SetIsVisible(on);
+            }
+        }
+        self.hot_close = hot;
     }
 
     fn set_hot(&mut self, hot: Option<usize>) {
@@ -1487,6 +1681,43 @@ mod tests {
             PostMessageW(Some(popup.hwnd), WM_LBUTTONUP, WPARAM(0), position)?;
         }
         assert_eq!(popup.run(), Some(3));
+
+        let mut popup = Popup::open(
+            &Gfx::new()?,
+            sources[0].0,
+            &items,
+            POINT { x: 500, y: 600 },
+            true,
+            Placement::Above,
+            &windows,
+        )?;
+        let row = &popup.rows[1];
+        let (x, y) = (
+            popup.width - (CLOSE_RIGHT + CLOSE_SIDE / 2.0) * popup.scale,
+            row.top + row.height / 2.0,
+        );
+        assert_eq!(popup.close_at(x, y), Some(1));
+        assert_eq!(popup.close_at(20.0, y), None);
+        let position = LPARAM(((y as isize) << 16) | x as isize);
+        let message = |message| MSG {
+            hwnd: popup.hwnd,
+            message,
+            lParam: position,
+            ..Default::default()
+        };
+        let (down, up) = (message(WM_LBUTTONDOWN), message(WM_LBUTTONUP));
+        popup.handle(&down);
+        assert!(
+            matches!(popup.handle(&up), Handled::Yes),
+            "a click right after opening closes nothing"
+        );
+        popup.opened -= ARM_DELAY * 2;
+        popup.handle(&down);
+        assert!(matches!(
+            popup.handle(&up),
+            Handled::Close(Some(command)) if command == CLOSE_PREVIEW | 1
+        ));
+        popup.close();
         Ok(())
     }
 
@@ -1542,6 +1773,30 @@ mod tests {
             focus_poll_decision(true, other, own, prev, true),
             (true, true)
         );
+    }
+
+    #[test]
+    fn previews_close_over_a_neighbouring_icon() {
+        // A popup far wider than the icon it hangs above.
+        let popup = RECT {
+            left: 300,
+            top: 600,
+            right: 700,
+            bottom: 900,
+        };
+        let icon = RECT {
+            left: 470,
+            top: 920,
+            right: 530,
+            bottom: 980,
+        };
+        let zone = icon_zone(icon, POINT { x: 500, y: 900 });
+        let left = |x, y| left_previews(popup, Some(zone), 6, POINT { x, y });
+        assert!(!left(500, 950), "on the icon");
+        assert!(!left(500, 910), "crossing the gap");
+        assert!(!left(310, 610), "on the popup");
+        assert!(left(600, 950), "on the next icon, below the popup");
+        assert!(left(100, 700), "away from both");
     }
 
     #[test]

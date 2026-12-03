@@ -957,12 +957,7 @@ impl Scene {
                 (ItemKind::Icon, None) => {}
             }
             if item.window_count > 1 {
-                let count = gfx.pill_brush(
-                    &item.window_count.to_string(),
-                    scale * 0.78,
-                    theme.light,
-                    68.0 * scale,
-                )?;
+                let count = gfx.count_brush(item.window_count, scale)?;
                 let badge = c.CreateSpriteVisual()?;
                 badge.SetBrush(&count.brush)?;
                 badge.SetSize(v2(count.width, count.height))?;

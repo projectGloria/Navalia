@@ -1,19 +1,29 @@
 //! Watchdog process: a minimal second `navalia.exe` that waits for the dock to
 //! exit (normally, after a failure, or via End Task) and then restores the
-//! Windows taskbar. Explicit recovery requests also replace that instance,
-//! after a bounded graceful close and restoration of the desktop.
+//! Windows taskbar. Explicit recovery requests, crashes and hangs that do not
+//! end also replace that instance, after restoring the desktop.
 
-use std::{env, os::windows::process::CommandExt, process::Command, time::Duration};
+use std::{
+    env,
+    os::windows::process::CommandExt,
+    process::Command,
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result};
 use navalia_shell::{dock_link::DOCK_WINDOW_CLASS, power, system::set_window_transitions, taskbar};
 use windows::{
     Win32::{
-        Foundation::{HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM},
+        Foundation::{
+            HANDLE, HWND, LPARAM, STATUS_CONTROL_C_EXIT, STATUS_DLL_INIT_FAILED, WAIT_OBJECT_0,
+            WAIT_TIMEOUT, WPARAM,
+        },
         System::Threading::{
-            CreateEventW, EVENT_MODIFY_STATE, NORMAL_PRIORITY_CLASS, OpenEventW, OpenProcess,
-            PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, SYNCHRONIZATION_SYNCHRONIZE, SetEvent,
-            TerminateProcess, WaitForMultipleObjects, WaitForSingleObject,
+            CreateEventW, EVENT_MODIFY_STATE, GetExitCodeProcess, NORMAL_PRIORITY_CLASS,
+            OpenEventW, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+            PROCESS_TERMINATE, SYNCHRONIZATION_SYNCHRONIZE, SetEvent, TerminateProcess,
+            WaitForMultipleObjects, WaitForSingleObject,
         },
         UI::WindowsAndMessaging::{
             FindWindowExW, GetSystemMetrics, GetWindowThreadProcessId, IsWindow, PostMessageW,
@@ -32,6 +42,8 @@ const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 const HEALTH_INTERVAL_MS: u32 = 10_000;
 const PING_TIMEOUT_MS: u32 = 250;
 const MISSES_BEFORE_RESTORE: u8 = 3;
+/// About two minutes: far past any slow Explorer call, so the UI is stuck.
+const MISSES_BEFORE_RESTART: u8 = 12;
 const CLOSE_TIMEOUT_MS: u32 = 8_000;
 
 fn recovery_event(pid: u32) -> HSTRING {
@@ -117,23 +129,44 @@ struct Health {
     restored: bool,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Change {
+    /// Hung long enough to give the user the Windows taskbar.
+    Hung,
+    /// Answers again after the taskbar was given back.
+    Recovered,
+    /// Never came back; only a new instance helps.
+    Stuck,
+}
+
 impl Health {
-    fn observe(&mut self, responsive: bool) -> bool {
+    fn observe(&mut self, responsive: bool) -> Option<Change> {
         if responsive {
             self.missed = 0;
-            self.restored = false;
-            return false;
+            return std::mem::take(&mut self.restored).then_some(Change::Recovered);
         }
         self.missed = self.missed.saturating_add(1);
+        if self.missed >= MISSES_BEFORE_RESTART {
+            return Some(Change::Stuck);
+        }
         if self.missed >= MISSES_BEFORE_RESTORE && !self.restored {
             self.restored = true;
-            return true;
+            return Some(Change::Hung);
         }
-        false
+        None
     }
 }
 
-pub fn spawn() -> Result<Channels> {
+/// Whether an exit code is an unhandled exception or abort, not a normal
+/// exit, an error the dock reported, or End Task (which uses 1).
+fn crashed(code: u32) -> bool {
+    code >= 0xC000_0000
+        // Ended by its console, or started while the session was closing.
+        && code != STATUS_CONTROL_C_EXIT.0 as u32
+        && code != STATUS_DLL_INIT_FAILED.0 as u32
+}
+
+pub fn spawn(recovered: bool) -> Result<Channels> {
     // SAFETY: This process owns the event until run_dock finishes; the guard
     // opens its own handle, so it survives UI cleanup and forced termination.
     let event = unsafe {
@@ -155,6 +188,7 @@ pub fn spawn() -> Result<Channels> {
     let exe = env::current_exe().context("could not locate navalia.exe")?;
     Command::new(exe)
         .args([FLAG, &std::process::id().to_string()])
+        .args(recovered.then_some(crate::recovery::RECOVERED_FLAG))
         .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
         .spawn()
         .context("could not launch the watchdog process")?;
@@ -165,13 +199,14 @@ pub fn spawn() -> Result<Channels> {
 }
 
 /// Watchdog body: restores the taskbar after exit or a sustained UI hang.
-pub fn run(pid: u32) -> Result<()> {
+/// `recovered` is whether this dock itself replaced one that failed.
+pub fn run(pid: u32, recovered: bool) -> Result<()> {
     // The watchdog may wait for weeks, so it should not compete for CPU or memory.
     power::run_as_background_process();
     // A fast startup failure can end the dock before this child opens it.
     // The taskbar still needs to be restored in that case.
-    let process = match unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, false, pid) }
-    {
+    let access = PROCESS_SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION;
+    let process = match unsafe { OpenProcess(access, false, pid) } {
         Ok(process) => unsafe { Owned::new(process) },
         Err(error) => {
             navalia_shell::log::line(&format!("watchdog could not open dock process: {error}"));
@@ -199,7 +234,7 @@ pub fn run(pid: u32) -> Result<()> {
             return Err(error.context("could not open the recovery channel"));
         }
     };
-    let restart = match watch(pid, *process, *recovery) {
+    let restart = match watch(pid, *process, *recovery, recovered) {
         Ok(restart) => restart,
         Err(error) => {
             navalia_shell::log::line(&format!("could not monitor Navalia: {error:#}"));
@@ -226,9 +261,43 @@ pub fn run(pid: u32) -> Result<()> {
     Ok(())
 }
 
-fn watch(pid: u32, process: HANDLE, recovery: HANDLE) -> Result<bool> {
+/// Gives the taskbar back on its own thread, so a call that waits on the hung
+/// dock cannot keep the watchdog from replacing it. Dropping this waits for
+/// the thread: it must not undo what the next instance, or the recovered one,
+/// does to the taskbar.
+struct Restoration(Option<JoinHandle<()>>);
+
+impl Restoration {
+    fn start() -> Self {
+        let restore = || {
+            taskbar::give_back_on_exit();
+            // Apps must not wait on a hung window for their overlay calls.
+            navalia_shell::taskband::restore_after_exit();
+        };
+        match std::thread::Builder::new().spawn(restore) {
+            Ok(thread) => Self(Some(thread)),
+            Err(error) => {
+                navalia_shell::log::line(&format!("could not restore the taskbar: {error}"));
+                Self(None)
+            }
+        }
+    }
+}
+
+impl Drop for Restoration {
+    fn drop(&mut self) {
+        if let Some(thread) = self.0.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Returns whether to start a new instance.
+fn watch(pid: u32, process: HANDLE, recovery: HANDLE, recovered: bool) -> Result<bool> {
+    let started = Instant::now();
     let mut health = Health::default();
     let mut cached_window = None;
+    let mut restoration = None;
     loop {
         // Reuse the existing health wait. A recovery request wakes immediately;
         // no new polling thread, timer or periodic allocation is needed.
@@ -236,7 +305,25 @@ fn watch(pid: u32, process: HANDLE, recovery: HANDLE) -> Result<bool> {
             unsafe { WaitForMultipleObjects(&[process, recovery], false, HEALTH_INTERVAL_MS) };
         if wait == WAIT_OBJECT_0 {
             // The UI may exit immediately after signaling its device loss.
-            return Ok(unsafe { WaitForSingleObject(recovery, 0) } == WAIT_OBJECT_0);
+            if unsafe { WaitForSingleObject(recovery, 0) } == WAIT_OBJECT_0 {
+                return Ok(true);
+            }
+            let mut code = 0;
+            // SAFETY: The process has ended and its handle allows this query.
+            unsafe { GetExitCodeProcess(process, &mut code)? };
+            if !crashed(code) {
+                return Ok(false);
+            }
+            let restart = crate::recovery::can_restart(recovered, started.elapsed());
+            navalia_shell::log::line(&format!(
+                "Navalia crashed (0x{code:08X}); {}",
+                if restart {
+                    "restarting it"
+                } else {
+                    "it had just been restarted, so the Windows taskbar stays"
+                }
+            ));
+            return Ok(restart);
         }
         if wait.0 == WAIT_OBJECT_0.0 + 1 {
             navalia_shell::log::line("recovery requested; closing the previous instance");
@@ -245,13 +332,33 @@ fn watch(pid: u32, process: HANDLE, recovery: HANDLE) -> Result<bool> {
         if wait != WAIT_TIMEOUT {
             anyhow::bail!("watchdog could not wait on the dock: {wait:?}");
         }
-        if health.observe(ui_responds(pid, &mut cached_window)) {
-            navalia_shell::log::line("UI stopped responding; restoring the Windows taskbar");
-            // Keep monitoring this process. An unrelated hung app must not
-            // hold the guard in window enumeration while it repairs the shell.
-            taskbar::give_back_on_exit();
-            // Apps must not wait on a hung window for their overlay calls.
-            navalia_shell::taskband::restore_after_exit();
+        match health.observe(ui_responds(pid, &mut cached_window)) {
+            Some(Change::Hung) => {
+                navalia_shell::log::line("UI stopped responding; restoring the Windows taskbar");
+                // Keep monitoring this process. An unrelated hung app must not
+                // hold the guard in window enumeration while it repairs the shell.
+                restoration = Some(Restoration::start());
+            }
+            Some(Change::Recovered) => {
+                drop(restoration.take());
+                navalia_shell::log::line("UI responds again; hiding the Windows taskbar");
+                if let Some(window) = cached_window {
+                    // SAFETY: Posts scalar data to the dock window that just answered.
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(window),
+                            crate::app::HEALTH_CHECK,
+                            WPARAM(crate::app::HEALTH_TASKBAR_GIVEN_BACK),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            }
+            Some(Change::Stuck) => {
+                navalia_shell::log::line("UI did not recover; replacing the stuck instance");
+                return stop_dock(pid, process, CLOSE_TIMEOUT_MS);
+            }
+            None => {}
         }
     }
 }
@@ -365,7 +472,12 @@ mod tests {
     fn recovery_child() -> Result<()> {
         // Runs only in a dedicated child created by these tests, never the
         // user's dock or Explorer. No windows or shell settings are changed.
+        navalia_shell::log::stderr_only();
         let mode = env::var("NAVALIA_RECOVERY_TEST_CHILD").unwrap_or_default();
+        if mode == "crash" {
+            // The code of an access violation, without invoking error reporting.
+            std::process::exit(0xC000_0005_u32 as i32);
+        }
         if mode == "blocked" {
             std::thread::sleep(Duration::from_secs(30));
         }
@@ -438,14 +550,38 @@ mod tests {
             unsafe { WaitForSingleObject(child.handle(), 5_000) },
             WAIT_OBJECT_0
         );
-        assert!(!watch(child.0.id(), child.handle(), *request)?);
+        assert!(!watch(child.0.id(), child.handle(), *request, false)?);
         unsafe { SetEvent(*request)? };
-        assert!(watch(child.0.id(), child.handle(), *request)?);
+        assert!(watch(child.0.id(), child.handle(), *request, false)?);
         Ok(())
     }
 
     #[test]
+    fn a_crash_restarts_the_dock_but_not_one_that_was_just_restarted() -> Result<()> {
+        navalia_shell::log::stderr_only();
+        let child = TestChild::spawn("crash")?;
+        let request = unsafe { Owned::new(CreateEventW(None, true, false, None)?) };
+        assert_eq!(
+            unsafe { WaitForSingleObject(child.handle(), 5_000) },
+            WAIT_OBJECT_0
+        );
+        assert!(watch(child.0.id(), child.handle(), *request, false)?);
+        assert!(!watch(child.0.id(), child.handle(), *request, true)?);
+        Ok(())
+    }
+
+    #[test]
+    fn only_exception_codes_count_as_a_crash() {
+        assert!(crashed(0xC000_0005));
+        assert!(crashed(0xC000_0409));
+        for code in [0, 1, 101, 0x4001_0004, 0xC000_013A, 0xC000_0142] {
+            assert!(!crashed(code), "{code:#x}");
+        }
+    }
+
+    #[test]
     fn blocked_process_is_stopped_with_a_deadline_before_replacement() -> Result<()> {
+        navalia_shell::log::stderr_only();
         let child = TestChild::spawn("blocked")?;
         assert!(stop_dock(child.0.id(), child.handle(), 100)?);
         assert_eq!(
@@ -458,27 +594,34 @@ mod tests {
     #[test]
     fn intermittent_delay_does_not_restore_the_taskbar() {
         let mut health = Health::default();
-        for _ in 0..MISSES_BEFORE_RESTORE - 1 {
-            assert!(!health.observe(false));
-        }
-        assert!(!health.observe(true));
-        for _ in 0..MISSES_BEFORE_RESTORE - 1 {
-            assert!(!health.observe(false));
+        for _ in 0..2 {
+            for _ in 0..MISSES_BEFORE_RESTORE - 1 {
+                assert_eq!(health.observe(false), None);
+            }
+            assert_eq!(health.observe(true), None);
         }
     }
 
     #[test]
-    fn sustained_hang_restores_once_until_recovery() {
+    fn sustained_hang_restores_once_and_reports_its_recovery_once() {
         let mut health = Health::default();
-        for _ in 0..MISSES_BEFORE_RESTORE - 1 {
-            assert!(!health.observe(false));
+        for _ in 0..2 {
+            for _ in 0..MISSES_BEFORE_RESTORE - 1 {
+                assert_eq!(health.observe(false), None);
+            }
+            assert_eq!(health.observe(false), Some(Change::Hung));
+            assert_eq!(health.observe(false), None);
+            assert_eq!(health.observe(true), Some(Change::Recovered));
+            assert_eq!(health.observe(true), None);
         }
-        assert!(health.observe(false));
-        assert!(!health.observe(false));
-        assert!(!health.observe(true));
-        for _ in 0..MISSES_BEFORE_RESTORE - 1 {
-            assert!(!health.observe(false));
+    }
+
+    #[test]
+    fn a_hang_that_never_ends_replaces_the_dock() {
+        let mut health = Health::default();
+        for _ in 0..MISSES_BEFORE_RESTART - 1 {
+            assert_ne!(health.observe(false), Some(Change::Stuck));
         }
-        assert!(health.observe(false));
+        assert_eq!(health.observe(false), Some(Change::Stuck));
     }
 }

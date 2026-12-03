@@ -30,15 +30,15 @@ use crate::{edge_watch, folder_menu};
 use super::{
     APPBAR_CALLBACK, ASSETS_DELAY_MS, ASSETS_READY, ASSETS_TIMER, App, BIN_CHANGED, BIN_DELAY_MS,
     BIN_STATE, BIN_TIMER, BREAK_TIMER, CONFIG_CHANGED, DRAG_CANCELLED, DRAG_TIMER, DROP_RUN,
-    EDGE_TIMER, FULLSCREEN_TIMER, HEALTH_CHECK, HIDE_TIMER, HOVER_LABEL_TIMER, HSHELL_FLASH,
-    HSHELL_LANGUAGE, HSHELL_REDRAW, HSHELL_RUDEAPPACTIVATED, HSHELL_WINDOWACTIVATED,
-    HSHELL_WINDOWCREATED, HSHELL_WINDOWDESTROYED, LAST_FRONT, LIVE_ICON_TIMER, MASCOT_TIMER,
-    Outside, PBT_APMPOWERSTATUSCHANGE, PBT_APMRESUMEAUTOMATIC, PBT_POWERSETTINGCHANGE,
-    PINS_CHANGED, PINS_DELAY_MS, PINS_TIMER, PROCESS_WATCH_TIMER, RAISE_DELAY_MS, RAISE_TIMER,
-    REFRESH_DELAY_MS, REFRESH_TIMER, SHELL_HOOK, SPI_SETWORKAREA, SPRING_TIMER, SWITCHER_TIMER,
-    SYNC_DELAY_MS, SYNC_NOW, SYNC_TIMER, TASKBAR_CREATED, TASKBAR_DELAY_MS, TASKBAR_PREFS_CHANGED,
-    TASKBAR_TAKEN, TASKBAR_TIMER, TRIM_TIMER, UPDATE_TIMER, WELCOME_TIMER, WM_MOUSELEAVE,
-    WM_POWERBROADCAST,
+    EDGE_TIMER, FULLSCREEN_TIMER, HEALTH_CHECK, HEALTH_TASKBAR_GIVEN_BACK, HIDE_TIMER,
+    HOVER_LABEL_TIMER, HSHELL_FLASH, HSHELL_LANGUAGE, HSHELL_REDRAW, HSHELL_RUDEAPPACTIVATED,
+    HSHELL_WINDOWACTIVATED, HSHELL_WINDOWCREATED, HSHELL_WINDOWDESTROYED, LAST_FRONT,
+    LIVE_ICON_TIMER, MASCOT_TIMER, Outside, PBT_APMPOWERSTATUSCHANGE, PBT_APMRESUMEAUTOMATIC,
+    PBT_POWERSETTINGCHANGE, PINS_CHANGED, PINS_DELAY_MS, PINS_TIMER, PROCESS_WATCH_TIMER,
+    RAISE_DELAY_MS, RAISE_TIMER, REFRESH_DELAY_MS, REFRESH_TIMER, SHELL_HOOK, SPI_SETWORKAREA,
+    SPRING_TIMER, SWITCHER_TIMER, SYNC_DELAY_MS, SYNC_NOW, SYNC_TIMER, TASKBAR_CREATED,
+    TASKBAR_DELAY_MS, TASKBAR_PREFS_CHANGED, TASKBAR_TAKEN, TASKBAR_TIMER, TRIM_TIMER,
+    UPDATE_TIMER, WELCOME_TIMER, WM_MOUSELEAVE, WM_POWERBROADCAST,
     feedback::query_bin_in_background,
     lifecycle::{is_tracked, is_tracked_window, main_window},
     with_app, with_app_now, with_app_then,
@@ -482,7 +482,17 @@ pub(super) unsafe extern "system" fn wndproc(
             BACKDROP_PENDING.store(false, Ordering::Relaxed);
             with_app("wallpaper backdrop", App::refresh_backdrops);
         }
-        HEALTH_CHECK => with_app("graphics device status", |app| app.gfx.check_device()),
+        HEALTH_CHECK => {
+            let given_back = w.0 == HEALTH_TASKBAR_GIVEN_BACK;
+            if given_back {
+                // The watchdog also pointed overlay calls back at the taskbar.
+                crate::overlays::reclaim();
+            }
+            with_app("graphics device status", |app| app.gfx.check_device());
+            with_app("Windows taskbar check", move |app| {
+                app.check_taskbar(given_back)
+            });
+        }
         WM_MOUSEACTIVATE => {
             let mouse = ((l.0 >> 16) & 0xFFFF) as u32;
             let activate = matches!(mouse, WM_LBUTTONDOWN | WM_MBUTTONDOWN)
@@ -738,6 +748,11 @@ pub(super) unsafe extern "system" fn wndproc(
             // SAFETY: This timer belongs to the dock input window.
             unsafe {
                 let _ = KillTimer(Some(hwnd), super::WINDOW_PREVIEW_TIMER);
+            }
+            // The native menu takes the keyboard: with a screen reader or high
+            // contrast the windows are listed on a click, never on a hover.
+            if crate::menu::needs_native_menu() {
+                return LRESULT(0);
             }
             with_app_then("window previews", |app| {
                 Ok(app

@@ -4,7 +4,11 @@
 #[path = "gfx/backdrop.rs"]
 mod backdrop;
 
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use std::{
+    cell::{OnceCell, RefCell},
+    collections::HashMap,
+    rc::Rc,
+};
 
 use anyhow::{Context, Result};
 use navalia_core::frame::DockEdge;
@@ -42,7 +46,8 @@ use windows::{
                 DWRITE_READING_DIRECTION_RIGHT_TO_LEFT, DWRITE_TEXT_ALIGNMENT_CENTER,
                 DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TRIMMING,
                 DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
-                DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
+                DWriteCreateFactory, IDWriteFactory, IDWriteFactory5, IDWriteFontCollection,
+                IDWriteTextFormat, IDWriteTextLayout,
             },
             Dxgi::{Common::DXGI_FORMAT_B8G8R8A8_UNORM, IDXGIDevice},
         },
@@ -112,6 +117,8 @@ pub struct Gfx {
     _d2d: ID2D1Device,
     dwrite: IDWriteFactory,
     formats: Rc<RefCell<HashMap<TextFormatKey, IDWriteTextFormat>>>,
+    /// The bundled digits (see `count_font`), loaded for the first count.
+    count_font: Rc<OnceCell<Option<IDWriteFontCollection>>>,
     on_error: Option<fn(&anyhow::Error)>,
 }
 
@@ -148,6 +155,7 @@ impl Gfx {
             _d2d: d2d,
             dwrite: unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? },
             formats: Rc::new(RefCell::new(HashMap::new())),
+            count_font: Rc::new(OnceCell::new()),
             on_error: None,
         })
     }
@@ -731,6 +739,70 @@ impl Gfx {
         })
     }
 
+    /// How many windows an app has: only the number, with no pill behind it.
+    /// A thin dark edge keeps it readable on a light icon.
+    pub fn count_brush(&self, count: usize, scale: f32) -> Result<LabelBrush> {
+        let fonts = self.count_font.get_or_init(|| {
+            load_count_font(&self.dwrite)
+                .inspect_err(|error| {
+                    navalia_shell::log::line(&format!("window count font: {error}"));
+                })
+                .ok()
+        });
+        let utf16: Vec<u16> = count.to_string().encode_utf16().collect();
+        // SAFETY: Strings and structures passed to each call remain alive for its duration.
+        let (layout, metrics) = unsafe {
+            let format = self.dwrite.CreateTextFormat(
+                COUNT_FONT,
+                fonts.as_ref(),
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                14.0 * scale,
+                w!(""),
+            )?;
+            let layout = self
+                .dwrite
+                .CreateTextLayout(&utf16, &format, 4096.0, 256.0)?;
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            layout.GetMetrics(&mut metrics)?;
+            (layout, metrics)
+        };
+        let edge = scale.max(1.0);
+        let pad = edge.ceil() + 1.0;
+        let width = (metrics.width + 2.0 * pad).ceil();
+        let height = (metrics.height + 2.0 * pad).ceil();
+        let brush = self.draw(width as u32, height as u32, |dc| {
+            // SAFETY: The brushes and the layout live through the drawing calls.
+            unsafe {
+                let dark = dc.CreateSolidColorBrush(&rgb(0.0, 0.0, 0.0, 0.5), None)?;
+                let white = dc.CreateSolidColorBrush(&WHITE, None)?;
+                let text = |x: f32, y: f32, ink: &_| {
+                    dc.DrawTextLayout(
+                        Vector2 {
+                            X: pad + x,
+                            Y: pad + y,
+                        },
+                        &layout,
+                        ink,
+                        D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    );
+                };
+                for step in 0..8 {
+                    let (y, x) = (step as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
+                    text(x * edge, y * edge, &dark);
+                }
+                text(0.0, 0.0, &white);
+            }
+            Ok(())
+        })?;
+        Ok(LabelBrush {
+            brush,
+            width,
+            height,
+        })
+    }
+
     /// Shared temporary app tile while a shell icon is loading or unavailable.
     pub fn placeholder_brush(&self, side: u32, light: bool) -> Result<CompositionSurfaceBrush> {
         let size = side as f32;
@@ -1228,6 +1300,33 @@ fn text_font() -> windows::core::PCWSTR {
     }
 }
 
+const COUNT_FONT: windows::core::PCWSTR = w!("Montserrat");
+
+/// Montserrat SemiBold, cut down to the digits 0-9. Windows does not come with
+/// it. SIL Open Font License 1.1; the notice is in the file's name table.
+static COUNT_FONT_FILE: &[u8] = include_bytes!("../assets/montserrat-semibold-digits.ttf");
+
+fn load_count_font(dwrite: &IDWriteFactory) -> windows::core::Result<IDWriteFontCollection> {
+    let factory: IDWriteFactory5 = dwrite.cast()?;
+    // SAFETY: The font's bytes are static, so they outlive the loader, which
+    // the factory keeps for the life of the process.
+    unsafe {
+        let loader = factory.CreateInMemoryFontFileLoader()?;
+        factory.RegisterFontFileLoader(&loader)?;
+        let file = loader.CreateInMemoryFontFileReference(
+            &factory,
+            COUNT_FONT_FILE.as_ptr().cast(),
+            COUNT_FONT_FILE.len() as u32,
+            None,
+        )?;
+        let builder = factory.CreateFontSetBuilder()?;
+        builder.AddFontFile(&file)?;
+        factory
+            .CreateFontCollectionFromFontSet(&builder.CreateFontSet()?)?
+            .cast()
+    }
+}
+
 /// The system icon font. Windows 10 has Segoe MDL2 Assets instead of Segoe
 /// Fluent Icons; the symbols the menu bar uses share the same code points.
 fn icon_font() -> windows::core::PCWSTR {
@@ -1275,6 +1374,24 @@ mod recovery_tests {
         ] {
             assert!(!text_reads_rtl(text), "{text}");
         }
+    }
+
+    #[test]
+    fn the_bundled_count_font_is_montserrat_semibold_with_every_digit() -> Result<()> {
+        // SAFETY: Local structures and static strings; only reads the font.
+        unsafe {
+            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let fonts = load_count_font(&dwrite)?;
+            let (mut index, mut exists) = (0, Default::default());
+            fonts.FindFamilyName(COUNT_FONT, &mut index, &mut exists)?;
+            assert!(exists.as_bool());
+            let font = fonts.GetFontFamily(index)?.GetFont(0)?;
+            assert_eq!(font.GetWeight(), DWRITE_FONT_WEIGHT_SEMI_BOLD);
+            for digit in '0'..='9' {
+                assert!(font.HasCharacter(digit as u32)?.as_bool(), "{digit}");
+            }
+        }
+        Ok(())
     }
 
     #[test]

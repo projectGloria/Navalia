@@ -63,6 +63,7 @@ pub(super) fn run_outside(outside: Outside) {
             gfx,
             app_id,
             windows,
+            icon,
             anchor,
             placement,
         } => {
@@ -88,6 +89,7 @@ pub(super) fn run_outside(outside: Outside) {
                 main_window(),
                 &items,
                 &windows,
+                icon,
                 anchor,
                 placement,
                 !crate::appearance::light(),
@@ -473,7 +475,21 @@ impl App {
             return None;
         }
         let anchor = self.anchor_beside(index)?;
-        let placement = self.stage.as_ref()?.menu_placement();
+        let stage = self.stage.as_ref()?;
+        let placement = stage.menu_placement();
+        let icon = stage.screen_rect(
+            *magnify(
+                &stage.layout,
+                self.cursor,
+                self.amount.value,
+                &stage.magnifier,
+            )
+            .rects
+            .get(index)?,
+        );
+        // Once shown, not again until the pointer leaves the icon: Escape or
+        // a click elsewhere must not bring them back a second later.
+        self.preview_for = Some(id.to_owned());
         // SAFETY: The input window owns this one-shot hover timer.
         unsafe {
             let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(
@@ -486,6 +502,7 @@ impl App {
             gfx: self.gfx.clone(),
             app_id: id.to_owned(),
             windows,
+            icon,
             anchor,
             placement,
         })
