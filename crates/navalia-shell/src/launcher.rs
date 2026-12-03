@@ -20,13 +20,14 @@ use windows::{
             },
             Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW},
             WindowsAndMessaging::{
-                ASFW_ANY, AllowSetForegroundWindow, EnumChildWindows, FindWindowW, GWL_EXSTYLE,
-                GetClassNameW, GetForegroundWindow, GetShellWindow, GetWindowLongW, GetWindowRect,
-                GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
-                SMTO_ABORTIFHUNG, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, SWP_ASYNCWINDOWPOS,
-                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
-                SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, ShowWindowAsync,
-                SwitchToThisWindow, WM_CLOSE, WM_MOUSEMOVE, WM_NULL, WS_EX_TOPMOST,
+                ASFW_ANY, AllowSetForegroundWindow, EnumChildWindows, EnumWindows, FindWindowW,
+                GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetShellWindow, GetWindowLongW,
+                GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+                PostMessageW, SMTO_ABORTIFHUNG, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL,
+                SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+                SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW, SetForegroundWindow,
+                SetWindowPos, ShowWindowAsync, SwitchToThisWindow, WM_CLOSE, WM_MOUSEMOVE, WM_NULL,
+                WS_EX_TOPMOST,
             },
         },
     },
@@ -449,12 +450,7 @@ const OVERFLOW_CLASSES: [PCWSTR; 2] = [
 /// taskbar would be, so it is then moved under the arrow that opened it:
 /// `anchor` is the arrow's centre and the bottom of the menu bar.
 pub fn toggle_hidden_icons(anchor: (i32, i32)) {
-    let was_open = OVERFLOW_OPEN_AT_PRESS.swap(false, Ordering::Relaxed);
     let open_now = open_overflow().is_some();
-    if !open_now && was_open {
-        // The press itself already dismissed it.
-        return;
-    }
     if !open_now {
         OPENING_HIDDEN_ICONS.store(true, Ordering::Relaxed);
     }
@@ -606,17 +602,14 @@ pub fn focus_front_or_desktop(windows: &[isize]) {
     }
 }
 
-/// Whether the hidden-icons flyout was open when the mouse button went down
+/// Whether quick settings was open when the mouse button went down
 /// on the menu bar: if that press dismissed it, the click must not reopen it.
-static OVERFLOW_OPEN_AT_PRESS: AtomicBool = AtomicBool::new(false);
-/// The same for quick settings.
 static QUICK_SETTINGS_OPEN_AT_PRESS: AtomicBool = AtomicBool::new(false);
 /// The same for the notification center.
 static NOTIFICATIONS_OPEN_AT_PRESS: AtomicBool = AtomicBool::new(false);
 
 /// Call on mouse-button down over the menu bar, before its click.
 pub fn note_menu_bar_press() {
-    OVERFLOW_OPEN_AT_PRESS.store(open_overflow().is_some(), Ordering::Relaxed);
     QUICK_SETTINGS_OPEN_AT_PRESS.store(quick_settings_open(), Ordering::Relaxed);
     NOTIFICATIONS_OPEN_AT_PRESS.store(notifications_open(), Ordering::Relaxed);
 }
@@ -631,6 +624,161 @@ fn open_overflow() -> Option<HWND> {
                 .filter(|&window| IsWindowVisible(window).as_bool())
         }
     })
+}
+
+/// Opens Windows Volume Mixer (`sndvol.exe`) and positions it at the bottom-left
+/// of the primary monitor, above `anchor_top` (the top of Navalia's menu bar).
+pub fn open_volume_mixer(anchor_top: i32) {
+    allow_foreground();
+    let _ = std::thread::Builder::new()
+        .name("navalia-volume-mixer".into())
+        .spawn(move || {
+            let existing = find_volume_mixer_window();
+            if let Some(hwnd) = existing {
+                // SAFETY: Validated top-level window handle.
+                unsafe {
+                    if IsIconic(hwnd).as_bool() {
+                        let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+                    }
+                    let _ = place_volume_mixer(hwnd, anchor_top);
+                    let _ = bring_to_front(hwnd);
+                }
+                return;
+            }
+            if let Err(error) = open_fast("sndvol.exe") {
+                crate::log::line(&format!("volume mixer: {error}"));
+                return;
+            }
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut found = None;
+            while Instant::now() < deadline {
+                if let Some(hwnd) = find_volume_mixer_window() {
+                    found = Some(hwnd);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            let Some(hwnd) = found else {
+                return;
+            };
+            // `sndvol.exe` can apply its saved registry position shortly after
+            // first becoming visible; hold it at the bottom-left while it settles.
+            let settle = Instant::now() + Duration::from_millis(300);
+            let mut focused = false;
+            while Instant::now() < settle {
+                // SAFETY: Checks handle validity before repositioning or focusing.
+                if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+                    break;
+                }
+                let _ = place_volume_mixer(hwnd, anchor_top);
+                if !focused {
+                    // SAFETY: Brings the newly opened Volume Mixer window to front.
+                    unsafe {
+                        let _ = bring_to_front(hwnd);
+                    }
+                    focused = true;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+}
+
+fn find_volume_mixer_window() -> Option<HWND> {
+    unsafe extern "system" fn check(hwnd: HWND, found: LPARAM) -> BOOL {
+        // SAFETY: `found` points to `Option<HWND>` on the caller's stack.
+        let slot = unsafe { &mut *(found.0 as *mut Option<HWND>) };
+        // SAFETY: Read-only window and process queries.
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool() {
+                return true.into();
+            }
+            let mut rect = RECT::default();
+            if GetWindowRect(hwnd, &mut rect).is_err()
+                || rect.right <= rect.left
+                || rect.bottom <= rect.top
+            {
+                return true.into();
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == 0 {
+                return true.into();
+            }
+            let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+                return true.into();
+            };
+            let image = crate::paths::query_process_image(process);
+            let _ = CloseHandle(process);
+            if let Some(image) = image
+                && std::path::Path::new(&image)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.eq_ignore_ascii_case("sndvol.exe"))
+            {
+                *slot = Some(hwnd);
+                return false.into();
+            }
+        }
+        true.into()
+    }
+
+    let mut found: Option<HWND> = None;
+    // SAFETY: `found` stays alive for the synchronous `EnumWindows` call.
+    unsafe {
+        let _ = EnumWindows(Some(check), LPARAM(&raw mut found as isize));
+    }
+    found
+}
+
+fn bottom_left_position(
+    screen: RECT,
+    anchor_top: i32,
+    width: i32,
+    height: i32,
+    gap: i32,
+) -> (i32, i32) {
+    let left =
+        (screen.left + gap).clamp(screen.left, (screen.right - gap - width).max(screen.left));
+    let bottom_limit = anchor_top.min(screen.bottom) - gap;
+    let top = (bottom_limit - height).clamp(
+        screen.top + gap,
+        (screen.bottom - gap - height).max(screen.top),
+    );
+    (left, top)
+}
+
+fn place_volume_mixer(hwnd: HWND, anchor_top: i32) -> bool {
+    let Some(monitor) = crate::system::primary_monitor() else {
+        return false;
+    };
+    let mut rect = RECT::default();
+    // SAFETY: `rect` is a valid out parameter.
+    if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
+        return false;
+    }
+    let width = rect.right - rect.left;
+    let height = rect.bottom - rect.top;
+    if width <= 0 || height <= 0 {
+        return false;
+    }
+    let (left, top) =
+        bottom_left_position(monitor.screen, anchor_top, width, height, HIDDEN_ICONS_GAP);
+    if (rect.left, rect.top) == (left, top) {
+        return true;
+    }
+    // SAFETY: Moves `sndvol.exe` to the bottom-left while preserving its size.
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            left,
+            top,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS,
+        );
+    }
+    false
 }
 
 /// Moves `flyout` (keeping its size) so it hangs centred under `anchor`,
@@ -749,7 +897,15 @@ fn activate_with(windows: &[isize], request_focus: impl FnOnce(HWND) -> bool) {
 /// this request; synthetic mouse input must not force it back.
 unsafe fn bring_to_front(hwnd: HWND) -> bool {
     // SAFETY: Calls on another window; they fail without effect if it is gone.
-    unsafe { SetForegroundWindow(hwnd).as_bool() }
+    if unsafe { SetForegroundWindow(hwnd).as_bool() } {
+        return true;
+    }
+    // Elevated and UAC windows reject SetForegroundWindow from a medium-integrity
+    // process; SwitchToThisWindow uses the Alt+Tab activation path.
+    unsafe {
+        SwitchToThisWindow(hwnd, true);
+        GetForegroundWindow() == hwnd
+    }
 }
 
 /// Stack peers beneath the confirmed foreground window, never above it.
@@ -1032,5 +1188,21 @@ mod tests {
         assert_eq!(quote_arg(r#"a"b"#), r#""a\"b""#);
         assert_eq!(quote_arg(r#"a\"b"#), r#""a\\\"b""#);
         assert_eq!(quote_arg(r"foo\\"), r#""foo\\\\""#);
+    }
+
+    #[test]
+    fn volume_mixer_opens_at_bottom_left() {
+        let screen = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        assert_eq!(
+            bottom_left_position(screen, 1046, 520, 360, 8),
+            (8, 1046 - 8 - 360)
+        );
+        // Oversized or tall anchor clamps cleanly inside the monitor.
+        assert_eq!(bottom_left_position(screen, 200, 520, 360, 8), (8, 8));
     }
 }

@@ -189,8 +189,29 @@ impl App {
     pub(super) fn remove_shelf_item(&mut self, item: &str) -> Result<()> {
         let saved = remove_shelf_item(&navalia_config::default_path(), item)?;
         self.config.menu_bar_shelf = saved.menu_bar_shelf;
-        if let Some(bar) = &mut self.menubar {
+        if self.config.menu_bar_shelf_enabled
+            && let Some(bar) = &mut self.menubar
+        {
             bar.set_shelf(&self.gfx, &self.config.menu_bar_shelf)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn reorder_tray_icons(&mut self, mut order: Vec<String>) -> Result<()> {
+        let saved = navalia_config::update(&navalia_config::default_path(), |saved| {
+            let mut saved = saved.unwrap_or_default();
+            let previous = std::mem::take(&mut saved.menu_bar_tray_order);
+            for key in previous {
+                if !order.contains(&key) {
+                    order.push(key);
+                }
+            }
+            saved.menu_bar_tray_order = order;
+            Ok(saved)
+        })?;
+        self.config.menu_bar_tray_order = saved.menu_bar_tray_order;
+        if let Some(bar) = &mut self.menubar {
+            bar.set_tray_order(&self.gfx, &self.config.menu_bar_tray_order)?;
         }
         Ok(())
     }
@@ -407,7 +428,15 @@ impl App {
                 .and_then(|()| bar.set_media_enabled(&self.gfx, self.config.menu_bar_music))
                 .and_then(|()| bar.set_widgets(&self.gfx, widgets))
                 .and_then(|()| bar.set_hidden_items(&self.gfx, &self.config.menu_bar_hidden_items))
-                .and_then(|()| bar.set_shelf(&self.gfx, &self.config.menu_bar_shelf))
+                .and_then(|()| bar.set_tray_order(&self.gfx, &self.config.menu_bar_tray_order))
+                .and_then(|()| {
+                    let shelf = if self.config.menu_bar_shelf_enabled {
+                        self.config.menu_bar_shelf.as_slice()
+                    } else {
+                        &[]
+                    };
+                    bar.set_shelf(&self.gfx, shelf)
+                })
                 .and_then(|()| {
                     bar.set_accessories_enabled(&self.gfx, self.config.accessory_battery)
                 })

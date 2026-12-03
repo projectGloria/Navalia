@@ -49,5 +49,8 @@ pub(super) const TEXT: Strings = Strings {
     remove_from_dock: "&Remove from Dock",
     hide_from_menu_bar: "&Hide from Menu Bar",
     remove_from_shelf: "&Remove from Shelf",
+    volume_mixer: "Volume Mixer",
+    show_windows_taskbar: "Show Windows taskbar",
+    windows_tray: "Windows notification area?",
     app_menu: "App &Menu…",
 };

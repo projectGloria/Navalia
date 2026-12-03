@@ -25,10 +25,10 @@ for ($i = 0; $i -lt $args.Count; $i++) {
 	elseif ($a -like '--port=*') { $parsed = 0; if ([int]::TryParse($a.Substring(7), [ref]$parsed)) { $ports = @($parsed) } }
 }
 $stopped = 0
-Get-Process -Name 'navalia' -ErrorAction SilentlyContinue | ForEach-Object {
+Get-Process -Name 'Navalia' -ErrorAction SilentlyContinue | ForEach-Object {
 	$procPath = $null; try { $procPath = $_.Path } catch {}
 	if ($procPath -and $procPath.StartsWith($RepoRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
-		Write-Host "[stop] Stopping navalia.exe (PID $($_.Id))..." -ForegroundColor Yellow
+		Write-Host "[stop] Stopping Navalia.exe (PID $($_.Id))..." -ForegroundColor Yellow
 		Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
 		$stopped++
 	}

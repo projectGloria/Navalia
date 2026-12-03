@@ -13,17 +13,17 @@ if "%EXIT_CODE%" NEQ "0" (
 )
 exit /b %EXIT_CODE%
 # --- POWERSHELL_START ---
-# Description: Launch the compiled release navalia.exe (--build to rebuild first)
+# Description: Launch the compiled release Navalia.exe (--build to rebuild first)
 $ErrorActionPreference = 'Stop'
 $RepoRoot = Split-Path -Parent $env:GLORIA_TOOL_DIR.TrimEnd('\', '/')
 Set-Location -LiteralPath $RepoRoot
 
 $rebuild = $false
 foreach ($a in $args) { if ($a -eq '--build') { $rebuild = $true } }
-$binPath = Join-Path $RepoRoot 'target\release\navalia.exe'
+$binPath = Join-Path $RepoRoot 'target\release\Navalia.exe'
 if ($rebuild -or -not (Test-Path -LiteralPath $binPath)) {
 	Write-Host '[run] Building release binary...' -ForegroundColor Cyan
-	& cargo build --release --bin navalia
+	& cargo build --release --bin Navalia
 	if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 if (-not (Test-Path -LiteralPath $binPath)) { throw "Release binary not found: $binPath" }

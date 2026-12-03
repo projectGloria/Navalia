@@ -21,6 +21,7 @@ use std::{
         mpsc,
     },
     thread::JoinHandle,
+    time::{Duration, Instant},
 };
 
 use windows::{
@@ -36,15 +37,16 @@ use windows::{
         },
         UI::WindowsAndMessaging::{
             AllowSetForegroundWindow, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW,
-            DestroyWindow, DispatchMessageW, EnumWindows, FindWindowW, GetClassNameW, GetMessageW,
-            GetPropW, GetWindowRect, GetWindowThreadProcessId, HICON, HWND_TOPMOST, IsWindow,
-            KillTimer, MSG, MSGFLT_ALLOW, PostMessageW, PostQuitMessage, RegisterClassW,
-            RegisterWindowMessageW, RemovePropW, SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOMOVE,
-            SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SendNotifyMessageW,
-            SetPropW, SetTimer, SetWindowPos, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_CLOSE,
-            WM_COMMAND, WM_CONTEXTMENU, WM_COPYDATA, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK,
-            WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WM_USER,
-            WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+            DestroyWindow, DispatchMessageW, EnumWindows, FindWindowExW, FindWindowW,
+            GetClassNameW, GetMessageW, GetPropW, GetWindowRect, GetWindowThreadProcessId, HICON,
+            HWND_MESSAGE, HWND_TOPMOST, IsWindow, KillTimer, MSG, MSGFLT_ALLOW, PostMessageW,
+            PostQuitMessage, RegisterClassW, RegisterWindowMessageW, RemovePropW, SMTO_ABORTIFHUNG,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
+            SendMessageTimeoutW, SendNotifyMessageW, SetPropW, SetTimer, SetWindowPos,
+            TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
+            WM_COPYDATA, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+            WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSW, WS_EX_TOOLWINDOW,
+            WS_EX_TOPMOST, WS_POPUP,
         },
     },
     core::{BOOL, PCWSTR, w},
@@ -58,8 +60,9 @@ pub const HOST_MARKER: PCWSTR = w!("NavaliaTrayHost");
 const TRAY_CLASS: PCWSTR = w!("Shell_TrayWnd");
 
 /// `WM_COPYDATA` kinds sent to the taskbar: appbar calls are 0, tray icon
-/// changes 1, `Shell_NotifyIconGetRect` 3. Only 1 is read; all are forwarded.
+/// changes 1, and `Shell_NotifyIconGetRect` 3.
 const COPYDATA_TRAY: usize = 1;
+const COPYDATA_TRAY_RECT: usize = 3;
 const TRAY_SIGNATURE: u32 = 0x3475_3423;
 
 // Offsets in the message: a signature and the `NIM_*` call, then a
@@ -444,6 +447,43 @@ fn callback_params(version: u32, uid: u32, event: u32, (x, y): (i32, i32)) -> (u
     }
 }
 
+struct ClickedIcon {
+    key: IconKey,
+    owner: isize,
+    uid: u32,
+    rect: RECT,
+    expires: Instant,
+}
+
+static CLICKED_ICON: Mutex<Option<ClickedIcon>> = Mutex::new(None);
+
+/// Explorer retains its own icon positions. During an activation from
+/// Navalia, report the position the user clicked if the app asks for it.
+fn clicked_icon_position(bytes: &[u8]) -> Option<LRESULT> {
+    let command = read_u32(bytes, 4)?;
+    let owner = read_handle(bytes, 16)?;
+    let uid = read_u32(bytes, 20)?;
+    let guid = u128::from_le_bytes(bytes.get(24..40)?.try_into().ok()?);
+    let clicked = CLICKED_ICON.lock().ok()?;
+    let icon = clicked.as_ref()?;
+    let matches = if guid == 0 {
+        icon.owner == owner && icon.uid == uid
+    } else {
+        icon.key == IconKey::Guid(guid)
+    };
+    if !matches || Instant::now() >= icon.expires {
+        return None;
+    }
+    let (x, y) = match command {
+        1 => (icon.rect.left, icon.rect.top),
+        2 => (icon.rect.right, icon.rect.bottom),
+        _ => return None,
+    };
+    Some(LRESULT(
+        (x as u16 as u32 | (y as u16 as u32) << 16) as isize,
+    ))
+}
+
 /// Clicks `icon` as the taskbar would, `anchor` being the screen point the
 /// app may open its menu or flyout at. `false` if its app is gone.
 pub fn click(icon: &TrayIcon, click: TrayClick, anchor: (i32, i32)) -> bool {
@@ -460,6 +500,25 @@ pub fn click(icon: &TrayIcon, click: TrayClick, anchor: (i32, i32)) -> bool {
         if pid != 0 {
             let _ = AllowSetForegroundWindow(pid);
         }
+    }
+    let host = HOST_HWND.load(Ordering::Acquire);
+    if host != 0 {
+        keep_in_front(HWND(host as *mut _));
+    }
+    if let Ok(mut recent) = CLICKED_ICON.lock() {
+        let (x, y) = anchor;
+        *recent = Some(ClickedIcon {
+            key: icon.key,
+            owner: icon.owner,
+            uid: icon.uid,
+            rect: RECT {
+                left: x - 8,
+                top: y - 8,
+                right: x + 8,
+                bottom: y + 8,
+            },
+            expires: Instant::now() + Duration::from_secs(2),
+        });
     }
     for event in click_events(click, icon.version) {
         let (wparam, lparam) = callback_params(icon.version, icon.uid, event, anchor);
@@ -902,6 +961,13 @@ fn ask_for_icons() {
     // SAFETY: The callback only pushes into `windows`, which outlives the call.
     unsafe {
         let _ = EnumWindows(Some(collect), LPARAM(&raw mut windows as isize));
+        // Tray-only apps may register their icon from a message-only window,
+        // which EnumWindows does not enumerate.
+        let mut previous = None;
+        while let Ok(window) = FindWindowExW(Some(HWND_MESSAGE), previous, None, None) {
+            windows.push(window);
+            previous = Some(window);
+        }
     }
     // SAFETY: Read-only lookup of this process's id.
     let own = unsafe { GetCurrentProcessId() };
@@ -966,17 +1032,30 @@ fn forward(msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
 unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
         WM_COPYDATA => {
-            let answer = forward(msg, w, l);
-            // SAFETY: For `WM_COPYDATA`, `l` points to a COPYDATASTRUCT whose
-            // `cbData` bytes at `lpData` stay valid for this call.
+            // SAFETY: For `WM_COPYDATA`, the structure and its bytes stay valid until return.
             let payload = unsafe {
-                let data = (l.0 as *const COPYDATASTRUCT).as_ref();
-                data.filter(|data| data.dwData == COPYDATA_TRAY && !data.lpData.is_null())
+                (l.0 as *const COPYDATASTRUCT)
+                    .as_ref()
+                    .filter(|data| !data.lpData.is_null())
                     .map(|data| {
-                        std::slice::from_raw_parts(data.lpData as *const u8, data.cbData as usize)
+                        (
+                            data.dwData,
+                            std::slice::from_raw_parts(
+                                data.lpData as *const u8,
+                                data.cbData as usize,
+                            ),
+                        )
                     })
             };
-            if let Some(notify) = payload.and_then(parse_notify) {
+            if let Some((COPYDATA_TRAY_RECT, bytes)) = payload
+                && let Some(position) = clicked_icon_position(bytes)
+            {
+                return position;
+            }
+            let answer = forward(msg, w, l);
+            if let Some((COPYDATA_TRAY, bytes)) = payload
+                && let Some(notify) = parse_notify(bytes)
+            {
                 let accepted = answer.is_some_and(|result| result.0 != 0);
                 note(&notify, accepted);
                 // Without Explorer, the call still reached a tray: ours.
@@ -989,6 +1068,11 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         // own `TaskbarCreated` broadcast is not sent back to it.
         WM_COMMAND | WM_HOTKEY | WM_USER.. if msg != SET_PAUSED && !is_taskbar_created(msg) => {
             forward(msg, w, l).unwrap_or(LRESULT(0))
+        }
+        _ if is_taskbar_created(msg) => {
+            keep_in_front(hwnd);
+            ask_for_icons();
+            LRESULT(0)
         }
         SET_PAUSED => {
             let paused = w.0 != 0;
@@ -1280,6 +1364,43 @@ mod tests {
         assert_eq!(anchor & 0xFFFF, (-5i32) as u16 as usize);
         assert_eq!(anchor >> 16, 1050);
         assert_eq!(event, (WM_CONTEXTMENU | (7 << 16)) as isize);
+    }
+
+    #[test]
+    fn clicked_icon_position_reports_navalia_anchor_rect() -> Result<(), String> {
+        let owner = 0x0001_2345isize;
+        let uid = 9u32;
+        if let Ok(mut recent) = CLICKED_ICON.lock() {
+            *recent = Some(ClickedIcon {
+                key: IconKey::Window { hwnd: owner, uid },
+                owner,
+                uid,
+                rect: RECT {
+                    left: 40,
+                    top: 1020,
+                    right: 56,
+                    bottom: 1036,
+                },
+                expires: Instant::now() + Duration::from_secs(2),
+            });
+        }
+        let mut request = vec![0u8; 40];
+        request[4..8].copy_from_slice(&1u32.to_le_bytes());
+        request[16..20].copy_from_slice(&(owner as u32).to_le_bytes());
+        request[20..24].copy_from_slice(&uid.to_le_bytes());
+        let top_left = clicked_icon_position(&request).ok_or("missing top-left")?;
+        assert_eq!((top_left.0 as u32) & 0xFFFF, 40);
+        assert_eq!((top_left.0 as u32) >> 16, 1020);
+
+        request[4..8].copy_from_slice(&2u32.to_le_bytes());
+        let bottom_right = clicked_icon_position(&request).ok_or("missing bottom-right")?;
+        assert_eq!((bottom_right.0 as u32) & 0xFFFF, 56);
+        assert_eq!((bottom_right.0 as u32) >> 16, 1036);
+
+        if let Ok(mut recent) = CLICKED_ICON.lock() {
+            *recent = None;
+        }
+        Ok(())
     }
 
     #[test]

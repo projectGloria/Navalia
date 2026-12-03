@@ -458,7 +458,10 @@ fn create_window(screen: RECT) -> Option<HWND> {
 }
 
 /// The window the strips are drawn on, with the root of its visual tree.
-fn create_overlay(gfx: &Gfx, screen: RECT) -> Option<(HWND, DesktopWindowTarget, ContainerVisual)> {
+pub(crate) fn create_overlay(
+    gfx: &Gfx,
+    screen: RECT,
+) -> Option<(HWND, DesktopWindowTarget, ContainerVisual)> {
     let overlay = create_window(screen)?;
     // SAFETY: `overlay` is the live window created above; it is destroyed
     // here on failure, or by `Flight::drop`.

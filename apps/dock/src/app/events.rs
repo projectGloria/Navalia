@@ -14,13 +14,13 @@ use windows::Win32::{
             DefWindowProcW, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
             EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED,
             EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
-            EVENT_SYSTEM_MOVESIZEEND, HMENU, KillTimer, MA_ACTIVATE, MA_NOACTIVATE, OBJID_WINDOW,
-            PostMessageW, PostQuitMessage, RegisterShellHookWindow, SPI_SETDESKWALLPAPER, SetTimer,
-            WM_CAPTURECHANGED, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
-            WM_DWMCOLORIZATIONCOLORCHANGED, WM_INITMENUPOPUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-            WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_RBUTTONUP,
-            WM_SETTINGCHANGE, WM_THEMECHANGED, WM_TIMER, WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK,
-            WTS_SESSION_UNLOCK,
+            EVENT_SYSTEM_MOVESIZEEND, GetWindowThreadProcessId, HMENU, IsWindowVisible, KillTimer,
+            MA_ACTIVATE, MA_NOACTIVATE, OBJID_WINDOW, PostMessageW, PostQuitMessage,
+            RegisterShellHookWindow, SPI_SETDESKWALLPAPER, SetTimer, WM_CAPTURECHANGED, WM_DESTROY,
+            WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED, WM_INITMENUPOPUP,
+            WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE,
+            WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_THEMECHANGED, WM_TIMER,
+            WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
         },
     },
 };
@@ -44,6 +44,8 @@ use super::{
     with_app, with_app_now, with_app_then,
 };
 
+const NATIVE_TRAY_TIMER: usize = 98;
+const CONSENT_TIMER: usize = 97;
 const BACKDROP_REFRESH: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 11;
 static BACKDROP_PENDING: AtomicBool = AtomicBool::new(false);
 static SYNC_PENDING: AtomicBool = AtomicBool::new(false);
@@ -160,6 +162,21 @@ pub(super) fn with_app_value<T: Default>(
     value
 }
 
+pub(super) fn reveal_native_tray() {
+    with_app("show Windows taskbar", |app| {
+        app.native_tray_until =
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
+        if app.taskbar_worker.is_none() {
+            taskbar::show_temporarily();
+        }
+        // SAFETY: This timer belongs to the dock input window on this thread.
+        unsafe {
+            SetTimer(Some(app.input), NATIVE_TRAY_TIMER, 500, None);
+        }
+        Ok(())
+    });
+}
+
 pub fn menu_bar_clicked(x: f32, y: f32) {
     with_app_then("menu bar", move |app| {
         if let Some(bar) = &mut app.menubar {
@@ -177,9 +194,11 @@ pub fn menu_bar_clicked(x: f32, y: f32) {
     });
 }
 
-pub fn menu_bar_volume_press(x: f32, y: f32) {
+pub fn menu_bar_pressed(x: f32, y: f32) {
     with_app("volume", move |app| {
-        if let Some(bar) = &mut app.menubar {
+        if let Some(bar) = &mut app.menubar
+            && !bar.press_tray(&app.gfx, x, y)
+        {
             bar.press_volume(&app.gfx, x, y)?;
         }
         Ok(())
@@ -191,6 +210,32 @@ pub fn menu_bar_scrolled(point: POINT, delta: i16) -> bool {
         Some(bar) => bar.scroll_at(&app.gfx, point, delta),
         None => Ok(false),
     })
+}
+
+pub fn menu_bar_tray_tick() {
+    let point = with_app_value("track tray drag", |app| {
+        Ok(app.menubar.as_mut().and_then(|bar| bar.poll_tray_drag()))
+    });
+    if let Some(point) = point {
+        menu_bar_tray_release(point, true);
+    }
+}
+
+pub fn menu_bar_tray_release(point: (f32, f32), polled: bool) -> bool {
+    let mut handled = false;
+    with_app_now("drop tray icon", |app| {
+        if let Some(bar) = &mut app.menubar {
+            let (dragging, drop) = bar.release_tray(point, polled);
+            handled = dragging;
+            match drop {
+                Some(crate::menubar::TrayDrop::Reorder(order)) => app.reorder_tray_icons(order)?,
+                Some(crate::menubar::TrayDrop::Overflow(key)) => app.hide_menu_bar_item(&key)?,
+                None => {}
+            }
+        }
+        Ok(None)
+    });
+    handled
 }
 
 pub fn menu_bar_volume_release(y: Option<f32>) -> bool {
@@ -364,7 +409,12 @@ pub fn menu_bar_finish_hide(completed_epoch: Option<usize>) {
 
 pub fn menu_bar_pointer_moved(x: f32, y: f32) {
     with_app("menu bar", move |app| match &mut app.menubar {
-        Some(bar) => bar.pointer_moved(&app.gfx, x, y),
+        Some(bar) => {
+            if !bar.move_tray_drag(x, y) {
+                bar.pointer_moved(&app.gfx, x, y)?;
+            }
+            Ok(())
+        }
         None => Ok(()),
     });
 }
@@ -578,6 +628,55 @@ pub(super) unsafe extern "system" fn wndproc(
         WM_TIMER if w.0 == SWITCHER_TIMER => {
             with_app("Alt+Tab", App::check_task_switcher);
         }
+        WM_TIMER if w.0 == NATIVE_TRAY_TIMER => {
+            with_app("Windows taskbar visibility", |app| {
+                if app
+                    .native_tray_until
+                    .is_some_and(|until| std::time::Instant::now() < until)
+                {
+                    if app.taskbar_worker.is_none() && !taskbar::needs_visibility_repair() {
+                        taskbar::show_temporarily();
+                    }
+                } else {
+                    app.native_tray_until = None;
+                    // SAFETY: This timer belongs to the dock input window.
+                    unsafe {
+                        let _ = KillTimer(Some(app.input), NATIVE_TRAY_TIMER);
+                    }
+                    let rebuild = std::mem::take(&mut app.taskbar_retry);
+                    app.request_taskbar(rebuild)?;
+                }
+                Ok(())
+            });
+        }
+        WM_TIMER if w.0 == CONSENT_TIMER => {
+            with_app("consent prompt taskbar", |app| {
+                let Some((window, owner)) = app.consent_window else {
+                    return Ok(());
+                };
+                let window = HWND(window as *mut _);
+                let mut pid = 0;
+                // SAFETY: Read-only queries with a writable PID output.
+                let visible = unsafe {
+                    GetWindowThreadProcessId(window, Some(&mut pid));
+                    IsWindowVisible(window).as_bool()
+                };
+                if visible && owner == pid {
+                    if app.taskbar_worker.is_none() && !taskbar::needs_visibility_repair() {
+                        taskbar::show_temporarily();
+                    }
+                } else {
+                    app.consent_window = None;
+                    // SAFETY: This timer belongs to the dock window.
+                    unsafe {
+                        let _ = KillTimer(Some(app.input), CONSENT_TIMER);
+                    }
+                    let rebuild = std::mem::take(&mut app.taskbar_retry);
+                    app.request_taskbar(rebuild)?;
+                }
+                Ok(())
+            });
+        }
         WM_TIMER if w.0 == RAISE_TIMER => {
             // SAFETY: `hwnd` is this live window on its owning UI thread.
             unsafe {
@@ -734,14 +833,34 @@ pub(super) unsafe extern "system" fn wndproc(
             // The input language indicator of the menu bar.
             HSHELL_LANGUAGE => menu_bar_refresh(),
             code => {
+                let note_consent = |app: &mut App, raw: isize| {
+                    let window = HWND(raw as *mut _);
+                    if let Some(pid) = tracker::consent_window_pid(window) {
+                        app.consent_window = Some((raw, pid));
+                        if app.taskbar_worker.is_none() {
+                            taskbar::show_temporarily();
+                        }
+                        // SAFETY: This timer belongs to the live dock window.
+                        unsafe {
+                            SetTimer(Some(app.input), CONSENT_TIMER, 250, None);
+                        }
+                    }
+                };
                 if code == HSHELL_FLASH {
-                    with_app("attention notice", move |app| app.on_attention(l.0));
+                    with_app("attention notice", move |app| {
+                        note_consent(app, l.0);
+                        app.on_attention(l.0)
+                    });
                     // SAFETY: `main_window()` is this live UI window.
                     unsafe { SetTimer(Some(main_window()), SYNC_TIMER, SYNC_DELAY_MS, None) };
                 } else if code == HSHELL_WINDOWDESTROYED {
                     with_app("window closed", move |app| app.forget_attention(l.0));
                     queue_sync_now(main_window());
                 } else if code == HSHELL_WINDOWCREATED {
+                    with_app("elevation prompt", move |app| {
+                        note_consent(app, l.0);
+                        Ok(())
+                    });
                     queue_sync_now(main_window());
                 } else {
                     // SAFETY: `main_window()` is this live UI window.

@@ -803,7 +803,17 @@ export function App() {
                     </button>
                   </SubRow>
                 ))}
-                <SubRow label={t.shelf} hint={shelf.length > 0 ? t.shelfHint : t.shelfEmpty} open={config.menuBar}>
+                <SubRow label={t.aiToolsShow} open={config.menuBar}>
+                  <Toggle label={t.aiToolsShow} checked={config.aiUsage} onChange={(aiUsage) => update({ aiUsage })} />
+                </SubRow>
+                <SubRow label={t.shelf} open={config.menuBar}>
+                  <Toggle
+                    label={t.shelf}
+                    checked={config.menuBarShelfEnabled ?? true}
+                    onChange={(menuBarShelfEnabled) => update({ menuBarShelfEnabled })}
+                  />
+                </SubRow>
+                <SubRow label={t.shelf} hint={shelf.length > 0 ? t.shelfHint : t.shelfEmpty} open={config.menuBar && (config.menuBarShelfEnabled ?? true)}>
                   <div className="push-group">
                     <button type="button" className="push" onClick={() => addToShelf(false)}>
                       {t.shelfAddFile}
@@ -814,7 +824,7 @@ export function App() {
                   </div>
                 </SubRow>
                 {shelf.map((path, index) => (
-                  <SubRow key={path} label={shelfItemName(path)} hint={path} open={config.menuBar}>
+                  <SubRow key={path} label={shelfItemName(path)} hint={path} open={config.menuBar && (config.menuBarShelfEnabled ?? true)}>
                     <div className="push-group">
                       <button
                         type="button"

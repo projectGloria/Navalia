@@ -2226,9 +2226,15 @@ impl MenuBar {
                 )?;
             }
             let tray = look.shelf_tray.get(index).and_then(Option::as_ref);
-            let live = tray.and_then(|icon| icon.image.as_ref().map(|img| (img, icon.serial)));
-            let wanted_serial = live.map_or(0, |(_, serial)| serial);
-            let source_image = live.map(|(img, _)| img).or(item.icon.as_ref());
+            let wanted_serial = if item.icon.is_none() {
+                tray.map_or(0, |icon| icon.serial)
+            } else {
+                0
+            };
+            let source_image = item
+                .icon
+                .as_ref()
+                .or_else(|| tray.and_then(|icon| icon.image.as_ref()));
             let brush = match (source_image, self.shelf_brushes.get(&item.path)) {
                 (Some(_), Some((drawn, serial, brush)))
                     if *drawn == side_px && *serial == wanted_serial =>
@@ -2261,6 +2267,20 @@ impl MenuBar {
                     bar_y + (bar_height - label.height) / 2.0,
                     label.width,
                     label.height,
+                )?;
+            }
+            if tray.is_some() {
+                let dot = px(6.0).max(4.0);
+                add_rounded_box(
+                    c,
+                    layers,
+                    span.left,
+                    top + side - dot,
+                    dot,
+                    dot,
+                    dot * 0.5,
+                    rgba(52, 199, 89, 255),
+                    Some(rgba(19, 45, 27, 225)),
                 )?;
             }
             self.zones.push((

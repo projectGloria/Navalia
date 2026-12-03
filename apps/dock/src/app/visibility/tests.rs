@@ -70,6 +70,8 @@ impl Fixture {
             appbar: None,
             taskbar_worker: None,
             taskbar_retry: false,
+            consent_window: None,
+            native_tray_until: None,
             taskbar_attempts: 0,
             fullscreen: false,
             smart_hidden: false,

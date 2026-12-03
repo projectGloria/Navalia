@@ -250,6 +250,8 @@ pub fn run() -> Result<()> {
             appbar: AppBar::register(visual, APPBAR_CALLBACK),
             taskbar_worker: None,
             taskbar_retry: false,
+            consent_window: None,
+            native_tray_until: None,
             taskbar_attempts: 0,
             fullscreen: false,
             smart_hidden: false,
@@ -598,7 +600,10 @@ impl App {
     /// Explorer can block on taking over the taskbar, especially after it
     /// restarts. Coalesce notifications while the worker owns that request.
     pub(super) fn request_taskbar(&mut self, rebuild: bool) -> Result<()> {
-        if self.taskbar_worker.is_some() {
+        if self.native_tray_until.is_some()
+            || self.consent_window.is_some()
+            || self.taskbar_worker.is_some()
+        {
             self.taskbar_retry |= rebuild;
             return Ok(());
         }
@@ -626,6 +631,10 @@ impl App {
     pub(super) fn taskbar_taken(&mut self, rebuild: bool, hidden: bool) -> Result<()> {
         // The worker has finished its Explorer call and posted this reply.
         self.taskbar_worker = None;
+        if self.native_tray_until.is_some() || self.consent_window.is_some() {
+            self.taskbar_retry |= rebuild;
+            return Ok(());
+        }
         if std::mem::take(&mut self.taskbar_retry) {
             return self.request_taskbar(true);
         }

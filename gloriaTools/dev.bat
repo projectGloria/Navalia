@@ -18,5 +18,5 @@ $ErrorActionPreference = 'Stop'
 $RepoRoot = Split-Path -Parent $env:GLORIA_TOOL_DIR.TrimEnd('\', '/')
 Set-Location -LiteralPath $RepoRoot
 
-& cargo run --manifest-path Cargo.toml --bin navalia -- @args
+& cargo run --manifest-path Cargo.toml --bin Navalia -- @args
 exit $LASTEXITCODE

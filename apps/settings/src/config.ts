@@ -57,6 +57,7 @@ export interface Config {
   menuBarHiddenItems?: string[];
   /** Files, folders and apps on the menu bar shelf, in order. */
   menuBarShelf?: string[];
+  menuBarShelfEnabled?: boolean;
   showIndicators: boolean;
   showHoverLabels?: boolean;
   hoverLabelDelayMs?: number;

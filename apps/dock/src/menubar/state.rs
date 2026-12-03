@@ -9,7 +9,11 @@ impl MenuBar {
         let Some(host) = &self.tray_host else {
             return Ok(());
         };
-        let items: Vec<TrayIcon> = host.icons().into_iter().filter(TrayIcon::shown).collect();
+        let items: Vec<TrayIcon> = host
+            .icons()
+            .into_iter()
+            .filter(|icon| !icon.hidden && icon.callback != 0)
+            .collect();
         // Apps rewrite their tooltips often (a download's progress every
         // second); the bar does not show them, so update in place with no redraw.
         if self.tray_items.len() == items.len()
@@ -313,6 +317,30 @@ impl MenuBar {
             usage.refresh(active_providers, false);
         }
         let appearance = appearance::menu_bar();
+        let tray_order: HashMap<_, _> = self
+            .tray_order
+            .iter()
+            .enumerate()
+            .map(|(index, key)| (key.as_str(), index))
+            .collect();
+        let mut tray_items: Vec<_> = self
+            .tray_items
+            .iter()
+            .filter(|item| {
+                item.shown()
+                    && !self.is_hidden(&item.preference_key())
+                    && !shelf_claims(&self.shelf, item)
+            })
+            .cloned()
+            .collect();
+        if !tray_order.is_empty() {
+            tray_items.sort_by_cached_key(|icon| {
+                tray_order
+                    .get(icon.preference_key().as_str())
+                    .copied()
+                    .unwrap_or(usize::MAX)
+            });
+        }
         let look = Look {
             accessories: self
                 .accessories
@@ -347,14 +375,7 @@ impl MenuBar {
             panel: self.panel,
             usage_refreshing: self.usage.as_ref().is_some_and(UsageMonitor::is_refreshing),
             track,
-            tray_items: self
-                .tray_items
-                .iter()
-                .filter(|item| {
-                    !self.is_hidden(&item.preference_key()) && !shelf_claims(&self.shelf, item)
-                })
-                .cloned()
-                .collect(),
+            tray_items,
             hidden: self.hidden.clone(),
             shelf: self.shelf.clone(),
             shelf_tray: self

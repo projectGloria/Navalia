@@ -138,10 +138,14 @@ pub struct Config {
     /// name (`clock`, `battery`, `network`...) and other apps' tray icons as
     /// `tray:<program>:<id>`. Settings lists them to show them again.
     pub menu_bar_hidden_items: Vec<String>,
+    /// Preferred order of the tray icons, by stable preference key.
+    pub menu_bar_tray_order: Vec<String>,
     /// The shelf: files, folders, programs and shortcuts the user keeps in
     /// the menu bar right of the dock, in order, drawn as icons the size of
     /// the AI tools'. A program that also has a tray icon shows only here.
     pub menu_bar_shelf: Vec<String>,
+    /// Whether to display the shelf while retaining its saved items.
+    pub menu_bar_shelf_enabled: bool,
     /// Opt-in peripheral monitoring. Off means no accessory reader or queries.
     pub accessory_battery: bool,
     /// The dot under apps that have windows open.
@@ -520,7 +524,9 @@ impl Default for Config {
             menu_bar_notifications: false,
             menu_bar_system_monitor: false,
             menu_bar_hidden_items: Vec::new(),
+            menu_bar_tray_order: Vec::new(),
             menu_bar_shelf: Vec::new(),
+            menu_bar_shelf_enabled: true,
             menu_bar_clock_target: None,
             accessory_battery: false,
             show_indicators: true,

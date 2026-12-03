@@ -1,6 +1,198 @@
 use super::*;
 
 impl MenuBar {
+    pub fn press_tray(&mut self, gfx: &Gfx, x: f32, y: f32) -> bool {
+        self.ignore_tray_release = false;
+        let Some((_, _, Action::TrayItem(index))) = self.tray_drop_zone(x, y) else {
+            return false;
+        };
+        let Some(icon) = self
+            .look
+            .as_ref()
+            .and_then(|look| look.tray_items.get(*index))
+        else {
+            return false;
+        };
+        self.tray_press = Some((icon.key, x, y));
+        let scale = self.look.as_ref().map_or(1.0, |look| look.scale);
+        let side = (28.0 * scale).round().max(1.0) as i32;
+        let (screen_x, screen_y) = cursor_anchor();
+        let rect = RECT {
+            left: screen_x,
+            top: screen_y,
+            right: screen_x + side,
+            bottom: screen_y + side,
+        };
+        if let Some((window, target, root)) = crate::flight::create_overlay(gfx, rect) {
+            let preview = TrayDragPreview {
+                window,
+                _target: target,
+                side,
+            };
+            let draw = || -> Result<()> {
+                let c = &gfx.compositor;
+                let layers = root.Children()?;
+                let icon_side = side as f32;
+                draw::add_rounded_box(
+                    c,
+                    &layers,
+                    0.0,
+                    0.0,
+                    icon_side,
+                    icon_side,
+                    icon_side * 0.28,
+                    draw::rgba(38, 39, 44, 235),
+                    None,
+                )?;
+                if let Some(image) = &icon.image {
+                    let inset = (4.0 * scale).round();
+                    let inner = (icon_side - 2.0 * inset).max(1.0);
+                    let brush = gfx.icon_brush(image, inner as u32)?;
+                    draw::add_visual(c, &layers, &brush.cast()?, inset, inset, inner, inner)?;
+                }
+                Ok(())
+            };
+            if draw().is_ok() {
+                self.tray_drag_preview = Some(preview);
+            }
+        }
+        // SAFETY: The timer tracks release even if this non-activating bar loses mouse messages.
+        unsafe {
+            SetTimer(Some(self.hwnd), TRAY_DRAG_TIMER, 16, None);
+        }
+        true
+    }
+
+    fn place_tray_preview(&self) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos,
+        };
+        if let Some(preview) = &self.tray_drag_preview {
+            let (x, y) = cursor_anchor();
+            // SAFETY: The click-through preview is owned by this bar.
+            unsafe {
+                let _ = SetWindowPos(
+                    preview.window,
+                    Some(HWND_TOPMOST),
+                    x + 5,
+                    y - preview.side - 5,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+            }
+        }
+    }
+
+    pub fn poll_tray_drag(&mut self) -> Option<(f32, f32)> {
+        self.tray_press?;
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+        let (x, y) = cursor_anchor();
+        let x = (x - self.bounds.left) as f32;
+        let y = (y - (self.bounds.bottom - self.visual_height)) as f32;
+        // SAFETY: Read-only button state.
+        if unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) } < 0 {
+            self.move_tray_drag(x, y);
+            None
+        } else {
+            Some((x, y))
+        }
+    }
+
+    fn tray_drop_zone(&self, x: f32, y: f32) -> Option<&(f32, f32, Action)> {
+        let bar_y = (self.visual_height - (self.bounds.bottom - self.bounds.top)).max(0) as f32;
+        if y < bar_y || y >= self.visual_height as f32 {
+            return None;
+        }
+        self.zones
+            .iter()
+            .find(|(left, right, _)| x >= *left && x < *right)
+    }
+
+    pub fn move_tray_drag(&mut self, x: f32, y: f32) -> bool {
+        let Some((_, start_x, start_y)) = self.tray_press else {
+            return false;
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetSystemMetrics, IDC_SIZEALL, SM_CXDRAG, SM_CYDRAG,
+        };
+        // SAFETY: Reads Windows' drag thresholds and selects a shared system cursor.
+        unsafe {
+            self.tray_dragging |= (x - start_x).abs() >= GetSystemMetrics(SM_CXDRAG).max(1) as f32
+                || (y - start_y).abs() >= GetSystemMetrics(SM_CYDRAG).max(1) as f32;
+            if self.tray_dragging {
+                TRAY_DRAGGING.store(true, Ordering::Relaxed);
+                if let Ok(cursor) = LoadCursorW(None, IDC_SIZEALL) {
+                    SetCursor(Some(cursor));
+                }
+            }
+        }
+        if self.tray_dragging {
+            self.place_tray_preview();
+        }
+        true
+    }
+
+    pub fn release_tray(&mut self, point: (f32, f32), polled: bool) -> (bool, Option<TrayDrop>) {
+        let Some((key, _, _)) = self.tray_press else {
+            return (std::mem::take(&mut self.ignore_tray_release), None);
+        };
+        let (x, y) = point;
+        self.move_tray_drag(x, y);
+        self.tray_press = None;
+        let dragging = std::mem::take(&mut self.tray_dragging);
+        TRAY_DRAGGING.store(false, Ordering::Relaxed);
+        self.ignore_tray_release = polled && dragging;
+        self.tray_drag_preview = None;
+        // SAFETY: Stops this bar's timer and restores the shared cursor.
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TRAY_DRAG_TIMER);
+            if dragging && let Ok(cursor) = LoadCursorW(None, IDC_ARROW) {
+                SetCursor(Some(cursor));
+            }
+        }
+        let drop = dragging.then(|| {
+            let items = &self.look.as_ref()?.tray_items;
+            let from = items.iter().position(|icon| icon.key == key)?;
+            // Give the arrow first claim over the slop shared with nearby items.
+            let bar_y = (self.bounds.top - (self.bounds.bottom - self.visual_height)) as f32;
+            if !(bar_y - 14.0..self.visual_height as f32 + 8.0).contains(&y) {
+                return None;
+            }
+            if self.zones.iter().any(|(left, right, action)| {
+                *action == Action::HiddenIcons && x >= *left - 4.0 && x < *right + 4.0
+            }) {
+                return Some(TrayDrop::Overflow(items[from].preference_key()));
+            }
+            let tray_zones: Vec<(f32, f32)> = self
+                .zones
+                .iter()
+                .filter_map(|(left, right, action)| {
+                    matches!(action, Action::TrayItem(_)).then_some((*left, *right))
+                })
+                .collect();
+            let (first_left, last_right) = (tray_zones.first()?.0, tray_zones.last()?.1);
+            if x < first_left - 12.0 || x > last_right + 12.0 {
+                return None;
+            }
+            let raw_slot = tray_zones
+                .iter()
+                .take_while(|(left, right)| x >= (left + right) * 0.5)
+                .count();
+            let insert = raw_slot
+                .saturating_sub(usize::from(from < raw_slot))
+                .min(items.len().saturating_sub(1));
+            if insert == from {
+                return None;
+            }
+            let mut order: Vec<_> = items.iter().map(TrayIcon::preference_key).collect();
+            let key = order.remove(from);
+            order.insert(insert, key);
+            Some(TrayDrop::Reorder(order))
+        });
+        (dragging, drop.flatten())
+    }
+
     /// A right click on an icon: closes the island and returns the icon's
     /// menu, which the caller shows outside the app borrow.
     pub fn right_click(&mut self, gfx: &Gfx, x: f32, y: f32) -> Result<Option<ItemMenu>> {
@@ -12,7 +204,7 @@ impl MenuBar {
     }
 
     pub fn hover(&mut self, gfx: &Gfx, inside: bool) -> Result<()> {
-        if self.volume_drag.is_some() && !inside {
+        if (self.volume_drag.is_some() || self.tray_press.is_some()) && !inside {
             return Ok(());
         }
         if !inside && !self.auto_hide && self.panel == Some(Island::Volume) {
@@ -419,7 +611,29 @@ impl MenuBar {
             Some(Action::Bluetooth) => Some(Outside::MenuBar(MenuBarLaunch::Bluetooth)),
             Some(Action::SystemMonitor) => Some(Outside::Open("taskmgr.exe".into())),
             Some(Action::HiddenIcons) => {
-                Some(Outside::MenuBar(MenuBarLaunch::HiddenIcons { anchor }))
+                let shown = self.zones.iter().filter_map(|(_, _, action)| match action {
+                    Action::TrayItem(index) => self.look.as_ref()?.tray_items.get(*index),
+                    Action::ShelfItem(index) => {
+                        self.look.as_ref()?.shelf_tray.get(*index)?.as_ref()
+                    }
+                    _ => None,
+                });
+                let shown: std::collections::HashSet<_> = shown.map(|icon| icon.key).collect();
+                let icons = self
+                    .tray_items
+                    .iter()
+                    .filter(|icon| !shown.contains(&icon.key))
+                    .cloned()
+                    .collect();
+                Some(Outside::TrayOverflow {
+                    gfx: gfx.clone(),
+                    icons,
+                    anchor: POINT {
+                        x: anchor.0,
+                        y: anchor.1 - 6,
+                    },
+                    dark: !crate::appearance::menu_bar_light(),
+                })
             }
             // Windows' own pages list which apps use each device.
             Some(Action::Microphone) => {

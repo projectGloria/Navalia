@@ -22,14 +22,14 @@ $gloriaRaw = Get-Content -Raw -LiteralPath 'gloria.toml' -Encoding UTF8
 if ($gloriaRaw -notmatch '(?m)^version\s*=\s*"([^"]+)"') { throw 'Could not parse version from gloria.toml' }
 $version = $Matches[1]
 $appName = if ($gloriaRaw -match '(?m)^name\s*=\s*"([^"]+)"') { $Matches[1] } else { 'Navalia' }
-$mainExe = if ($gloriaRaw -match '(?m)^main_exe\s*=\s*"([^"]+)"') { $Matches[1] } else { 'navalia.exe' }
+$mainExe = if ($gloriaRaw -match '(?m)^main_exe\s*=\s*"([^"]+)"') { $Matches[1] } else { 'Navalia.exe' }
 
 Write-Host "[pack] Validating gloria.toml (v$version)..." -ForegroundColor Cyan
 & npx --yes gloria-setup@latest --check --manifest gloria.toml --version $version
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host '[pack] Building release binary...' -ForegroundColor Cyan
-& cargo build --release --bin navalia
+& cargo build --release --bin Navalia
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $binPath = Join-Path $RepoRoot "target\release\$mainExe"

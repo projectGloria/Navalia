@@ -20,7 +20,7 @@ use super::{
     CMD_RUN_AS_ADMIN, CMD_SETTINGS, CMD_SHOW_DESKTOP, CMD_TASK_MANAGER, CMD_TASKBAR_SETTINGS,
     CMD_TOGGLE_HIDING, CMD_TOGGLE_PIN, CMD_UNGROUP, CMD_WINDOW, MAIN_WINDOW, MENU_TITLE_CHARS,
     MENU_WINDOWS, MenuRequest, MenuTarget, Outside, Role, Stage,
-    events::menu_bar_refresh,
+    events::{menu_bar_refresh, reveal_native_tray},
     lifecycle::{main_window, request_quit},
     preferences::{
         explorer_id, fixed_item_preference, forget_shortcuts_folder, hide_fixed_item, save_settings,
@@ -74,7 +74,6 @@ pub(super) fn run_outside(outside: Outside) {
             super::MenuBarLaunch::Search => launcher::open_search(),
             super::MenuBarLaunch::TaskView => launcher::open_task_view(),
             super::MenuBarLaunch::Bluetooth => launcher::open_bluetooth(),
-            super::MenuBarLaunch::HiddenIcons { anchor } => launcher::toggle_hidden_icons(anchor),
         },
         Outside::OpenStart => launcher::open_start_menu(),
         Outside::Activate(windows) => launcher::activate(&windows),
@@ -135,6 +134,70 @@ pub(super) fn run_outside(outside: Outside) {
                 }),
                 _ => navalia_shell::log::line("navalia-settings.exe not found next to the dock"),
             }
+        }
+        Outside::TrayOverflow {
+            gfx,
+            icons,
+            anchor,
+            dark,
+        } => {
+            let open_windows_tray = || launcher::toggle_hidden_icons((anchor.x, anchor.y + 6));
+            if icons.is_empty() {
+                open_windows_tray();
+                return;
+            }
+            const WINDOWS_TRAY: u32 = u32::MAX;
+            const WINDOWS_TASKBAR: u32 = u32::MAX - 1;
+            let mut items: Vec<_> = icons
+                .iter()
+                .enumerate()
+                .map(|(index, icon)| {
+                    MenuItem::action(index as u32 + 1, icon.display_name().replace('&', "&&"))
+                })
+                .collect();
+            items.push(MenuItem::Separator);
+            items.push(MenuItem::action(WINDOWS_TRAY, text().windows_tray));
+            items.push(MenuItem::action(
+                WINDOWS_TASKBAR,
+                text().show_windows_taskbar,
+            ));
+            with_app("open tray overflow", |app| {
+                app.menu_open = true;
+                Ok(())
+            });
+            let chosen = menu::show(
+                &gfx,
+                main_window(),
+                &items,
+                anchor,
+                dark,
+                menu::Placement::Above,
+            );
+            with_app("close tray overflow", App::after_menu);
+            if chosen == Some(WINDOWS_TASKBAR) {
+                reveal_native_tray();
+                return;
+            }
+            if chosen == Some(WINDOWS_TRAY) {
+                open_windows_tray();
+                return;
+            }
+            if let Some(icon) =
+                chosen.and_then(|command| icons.get(command.saturating_sub(1) as usize))
+            {
+                let mut point = anchor;
+                // SAFETY: The output points to a writable POINT.
+                let _ =
+                    unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point) };
+                if !navalia_shell::tray::click(
+                    icon,
+                    navalia_shell::tray::TrayClick::Right,
+                    (point.x, point.y),
+                ) {
+                    open_windows_tray();
+                }
+            }
+            menu_bar_refresh();
         }
         Outside::InputMenu { gfx, anchor, dark } => {
             use navalia_shell::keyboard;
@@ -203,10 +266,20 @@ pub(super) fn run_outside(outside: Outside) {
             const APP_MENU: u32 = 1;
             const HIDE: u32 = 2;
             const SETTINGS: u32 = 3;
+            const VOLUME_MIXER: u32 = 4;
+            const WINDOWS_TRAY: u32 = 5;
+            const WINDOWS_TASKBAR: u32 = 6;
             let t = strings::text();
             let mut items = Vec::new();
             if menu.tray.is_some() {
                 items.push(MenuItem::action(APP_MENU, t.app_menu));
+            }
+            if menu.key == "volume" {
+                items.push(MenuItem::action(VOLUME_MIXER, t.volume_mixer));
+            }
+            if menu.key == crate::menubar::HIDDEN_ICONS_KEY {
+                items.push(MenuItem::action(WINDOWS_TRAY, t.windows_tray));
+                items.push(MenuItem::action(WINDOWS_TASKBAR, t.show_windows_taskbar));
             }
             let shelf_item = menu
                 .key
@@ -237,6 +310,11 @@ pub(super) fn run_outside(outside: Outside) {
             );
             with_app("close menu bar icon menu", App::after_menu);
             match chosen {
+                Some(VOLUME_MIXER) => launcher::open_volume_mixer(menu.anchor.y),
+                Some(WINDOWS_TASKBAR) => reveal_native_tray(),
+                Some(WINDOWS_TRAY) => {
+                    launcher::toggle_hidden_icons((menu.anchor.x, menu.anchor.y + 6))
+                }
                 Some(APP_MENU) => {
                     open_app_menu();
                 }

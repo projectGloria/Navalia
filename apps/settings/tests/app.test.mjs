@@ -140,7 +140,7 @@ test("each section renders only its own controls, in every language and visibili
       assert.doesNotMatch(html, /section\s*===|\)\s*:\s*section/);
       for (const [other, key] of Object.entries(markers)) {
         const escaped = renderToStaticMarkup(React.createElement("span", null, texts[language][key])).slice(6, -7);
-        assert.equal(html.includes(escaped), other === section, `${language}/${section}: ${other}`);
+        assert.equal(html.includes(escaped), other === section || (other === "ai" && section === "menubar" && menuBar), `${language}/${section}: ${other}`);
       }
       assert.equal(body.key, section, "navigation resets the scroll container");
     }
@@ -235,13 +235,31 @@ test("retired Windows status-item overrides expose no controls and create no sav
       assert.deepEqual(controls.map((node) => node.props.label), [texts[language].menuBarShow,
         texts[language].menuBarMusic,
         texts[language].accessoryBattery, texts[language].menuBarSystemMonitor,
-        texts[language].menuBarNotifications]);
+        texts[language].menuBarNotifications, texts[language].aiToolsShow, texts[language].shelf]);
       view.fire(60);
       await settle();
       assert.deepEqual(view.calls, []);
       assert.equal(await view.close(), false);
     } finally { unmount(); }
   }
+});
+
+test("the shelf and AI widgets can be hidden independently", async () => {
+  const view = fixture("menubar", { menuBarShelf: ["C:\\Apps\\Calendar.lnk"] });
+  const unmount = await view.mount();
+  try {
+    assert.match(renderToStaticMarkup(view.body()), /Calendar/);
+    view.change(texts.en.shelf, false);
+    view.fire(60);
+    await settle();
+    assert.deepEqual(view.calls, [{ menuBarShelfEnabled: false }]);
+    view.change(texts.en.aiToolsShow, false);
+    view.fire(60);
+    await settle();
+    assert.deepEqual(view.calls, [{ menuBarShelfEnabled: false }, { aiUsage: false }]);
+    view.change(texts.en.shelf, true);
+    assert.match(renderToStaticMarkup(view.body()), /Calendar/);
+  } finally { unmount(); }
 });
 
 test("the notifications button is opt-in and the clock target can be chosen and reset", async () => {

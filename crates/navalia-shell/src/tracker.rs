@@ -461,7 +461,61 @@ impl WatchedProcess {
     }
 }
 
-/// The executable a process runs, if it can be queried.
+/// Looks up a process executable name using a Toolhelp32 snapshot, which works
+/// even for protected/SYSTEM elevation prompts where `OpenProcess` is denied.
+fn snapshot_process_name(pid: u32) -> Option<String> {
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: The snapshot handle is closed before returning.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let mut entry = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
+        while more && entry.th32ProcessID != pid {
+            more = Process32NextW(snapshot, &mut entry).is_ok();
+        }
+        let _ = CloseHandle(snapshot);
+        more.then(|| {
+            String::from_utf16_lossy(&entry.szExeFile)
+                .trim_end_matches('\0')
+                .to_owned()
+        })
+    }
+}
+
+fn is_elevation_prompt_process(name: &str) -> bool {
+    name.eq_ignore_ascii_case("consent.exe") || name.eq_ignore_ascii_case("credentialuibroker.exe")
+}
+
+fn system_prompt_app_id(pid: u32) -> Option<String> {
+    let name = snapshot_process_name(pid)?;
+    if !is_elevation_prompt_process(&name) {
+        return None;
+    }
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+    Some(normalize_id(&format!(r"{root}\System32\{name}")))
+}
+
+/// Returns the owner PID of a Windows elevation/consent prompt window. The
+/// snapshot can identify an elevated owner even when its process handle is inaccessible.
+pub fn consent_window_pid(window: HWND) -> Option<u32> {
+    let mut pid = 0;
+    // SAFETY: The window lookup writes to a valid PID.
+    unsafe {
+        GetWindowThreadProcessId(window, Some(&mut pid));
+    }
+    let name = snapshot_process_name(pid)?;
+    is_elevation_prompt_process(&name).then_some(pid)
+}
+
 fn process_image(pid: u32) -> Option<String> {
     // SAFETY: The handle is closed before returning.
     unsafe {
@@ -1063,7 +1117,9 @@ fn hosted_uwp_app_id(frame: HWND) -> Option<String> {
 fn process_app_id(pid: u32, hwnd: Option<HWND>) -> Option<String> {
     // SAFETY: The process handle is closed before leaving the block.
     unsafe {
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return system_prompt_app_id(pid);
+        };
 
         let id = if let Some(aumid) = crate::paths::query_process_aumid(process) {
             Some(format!("{APPS_FOLDER}{aumid}"))

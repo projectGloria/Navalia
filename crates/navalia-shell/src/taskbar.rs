@@ -17,8 +17,9 @@ use windows::{
             Shell::{ABM_GETSTATE, ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA, SHAppBarMessage},
             WindowsAndMessaging::{
                 FindWindowExW, GWL_EXSTYLE, GetClassNameW, GetLayeredWindowAttributes, GetPropW,
-                GetWindowLongPtrW, LWA_ALPHA, SetLayeredWindowAttributes, SetWindowLongPtrW,
-                WS_EX_LAYERED, WS_EX_TRANSPARENT,
+                GetWindowLongPtrW, HWND_TOPMOST, LWA_ALPHA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+                SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, WS_EX_LAYERED,
+                WS_EX_TRANSPARENT,
             },
         },
     },
@@ -39,6 +40,37 @@ fn state_file() -> PathBuf {
 /// the taskbar.
 pub fn take_over() -> bool {
     take_over_taskbars(&taskbars(), &state_file())
+}
+
+/// Makes the native taskbar available temporarily and keeps its recovery state.
+pub fn show_temporarily() {
+    let Ok(saved) = fs::read_to_string(state_file()) else {
+        return;
+    };
+    let Some(saved) = parse_state(&saved) else {
+        return;
+    };
+    for hwnd in taskbars() {
+        let original = saved
+            .original_styles
+            .iter()
+            .find(|(window, _)| *window == hwnd.0 as isize)
+            .map_or(0, |(_, bits)| *bits);
+        set_ghost_preserving(hwnd, false, original);
+        // SAFETY: Change only the z-order of the native taskbar without taking focus.
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+    set_autohide(false);
 }
 
 /// Whether Explorer has restored the visibility of a taskbar window.

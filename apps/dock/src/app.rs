@@ -63,7 +63,8 @@ use windows::{
             DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE,
         },
         UI::WindowsAndMessaging::{
-            HWND_TOPMOST, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos, WM_APP,
+            HWND_TOPMOST, SET_WINDOW_POS_FLAGS, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOZORDER,
+            SWP_SHOWWINDOW, SetWindowPos, WM_APP,
         },
     },
     core::PCWSTR,
@@ -91,9 +92,9 @@ pub use events::{
     menu_bar_accessories_changed, menu_bar_accessories_reset, menu_bar_audio_changed,
     menu_bar_bluetooth_changed, menu_bar_check_pointer, menu_bar_clicked, menu_bar_dismiss_island,
     menu_bar_finish_hide, menu_bar_media_changed, menu_bar_monitor_tick, menu_bar_pointer_moved,
-    menu_bar_progress_tick, menu_bar_registry_changed, menu_bar_right_clicked, menu_bar_scrolled,
-    menu_bar_tick, menu_bar_tray_changed, menu_bar_volume_flush, menu_bar_volume_press,
-    menu_bar_volume_release,
+    menu_bar_pressed, menu_bar_progress_tick, menu_bar_registry_changed, menu_bar_right_clicked,
+    menu_bar_scrolled, menu_bar_tick, menu_bar_tray_changed, menu_bar_tray_release,
+    menu_bar_tray_tick, menu_bar_volume_flush, menu_bar_volume_release,
 };
 pub(crate) use input::primary_button_down;
 pub use lifecycle::{request_quit, run};
@@ -394,7 +395,6 @@ pub(crate) enum MenuBarLaunch {
     Search,
     TaskView,
     Bluetooth,
-    HiddenIcons { anchor: (i32, i32) },
 }
 
 pub(crate) enum Outside {
@@ -419,6 +419,12 @@ pub(crate) enum Outside {
         folder: String,
         anchor: POINT,
         placement: menu::Placement,
+        dark: bool,
+    },
+    TrayOverflow {
+        gfx: Gfx,
+        icons: Vec<navalia_shell::tray::TrayIcon>,
+        anchor: POINT,
         dark: bool,
     },
     InputMenu {
@@ -675,6 +681,8 @@ pub(crate) struct App {
     appbar: Option<AppBar>,
     taskbar_worker: Option<thread::JoinHandle<()>>,
     taskbar_retry: bool,
+    consent_window: Option<(isize, u32)>,
+    native_tray_until: Option<Instant>,
     taskbar_attempts: u8,
     fullscreen: bool,
     smart_hidden: bool,
@@ -802,22 +810,28 @@ fn shorten(text: &str, max: usize) -> String {
     }
 }
 
-fn place(hwnd: HWND, zone: &RECT, visible: bool) -> Result<()> {
+fn place(hwnd: HWND, zone: &RECT, visible: bool, raise: bool) -> Result<()> {
     let show = if visible {
         SWP_SHOWWINDOW
     } else {
         SWP_HIDEWINDOW
     };
+    let z = if raise { Some(HWND_TOPMOST) } else { None };
+    let z_flag = if raise {
+        SET_WINDOW_POS_FLAGS(0)
+    } else {
+        SWP_NOZORDER
+    };
     // SAFETY: `hwnd` is one of our live windows.
     unsafe {
         SetWindowPos(
             hwnd,
-            Some(HWND_TOPMOST),
+            z,
             zone.left,
             zone.top,
             zone.right - zone.left,
             zone.bottom - zone.top,
-            SWP_NOACTIVATE | show,
+            SWP_NOACTIVATE | z_flag | show,
         )?;
     }
     Ok(())

@@ -550,7 +550,8 @@ impl App {
             return Ok(());
         };
         let visible = !self.fullscreen;
-        place(self.visual, &stage.window_zone, visible)?;
+        let raise = self.native_tray_until.is_none() && self.consent_window.is_none();
+        place(self.visual, &stage.window_zone, visible, raise)?;
         // Preserve the expanded input area if the cursor is already over the
         // dock (for example, after launching an app with a dock click).
         let input_zone = if self.hovering || self.drag.is_some() {
@@ -560,7 +561,7 @@ impl App {
         } else {
             &stage.rest_zone
         };
-        place(self.input, input_zone, visible)
+        place(self.input, input_zone, visible, raise)
     }
 
     /// Lifts the dock and menu bar back above Explorer's auto-hidden taskbar,
@@ -568,6 +569,9 @@ impl App {
     /// (quick settings, the clock, hidden icons) is open. Ghosted, it still
     /// covers what is under it, so the icons seemed to vanish for a while.
     pub(super) fn raise_above_taskbar(&mut self) -> Result<()> {
+        if self.native_tray_until.is_some() || self.consent_window.is_some() {
+            return Ok(());
+        }
         if !self.fullscreen && self.stage.is_some() {
             for hwnd in [self.visual, self.input] {
                 // SAFETY: Our own live windows; only their z-order changes.

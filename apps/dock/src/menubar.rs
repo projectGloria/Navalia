@@ -101,6 +101,8 @@ const AUDIO_CHANGED: u32 = WM_APP + 32;
 const AUDIO_TICK: u32 = WM_APP + 33;
 const BLUETOOTH_CHANGED: u32 = WM_APP + 34;
 const TRAY_ICONS_CHANGED: u32 = WM_APP + 35;
+pub(crate) const HIDDEN_ICONS_KEY: &str = "hidden_icons";
+const TRAY_DRAG_TIMER: usize = 8;
 const VOLUME_TIMER: usize = 4;
 const PROGRESS_TIMER: usize = 5;
 /// The system monitor's samples (issue #64): every 2 s while it shows, and
@@ -170,6 +172,7 @@ const SPI_SETWORKAREA: usize = 0x002F;
 /// A `TICK` is already posted.
 static TICK_PENDING: AtomicBool = AtomicBool::new(false);
 static AUDIO_TICK_PENDING: AtomicBool = AtomicBool::new(false);
+static TRAY_DRAGGING: AtomicBool = AtomicBool::new(false);
 static TRIGGERS_LEFT: AtomicI32 = AtomicI32::new(0);
 static TRIGGERS_RIGHT: AtomicI32 = AtomicI32::new(0);
 static PANEL_LEFT: AtomicI32 = AtomicI32::new(0);
@@ -242,7 +245,7 @@ impl Action {
             Self::Sound => "volume",
             Self::Search => "search",
             Self::TaskView => "task_view",
-            Self::HiddenIcons => "hidden_icons",
+            Self::HiddenIcons => HIDDEN_ICONS_KEY,
             Self::InputLanguage => "input_language",
             Self::Microphone => "microphone",
             Self::Camera => "camera",
@@ -305,6 +308,26 @@ impl Default for MenuBarWidgets {
             system_monitor: false,
         }
     }
+}
+
+struct TrayDragPreview {
+    window: HWND,
+    _target: DesktopWindowTarget,
+    side: i32,
+}
+
+impl Drop for TrayDragPreview {
+    fn drop(&mut self) {
+        // SAFETY: The preview owns this window on the UI thread.
+        unsafe {
+            let _ = DestroyWindow(self.window);
+        }
+    }
+}
+
+pub(crate) enum TrayDrop {
+    Reorder(Vec<String>),
+    Overflow(String),
 }
 
 /// One thing on the user's shelf (`Config::menu_bar_shelf`).
@@ -751,6 +774,11 @@ pub struct MenuBar {
     /// Other apps' notification-area icons, received while the bar lives.
     tray_host: Option<TrayHost>,
     tray_items: Vec<TrayIcon>,
+    tray_order: Vec<String>,
+    tray_press: Option<(IconKey, f32, f32)>,
+    tray_dragging: bool,
+    tray_drag_preview: Option<TrayDragPreview>,
+    ignore_tray_release: bool,
     /// Drawn pictures by icon id, with the picture's serial.
     tray_icons: HashMap<String, (u64, Option<CompositionSurfaceBrush>)>,
     /// The last tray click, to tell a double click.
@@ -840,12 +868,14 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
         }
         WM_LBUTTONDOWN => {
             launcher::note_menu_bar_press();
-            app::menu_bar_volume_press((l.0 & 0xFFFF) as i16 as f32, (l.0 >> 16) as i16 as f32);
+            app::menu_bar_pressed((l.0 & 0xFFFF) as i16 as f32, (l.0 >> 16) as i16 as f32);
         }
         WM_LBUTTONUP => {
             let x = (l.0 & 0xFFFF) as i16;
             let y = (l.0 >> 16) as i16;
-            if !app::menu_bar_volume_release(Some(f32::from(y))) {
+            if !app::menu_bar_tray_release((f32::from(x), f32::from(y)), false)
+                && !app::menu_bar_volume_release(Some(f32::from(y)))
+            {
                 app::menu_bar_clicked(f32::from(x), f32::from(y));
             }
         }
@@ -875,6 +905,7 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             return unsafe { DefWindowProcW(hwnd, msg, w, l) };
         }
         WM_TIMER if w.0 == POINTER_TIMER => app::menu_bar_check_pointer(),
+        WM_TIMER if w.0 == TRAY_DRAG_TIMER => app::menu_bar_tray_tick(),
         WM_TIMER if w.0 == VOLUME_TIMER => app::menu_bar_volume_flush(),
         WM_TIMER if w.0 == PROGRESS_TIMER => app::menu_bar_progress_tick(),
         WM_TIMER if w.0 == MONITOR_TIMER => app::menu_bar_monitor_tick(),
@@ -910,9 +941,15 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             app::menu_bar_audio_changed();
         }
         WM_SETCURSOR => {
-            // SAFETY: Keep the standard arrow throughout the bar and popups.
-            if let Ok(arrow) = unsafe { LoadCursorW(None, IDC_ARROW) } {
-                unsafe { SetCursor(Some(arrow)) };
+            use windows::Win32::UI::WindowsAndMessaging::IDC_SIZEALL;
+            let cursor_id = if TRAY_DRAGGING.load(Ordering::Relaxed) {
+                IDC_SIZEALL
+            } else {
+                IDC_ARROW
+            };
+            // SAFETY: Keep the drag cursor during tray reorder and the standard arrow otherwise.
+            if let Ok(cursor) = unsafe { LoadCursorW(None, cursor_id) } {
+                unsafe { SetCursor(Some(cursor)) };
                 return LRESULT(1);
             }
             return unsafe { DefWindowProcW(hwnd, msg, w, l) };
@@ -1157,6 +1194,11 @@ impl MenuBar {
             tray_items: Vec::new(),
             tray_icons: HashMap::new(),
             tray_last_click: None,
+            tray_order: Vec::new(),
+            tray_press: None,
+            tray_dragging: false,
+            tray_drag_preview: None,
+            ignore_tray_release: false,
             hidden: Vec::new(),
             shelf: Vec::new(),
             shelf_brushes: HashMap::new(),
@@ -1329,6 +1371,14 @@ impl MenuBar {
         }
         self.hidden = hidden.to_vec();
         self.sync_monitor(self.shown());
+        self.refresh(gfx)
+    }
+
+    pub fn set_tray_order(&mut self, gfx: &Gfx, order: &[String]) -> Result<()> {
+        if self.tray_order == order {
+            return Ok(());
+        }
+        self.tray_order = order.to_vec();
         self.refresh(gfx)
     }
 
