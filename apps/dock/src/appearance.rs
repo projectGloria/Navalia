@@ -7,10 +7,16 @@
 //! draws reads `current()` when it builds, and a change rebuilds through the
 //! same keys a Windows theme change does.
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{
+    Mutex,
+    atomic::{AtomicU8, Ordering},
+};
 
-use navalia_config::Appearance;
+use navalia_config::{Appearance, Config, DockPosition, TaskbarStyle};
 use navalia_shell::system::{transparency_enabled, uses_light_theme};
+use windows::UI::Color;
+
+use crate::scene::{is_light_rgb, resolve_taskbar_colors};
 
 /// What the glass is made of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,6 +51,8 @@ pub struct Look {
 static CHOICE: AtomicU8 = AtomicU8::new(Appearance::Auto as u8);
 /// The menu bar's own theme, or `SAME` for the dock's.
 static MENU_BAR_CHOICE: AtomicU8 = AtomicU8::new(SAME);
+/// The visible taskbar's background, or `None` when there is none to match.
+static TASKBAR: Mutex<Option<Taskbar>> = Mutex::new(None);
 /// Stored for "the menu bar takes the dock's theme": no theme has this value.
 const SAME: u8 = u8::MAX;
 
@@ -55,6 +63,52 @@ pub fn set(choice: Appearance) {
 /// The menu bar's own theme; `None` gives it the dock's.
 pub fn set_menu_bar(choice: Option<Appearance>) {
     MENU_BAR_CHOICE.store(encode_menu_bar(choice), Ordering::Relaxed);
+}
+
+/// The background of the full-width taskbar, which its menus and panels share.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Taskbar {
+    style: TaskbarStyle,
+    color: Option<(u8, u8, u8)>,
+}
+
+impl Taskbar {
+    /// The bar is drawn only under a bottom dock that stays on screen.
+    fn of(config: &Config) -> Option<Self> {
+        (!config.hides_automatically()
+            && config.dock_position == DockPosition::Bottom
+            && config.taskbar_style != TaskbarStyle::Clear)
+            .then(|| Self {
+                style: config.taskbar_style,
+                color: config.taskbar_rgb(),
+            })
+    }
+
+    /// A color of one's own decides whether its content is dark or light.
+    fn light(self, theme: bool) -> bool {
+        self.color.map_or(theme, is_light_rgb)
+    }
+}
+
+fn taskbar() -> Option<Taskbar> {
+    *TASKBAR
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Takes over the taskbar's background for the menus and panels.
+pub fn set_taskbar(config: &Config) {
+    *TASKBAR
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Taskbar::of(config);
+}
+
+/// What menus and panels are filled with to match the taskbar; `None` when
+/// there is no taskbar background and they keep their own.
+#[must_use]
+pub fn taskbar_fill(light: bool, glass: bool) -> Option<Color> {
+    let bar = taskbar()?;
+    resolve_taskbar_colors(bar.style, bar.color, light, glass).map(|(fill, _)| fill)
 }
 
 fn encode_menu_bar(choice: Option<Appearance>) -> u8 {
@@ -123,13 +177,15 @@ pub fn menu_bar() -> Look {
 /// Whether the dock's menus and labels are drawn light, with dark content.
 #[must_use]
 pub fn light() -> bool {
-    current().light
+    let theme = current().light;
+    taskbar().map_or(theme, |bar| bar.light(theme))
 }
 
 /// Whether menus opened from the menu bar are drawn light.
 #[must_use]
 pub fn menu_bar_light() -> bool {
-    menu_bar().light
+    let theme = menu_bar().light;
+    taskbar().map_or(theme, |bar| bar.light(theme))
 }
 
 #[cfg(test)]
@@ -175,6 +231,45 @@ mod tests {
                     }
                 );
             }
+        }
+    }
+
+    #[test]
+    fn only_a_visible_colored_taskbar_lends_its_background() {
+        let config = Config {
+            auto_hide: false,
+            smart_hide: false,
+            dock_position: DockPosition::Bottom,
+            taskbar_style: TaskbarStyle::Opaque,
+            taskbar_color: Some("#000000".to_owned()),
+            ..Config::default()
+        };
+        let Some(bar) = Taskbar::of(&config) else {
+            panic!("a visible opaque taskbar has a background");
+        };
+        assert_eq!(bar.color, Some((0, 0, 0)));
+        // Black keeps light text even under a light theme, and the reverse.
+        assert!(!bar.light(true));
+        let white = Taskbar {
+            color: Some((255, 255, 255)),
+            ..bar
+        };
+        assert!(white.light(false));
+        for hidden in [
+            Config {
+                auto_hide: true,
+                ..config.clone()
+            },
+            Config {
+                dock_position: DockPosition::Left,
+                ..config.clone()
+            },
+            Config {
+                taskbar_style: TaskbarStyle::Clear,
+                ..config.clone()
+            },
+        ] {
+            assert_eq!(Taskbar::of(&hidden), None);
         }
     }
 

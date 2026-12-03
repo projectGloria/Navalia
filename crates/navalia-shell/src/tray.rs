@@ -102,11 +102,20 @@ const HOST_TICK_MS: u32 = 5_000;
 /// How long Explorer may take to answer a forwarded message.
 const FORWARD_TIMEOUT_MS: u32 = 1_000;
 
+/// Ends the `TrayIcon::preference_key` of an icon only Explorer knows.
+pub const EXPLORERS_SUFFIX: &str = ":explorer";
+
 /// Who an icon is: apps name it by a GUID, or by their window and a number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum IconKey {
     Guid(u128),
-    Window { hwnd: isize, uid: u32 },
+    Window {
+        hwnd: isize,
+        uid: u32,
+    },
+    /// Only Explorer knows it (`overflow::OverflowIcon::for_bar`): a hash of
+    /// its program.
+    Explorers(u64),
 }
 
 #[derive(Clone, Debug)]
@@ -167,6 +176,7 @@ impl TrayIcon {
         match self.key {
             IconKey::Guid(guid) => format!("{guid:032x}"),
             IconKey::Window { hwnd, uid } => format!("{hwnd:x}:{uid}"),
+            IconKey::Explorers(program) => format!("explorer:{program:x}"),
         }
     }
 
@@ -182,6 +192,7 @@ impl TrayIcon {
         match self.key {
             IconKey::Guid(guid) => format!("tray:{program}:{guid:032x}"),
             IconKey::Window { uid, .. } => format!("tray:{program}:{uid}"),
+            IconKey::Explorers(_) => format!("tray:{program}{EXPLORERS_SUFFIX}"),
         }
     }
 
@@ -633,6 +644,11 @@ impl TrayHost {
         let version = self.shared.version.load(Ordering::Acquire);
         self.shared.posted.store(false, Ordering::Release);
         self.shared.seen.store(version, Ordering::Release);
+        self.peek()
+    }
+
+    /// The icons now, leaving change notifications as they are.
+    pub fn peek(&self) -> Vec<TrayIcon> {
         self.shared
             .icons
             .lock()

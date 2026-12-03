@@ -205,6 +205,18 @@ impl Theme {
         }
     }
 
+    /// For a panel the dock opens: the taskbar's background, when it has one.
+    pub(crate) fn for_dock_panel(look: Look) -> Self {
+        let light = crate::appearance::light();
+        match crate::appearance::taskbar_fill(light, look.glass) {
+            Some(panel_tint) => Self {
+                panel_tint,
+                ..Self::new(Look { light, ..look })
+            },
+            None => Self::new(look),
+        }
+    }
+
     /// A fixed-size panel using the dock's backdrop, tint, sheen and rim.
     pub fn panel(
         &self,
@@ -456,6 +468,16 @@ pub struct SceneInput<'a> {
 pub const BADGE_SIZE: f32 = 0.42;
 pub const BADGE_INSIDE: f32 = 0.85;
 
+/// What asks to be noticed on an icon: the attention dot and the number of
+/// windows.
+const fn attention_color(light: bool) -> Color {
+    if light {
+        rgba(255, 59, 48, 255)
+    } else {
+        rgba(255, 69, 58, 255)
+    }
+}
+
 /// A native attention request, deliberately without a fabricated unread count.
 /// Its vector is allocated on first use and only transformed during animation.
 pub(crate) struct AttentionBadge {
@@ -471,11 +493,7 @@ impl AttentionBadge {
         circle.SetCenter(v2(0.5, 0.5))?;
         circle.SetRadius(v2(0.43, 0.43))?;
         let shape = c.CreateSpriteShapeWithGeometry(&circle)?;
-        shape.SetFillBrush(&c.CreateColorBrushWithColor(if theme.light {
-            rgba(255, 59, 48, 255)
-        } else {
-            rgba(255, 69, 58, 255)
-        })?)?;
+        shape.SetFillBrush(&c.CreateColorBrushWithColor(attention_color(theme.light))?)?;
         shape.SetStrokeBrush(&c.CreateColorBrushWithColor(if theme.light {
             rgba(255, 255, 255, 245)
         } else {
@@ -957,12 +975,21 @@ impl Scene {
                 (ItemKind::Icon, None) => {}
             }
             if item.window_count > 1 {
-                let count = gfx.count_brush(item.window_count, scale)?;
+                let count =
+                    gfx.count_brush(item.window_count, scale, attention_color(theme.light))?;
                 let badge = c.CreateSpriteVisual()?;
                 badge.SetBrush(&count.brush)?;
                 badge.SetSize(v2(count.width, count.height))?;
                 badge.SetRelativeOffsetAdjustment(v3(0.0, 1.0))?;
-                badge.SetOffset(v3(0.0, -count.height))?;
+                // Past the icon's corner: the text's own margins would keep the
+                // digits well inside it.
+                badge.SetOffset(v3(-5.0 * scale, 7.0 * scale - count.height))?;
+                let shadow = c.CreateDropShadow()?;
+                shadow.SetMask(&count.brush)?;
+                shadow.SetBlurRadius(5.0 * scale)?;
+                shadow.SetOffset(v3(0.0, scale))?;
+                shadow.SetColor(rgba(0, 0, 0, 255))?;
+                badge.SetShadow(&shadow)?;
                 visual.Children()?.InsertAtTop(&badge)?;
             }
             children.InsertAtTop(&visual)?;

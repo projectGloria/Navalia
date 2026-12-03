@@ -1,9 +1,13 @@
 //! Win32 callbacks and popup/OLE entry points forwarding into the UI state.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::{
+    cell::Cell,
+    rc::Rc,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use anyhow::Result;
-use navalia_shell::{launcher, power, taskbar, tracker};
+use navalia_shell::{power, taskbar, tracker};
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
     System::Ole::DROPEFFECT,
@@ -16,11 +20,12 @@ use windows::Win32::{
             EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
             EVENT_SYSTEM_MOVESIZEEND, GetWindowThreadProcessId, HMENU, IsWindowVisible, KillTimer,
             MA_ACTIVATE, MA_NOACTIVATE, OBJID_WINDOW, PostMessageW, PostQuitMessage,
-            RegisterShellHookWindow, SPI_SETDESKWALLPAPER, SetTimer, WM_CAPTURECHANGED, WM_DESTROY,
-            WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED, WM_INITMENUPOPUP,
-            WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE,
-            WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_THEMECHANGED, WM_TIMER,
-            WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+            RegisterShellHookWindow, SPI_SETDESKWALLPAPER, SetForegroundWindow, SetTimer,
+            WM_CAPTURECHANGED, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
+            WM_DWMCOLORIZATIONCOLORCHANGED, WM_INITMENUPOPUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+            WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_RBUTTONUP,
+            WM_SETTINGCHANGE, WM_THEMECHANGED, WM_TIMER, WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK,
+            WTS_SESSION_UNLOCK,
         },
     },
 };
@@ -44,7 +49,6 @@ use super::{
     with_app, with_app_now, with_app_then,
 };
 
-const NATIVE_TRAY_TIMER: usize = 98;
 const CONSENT_TIMER: usize = 97;
 const BACKDROP_REFRESH: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 11;
 static BACKDROP_PENDING: AtomicBool = AtomicBool::new(false);
@@ -95,7 +99,7 @@ pub(super) unsafe extern "system" fn on_win_event(
     } else if event == EVENT_SYSTEM_FOREGROUND {
         if tracker::is_task_switcher(hwnd) {
             with_app("Alt+Tab", App::task_switcher_opened);
-        } else if taskbar::is_hidden(hwnd) && !launcher::opening_hidden_icons() {
+        } else if taskbar::is_hidden(hwnd) {
             with_app("hidden taskbar", App::leave_hidden_taskbar);
         } else if !tracker::is_switch_transient(hwnd) {
             LAST_FRONT.store(hwnd.0 as isize, Ordering::Relaxed);
@@ -162,21 +166,6 @@ pub(super) fn with_app_value<T: Default>(
     value
 }
 
-pub(super) fn reveal_native_tray() {
-    with_app("show Windows taskbar", |app| {
-        app.native_tray_until =
-            Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
-        if app.taskbar_worker.is_none() {
-            taskbar::show_temporarily();
-        }
-        // SAFETY: This timer belongs to the dock input window on this thread.
-        unsafe {
-            SetTimer(Some(app.input), NATIVE_TRAY_TIMER, 500, None);
-        }
-        Ok(())
-    });
-}
-
 pub fn menu_bar_clicked(x: f32, y: f32) {
     with_app_then("menu bar", move |app| {
         if let Some(bar) = &mut app.menubar {
@@ -194,7 +183,36 @@ pub fn menu_bar_clicked(x: f32, y: f32) {
     });
 }
 
+/// Takes the focus from the window in front, as a click on the taskbar does:
+/// windows that hide when clicked away from count on it. Call it without the
+/// app borrowed, as Windows answers with messages to its windows.
+fn take_focus(dock: HWND) {
+    let front = HWND(tracker::foreground_window() as *mut _);
+    let mut pid = 0;
+    // SAFETY: Read-only queries, and activation of our own window.
+    unsafe {
+        GetWindowThreadProcessId(front, Some(&mut pid));
+        if pid != 0 && pid != std::process::id() && !tracker::is_desktop(front) {
+            let _ = SetForegroundWindow(dock);
+        }
+    }
+}
+
 pub fn menu_bar_pressed(x: f32, y: f32) {
+    // An open flyout is toggled or dismissed by the click itself; losing the
+    // focus first would make that open it again.
+    if !navalia_shell::launcher::flyout_open() {
+        let dock = with_app_value("menu bar press", move |app| {
+            let takes = app
+                .menubar
+                .as_ref()
+                .is_some_and(|bar| bar.input_switcher_anchor(x, y).is_none());
+            Ok(if takes { app.input.0 as isize } else { 0 })
+        });
+        if dock != 0 {
+            take_focus(HWND(dock as *mut _));
+        }
+    }
     with_app("volume", move |app| {
         if let Some(bar) = &mut app.menubar
             && !bar.press_tray(&app.gfx, x, y)
@@ -223,10 +241,12 @@ pub fn menu_bar_tray_tick() {
 
 pub fn menu_bar_tray_release(point: (f32, f32), polled: bool) -> bool {
     let mut handled = false;
+    let mut dropped = false;
     with_app_now("drop tray icon", |app| {
         if let Some(bar) = &mut app.menubar {
             let (dragging, drop) = bar.release_tray(point, polled);
             handled = dragging;
+            dropped = drop.is_some();
             match drop {
                 Some(crate::menubar::TrayDrop::Reorder(order)) => app.reorder_tray_icons(order)?,
                 Some(crate::menubar::TrayDrop::Overflow(key)) => app.hide_menu_bar_item(&key)?,
@@ -235,6 +255,9 @@ pub fn menu_bar_tray_release(point: (f32, f32), polled: bool) -> bool {
         }
         Ok(None)
     });
+    if dropped {
+        menu_bar_refresh();
+    }
     handled
 }
 
@@ -523,7 +546,17 @@ pub(super) unsafe extern "system" fn wndproc(
         }
         WM_MOUSEMOVE => with_app("mouse move", App::on_mouse_move),
         WM_MOUSELEAVE => with_app("mouse leave", App::on_tracked_mouse_leave),
-        WM_LBUTTONDOWN => with_app("mouse press", App::on_press),
+        WM_LBUTTONDOWN => {
+            let on_empty = Rc::new(Cell::new(false));
+            let answer = on_empty.clone();
+            with_app("mouse press", move |app| {
+                answer.set(app.on_press()?);
+                Ok(())
+            });
+            if on_empty.get() {
+                take_focus(hwnd);
+            }
+        }
         WM_LBUTTONUP => with_app_then("click", App::on_release),
         WM_MBUTTONUP => with_app_then("middle click", App::on_middle_click),
         WM_CAPTURECHANGED => {
@@ -638,27 +671,6 @@ pub(super) unsafe extern "system" fn wndproc(
         WM_TIMER if w.0 == SWITCHER_TIMER => {
             with_app("Alt+Tab", App::check_task_switcher);
         }
-        WM_TIMER if w.0 == NATIVE_TRAY_TIMER => {
-            with_app("Windows taskbar visibility", |app| {
-                if app
-                    .native_tray_until
-                    .is_some_and(|until| std::time::Instant::now() < until)
-                {
-                    if app.taskbar_worker.is_none() && !taskbar::needs_visibility_repair() {
-                        taskbar::show_temporarily();
-                    }
-                } else {
-                    app.native_tray_until = None;
-                    // SAFETY: This timer belongs to the dock input window.
-                    unsafe {
-                        let _ = KillTimer(Some(app.input), NATIVE_TRAY_TIMER);
-                    }
-                    let rebuild = std::mem::take(&mut app.taskbar_retry);
-                    app.request_taskbar(rebuild)?;
-                }
-                Ok(())
-            });
-        }
         WM_TIMER if w.0 == CONSENT_TIMER => {
             with_app("consent prompt taskbar", |app| {
                 let Some((window, owner)) = app.consent_window else {
@@ -733,6 +745,7 @@ pub(super) unsafe extern "system" fn wndproc(
                 Ok(())
             });
         }
+        super::TRAY_READY => super::tray_menus::show_ready(),
         SYNC_NOW => {
             SYNC_PENDING.store(false, Ordering::Relaxed);
             // SAFETY: `hwnd` is this live window on its owning UI thread.

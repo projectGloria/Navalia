@@ -15,19 +15,17 @@ use windows::{
         UI::{
             Input::KeyboardAndMouse::{
                 INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
-                SendInput, VIRTUAL_KEY, VK_A, VK_B, VK_D, VK_ESCAPE, VK_LWIN, VK_N, VK_S, VK_SPACE,
-                VK_TAB,
+                SendInput, VIRTUAL_KEY, VK_A, VK_D, VK_ESCAPE, VK_LWIN, VK_N, VK_S, VK_TAB,
             },
             Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW},
             WindowsAndMessaging::{
-                ASFW_ANY, AllowSetForegroundWindow, EnumChildWindows, EnumWindows, FindWindowW,
-                GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetShellWindow, GetWindowLongW,
-                GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-                PostMessageW, SMTO_ABORTIFHUNG, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL,
-                SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
-                SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW, SetForegroundWindow,
-                SetWindowPos, ShowWindowAsync, SwitchToThisWindow, WM_CLOSE, WM_MOUSEMOVE, WM_NULL,
-                WS_EX_TOPMOST,
+                ASFW_ANY, AllowSetForegroundWindow, EnumWindows, FindWindowW, GWL_EXSTYLE,
+                GetClassNameW, GetForegroundWindow, GetShellWindow, GetWindowLongW, GetWindowRect,
+                GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
+                SMTO_ABORTIFHUNG, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, SWP_ASYNCWINDOWPOS,
+                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
+                SWP_SHOWWINDOW, SendMessageTimeoutW, SetForegroundWindow, SetWindowPos,
+                ShowWindowAsync, SwitchToThisWindow, WM_CLOSE, WM_NULL, WS_EX_TOPMOST,
             },
         },
     },
@@ -282,7 +280,7 @@ fn focus_quick_settings_when_shown() {
 }
 
 /// Closes the shell flyouts Navalia opens (quick settings, the notification
-/// center, the hidden icons) when the menu bar or the dock is clicked
+/// center) and Windows' hidden icons when the menu bar or the dock is clicked
 /// elsewhere. Those windows never take the focus, so the click does not
 /// reach Windows as a click outside the flyout.
 pub fn dismiss_flyouts() {
@@ -305,7 +303,7 @@ pub fn dismiss_flyouts() {
 }
 
 /// Closes the hidden-icons flyout as Escape does, where its button cannot
-/// be pressed (see `toggle_hidden_icons`).
+/// be pressed (Windows 10).
 fn close_overflow(flyout: HWND) {
     // SAFETY: Focuses the flyout so that Escape reaches it and not the
     // app the user was working in.
@@ -420,166 +418,13 @@ pub fn show_desktop() {
     tap(&[VK_LWIN, VK_D]);
 }
 
-/// How long the taskbar takes to put the focus on its notification area.
-const HIDDEN_ICONS_DELAY: Duration = Duration::from_millis(250);
-/// How long Win+B may take to give the taskbar the focus at all; past it the
-/// key that opens the flyout is not sent, since it would reach another app.
-const HIDDEN_ICONS_FOCUS_WAIT: Duration = Duration::from_millis(800);
-/// How long the flyout is kept under the arrow while Windows finishes
-/// opening it (it may place it again during its animation).
-const HIDDEN_ICONS_HOLD: Duration = Duration::from_millis(1200);
-/// Space between the menu bar and the flyout, in physical pixels.
-const HIDDEN_ICONS_GAP: i32 = 6;
+/// Space between the menu bar and the volume mixer, in physical pixels.
+const VOLUME_MIXER_GAP: i32 = 6;
 /// The hidden-icons flyout: Windows 11, then Windows 10.
 const OVERFLOW_CLASSES: [PCWSTR; 2] = [
     w!("TopLevelWindowForOverflowXamlIsland"),
     w!("NotifyIconOverflowWindow"),
 ];
-
-/// The notification area's hidden icons, the taskbar's "^" button, opened or
-/// closed by pressing that button through UI Automation, as a click on it
-/// would. The taskbar itself stays invisible while Navalia runs; only its
-/// flyout shows.
-///
-/// No key is sent. The flyout remembers how it was last used: opened or
-/// closed from the keyboard even once, it draws a keyboard focus box on an
-/// icon every time it opens. Where the button cannot be pressed (Windows 10),
-/// the keyboard remains the fallback (see `open_with_keyboard`).
-///
-/// Windows opens the flyout at the bottom of the screen, above where the
-/// taskbar would be, so it is then moved under the arrow that opened it:
-/// `anchor` is the arrow's centre and the bottom of the menu bar.
-pub fn toggle_hidden_icons(anchor: (i32, i32)) {
-    let open_now = open_overflow().is_some();
-    if !open_now {
-        OPENING_HIDDEN_ICONS.store(true, Ordering::Relaxed);
-    }
-    // Explorer gives the flyout the focus, which it must have or it closes
-    // at once; the dock may pass that right on because the user just clicked.
-    // SAFETY: Only widens who may take the focus, for this one input.
-    unsafe {
-        let _ = AllowSetForegroundWindow(ASFW_ANY);
-    }
-    // UI Automation waits on Explorer, so it runs on a short-lived thread.
-    std::thread::spawn(move || {
-        if open_now {
-            if !crate::chevron::press()
-                && let Some(flyout) = open_overflow()
-            {
-                close_overflow(flyout);
-            }
-            return;
-        }
-        if crate::chevron::press() {
-            hold_under_arrow(anchor);
-        } else {
-            open_with_keyboard(anchor);
-        }
-        OPENING_HIDDEN_ICONS.store(false, Ordering::Relaxed);
-    });
-}
-
-/// Keeps the opening flyout under the arrow, and gives it the focus if
-/// Explorer could not: without it the flyout closes again by itself.
-fn hold_under_arrow(anchor: (i32, i32)) {
-    let until = Instant::now() + HIDDEN_ICONS_HOLD;
-    let mut focused = false;
-    let mut saw_flyout = false;
-    let mut cue_cleared_at: Option<Instant> = None;
-    let mut cue_recleared = false;
-    while Instant::now() < until {
-        if let Some(flyout) = open_overflow() {
-            saw_flyout = true;
-            // SAFETY: A read-only lookup and one focus request on a live
-            // window; the request fails without effect if Windows refuses it.
-            unsafe {
-                if !focused && GetForegroundWindow() != flyout {
-                    bring_to_front(flyout);
-                }
-            }
-            if !focused {
-                clear_overflow_focus_cue(flyout);
-                cue_cleared_at = Some(Instant::now());
-            } else if !cue_recleared
-                && cue_cleared_at.is_some_and(|at| at.elapsed() >= Duration::from_millis(40))
-            {
-                clear_overflow_focus_cue(flyout);
-                cue_recleared = true;
-            }
-            focused = true;
-            keep_above(flyout, anchor);
-        } else if saw_flyout {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
-/// Suppresses the keyboard focus rectangle that UIA Invoke / Win+B+Space
-/// leaves on the first icon of the Windows 11 overflow flyout.
-fn clear_overflow_focus_cue(flyout: HWND) {
-    const WM_CHANGEUISTATE: u32 = 0x0127;
-    const UIS_SET: usize = 1;
-    const UISF_HIDEFOCUS: usize = 0x1;
-    const UISF_HIDEACCEL: usize = 0x2;
-    let ui_state = WPARAM(UIS_SET | ((UISF_HIDEFOCUS | UISF_HIDEACCEL) << 16));
-    let corner = LPARAM((1 << 16) | 1);
-
-    unsafe extern "system" fn clear_child(hwnd: HWND, ui_state: LPARAM) -> BOOL {
-        let corner = LPARAM((1 << 16) | 1);
-        // SAFETY: Asynchronous posts to live child windows of the flyout.
-        unsafe {
-            let _ = PostMessageW(
-                Some(hwnd),
-                WM_CHANGEUISTATE,
-                WPARAM(ui_state.0 as usize),
-                LPARAM(0),
-            );
-            let _ = PostMessageW(Some(hwnd), WM_MOUSEMOVE, WPARAM(0), corner);
-        }
-        true.into()
-    }
-
-    // SAFETY: Asynchronous posts to the live flyout window and its children.
-    unsafe {
-        let _ = PostMessageW(Some(flyout), WM_CHANGEUISTATE, ui_state, LPARAM(0));
-        let _ = PostMessageW(Some(flyout), WM_MOUSEMOVE, WPARAM(0), corner);
-        let _ = EnumChildWindows(Some(flyout), Some(clear_child), LPARAM(ui_state.0 as isize));
-    }
-}
-
-/// The fallback where the button cannot be pressed: Win+B moves the focus to
-/// it and Space opens it. Not Enter: the button opens on Enter's key-down,
-/// the flyout then puts the focus on its first icon, and Enter's key-up
-/// started that app (issue #52). Space opens it on its key-up.
-fn open_with_keyboard(anchor: (i32, i32)) {
-    // Win+B gives the hidden taskbar the focus on purpose: the dock must
-    // leave it there until Space has opened the flyout.
-    tap(&[VK_LWIN, VK_B]);
-    let pressed = Instant::now();
-    // Space goes only to the taskbar: in any other window it would press
-    // whatever has the focus there.
-    // SAFETY: Read-only lookup of the foreground window.
-    while !crate::taskbar::is_taskbar(unsafe { GetForegroundWindow() }) {
-        if pressed.elapsed() >= HIDDEN_ICONS_FOCUS_WAIT {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    std::thread::sleep(HIDDEN_ICONS_DELAY.saturating_sub(pressed.elapsed()));
-    tap(&[VK_SPACE]);
-    hold_under_arrow(anchor);
-}
-
-/// From Win+B until the hidden-icons flyout has had time to open.
-static OPENING_HIDDEN_ICONS: AtomicBool = AtomicBool::new(false);
-
-/// Whether the taskbar has the focus because Navalia is opening its
-/// hidden-icons flyout (see `toggle_hidden_icons`).
-#[must_use]
-pub fn opening_hidden_icons() -> bool {
-    OPENING_HIDDEN_ICONS.load(Ordering::Relaxed)
-}
 
 /// Gives the focus to the first of `windows` (front to back) that is on
 /// screen, or to the desktop when none is, as a click on it would.
@@ -612,6 +457,12 @@ static NOTIFICATIONS_OPEN_AT_PRESS: AtomicBool = AtomicBool::new(false);
 pub fn note_menu_bar_press() {
     QUICK_SETTINGS_OPEN_AT_PRESS.store(quick_settings_open(), Ordering::Relaxed);
     NOTIFICATIONS_OPEN_AT_PRESS.store(notifications_open(), Ordering::Relaxed);
+}
+
+/// Whether a flyout that the menu bar toggles or dismisses itself is open.
+#[must_use]
+pub fn flyout_open() -> bool {
+    quick_settings_open() || notifications_open() || open_overflow().is_some()
 }
 
 /// The hidden-icons flyout, if it is open.
@@ -761,7 +612,7 @@ fn place_volume_mixer(hwnd: HWND, anchor_top: i32) -> bool {
         return false;
     }
     let (left, top) =
-        bottom_right_position(monitor.screen, anchor_top, width, height, HIDDEN_ICONS_GAP);
+        bottom_right_position(monitor.screen, anchor_top, width, height, VOLUME_MIXER_GAP);
     if (rect.left, rect.top) == (left, top) {
         return true;
     }
@@ -775,44 +626,6 @@ fn place_volume_mixer(hwnd: HWND, anchor_top: i32) -> bool {
             0,
             0,
             SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS,
-        );
-    }
-    false
-}
-
-/// Moves `flyout` (keeping its size) so it hangs centred under `anchor`,
-/// inside the primary monitor. Returns whether it is already there.
-fn keep_above(flyout: HWND, (center, anchor_top): (i32, i32)) -> bool {
-    let Some(monitor) = crate::system::primary_monitor() else {
-        return false;
-    };
-    let mut rect = RECT::default();
-    // SAFETY: `rect` is a valid out parameter.
-    if unsafe { GetWindowRect(flyout, &mut rect) }.is_err() {
-        return false;
-    }
-    let width = rect.right - rect.left;
-    let height = rect.bottom - rect.top;
-    let screen = monitor.screen;
-    let left = (center - width / 2).clamp(
-        screen.left + HIDDEN_ICONS_GAP,
-        (screen.right - HIDDEN_ICONS_GAP - width).max(screen.left),
-    );
-    let top = (anchor_top - height - HIDDEN_ICONS_GAP).max(screen.top + HIDDEN_ICONS_GAP);
-    if (rect.left, rect.top) == (left, top) {
-        return true;
-    }
-    // SAFETY: Moves a window of the same user session; its size and
-    // z-order stay as Windows set them.
-    unsafe {
-        let _ = SetWindowPos(
-            flyout,
-            None,
-            left,
-            top,
-            0,
-            0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
         );
     }
     false

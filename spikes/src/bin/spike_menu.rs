@@ -11,6 +11,12 @@ mod gfx;
 mod menu;
 #[path = "../../../apps/dock/src/thumbnails.rs"]
 mod thumbnails;
+/// The dock's own module needs all of its scene; a plain menu does not.
+mod appearance {
+    pub fn taskbar_fill(_light: bool, _glass: bool) -> Option<windows::UI::Color> {
+        None
+    }
+}
 
 use std::{io::Write, time::Duration};
 

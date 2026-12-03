@@ -48,10 +48,9 @@ pub(super) const TEXT: Strings = Strings {
     change_folder: "&Changer de dossier…",
     remove_from_dock: "&Retirer du Dock",
     show_on_menu_bar: "Afficher dans la barre de menus",
+    no_hidden_icons: "Aucune icône masquée",
     hide_from_menu_bar: "&Masquer de la barre des menus",
     remove_from_shelf: "&Retirer de l’étagère",
-    volume_mixer: "M?langeur de volume",
-    show_windows_taskbar: "Afficher la barre des t?ches Windows",
-    windows_tray: "Zone de notification Windows?",
+    volume_mixer: "Mélangeur de volume",
     app_menu: "&Menu de l’app…",
 };

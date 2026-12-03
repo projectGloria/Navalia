@@ -239,6 +239,7 @@ pub fn run() -> Result<()> {
         strings::set_language(config.language);
         crate::appearance::set(config.appearance);
         crate::appearance::set_menu_bar(config.menu_bar_appearance);
+        crate::appearance::set_taskbar(&config);
         let roster = roster_from(&config);
         let auto_hide = config.auto_hide;
         let slide_omega = config.dock_auto_hide_speed.omega();
@@ -251,7 +252,6 @@ pub fn run() -> Result<()> {
             taskbar_worker: None,
             taskbar_retry: false,
             consent_window: None,
-            native_tray_until: None,
             taskbar_attempts: 0,
             fullscreen: false,
             smart_hidden: false,
@@ -601,10 +601,7 @@ impl App {
     /// Explorer can block on taking over the taskbar, especially after it
     /// restarts. Coalesce notifications while the worker owns that request.
     pub(super) fn request_taskbar(&mut self, rebuild: bool) -> Result<()> {
-        if self.native_tray_until.is_some()
-            || self.consent_window.is_some()
-            || self.taskbar_worker.is_some()
-        {
+        if self.consent_window.is_some() || self.taskbar_worker.is_some() {
             self.taskbar_retry |= rebuild;
             return Ok(());
         }
@@ -636,8 +633,7 @@ impl App {
             self.taskbar_attempts = 0;
             return self.request_taskbar(true);
         }
-        if self.native_tray_until.is_some()
-            || self.consent_window.is_some()
+        if self.consent_window.is_some()
             || self.taskbar_worker.is_some()
             || !taskbar::needs_visibility_repair()
         {
@@ -650,7 +646,7 @@ impl App {
     pub(super) fn taskbar_taken(&mut self, rebuild: bool, hidden: bool) -> Result<()> {
         // The worker has finished its Explorer call and posted this reply.
         self.taskbar_worker = None;
-        if self.native_tray_until.is_some() || self.consent_window.is_some() {
+        if self.consent_window.is_some() {
             self.taskbar_retry |= rebuild;
             return Ok(());
         }

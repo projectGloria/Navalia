@@ -25,6 +25,7 @@ mod lifecycle;
 mod menus;
 mod preferences;
 mod rendering;
+mod tray_menus;
 mod visibility;
 
 use std::{
@@ -98,6 +99,7 @@ pub use events::{
 };
 pub(crate) use input::primary_button_down;
 pub use lifecycle::{request_quit, run};
+pub(crate) use tray_menus::{click_tray_icon, read_explorers_icons};
 
 /// These constants are not named in the `windows` crate.
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -142,6 +144,8 @@ pub(crate) const HEALTH_CHECK: u32 = WM_APP + 9;
 pub(crate) const HEALTH_TASKBAR_GIVEN_BACK: usize = 1;
 const TASKBAR_PREFS_CHANGED: u32 = WM_APP + 10;
 const SYNC_NOW: u32 = WM_APP + 13;
+/// A tray list or an app's tray menu is waiting (see `tray_menus`).
+const TRAY_READY: u32 = WM_APP + 14;
 
 /// Magnification range, in icons on either side of the cursor.
 const RANGE_IN_ICONS: f32 = 3.0;
@@ -435,10 +439,14 @@ pub(crate) enum Outside {
         dark: bool,
     },
     TrayOverflow {
-        gfx: Gfx,
         icons: Vec<navalia_shell::tray::TrayIcon>,
+        known: crate::menubar::KnownApps,
         anchor: POINT,
-        dark: bool,
+    },
+    /// A tray list or an app's tray menu that a thread prepared.
+    TrayReady {
+        gfx: Gfx,
+        ready: tray_menus::Ready,
     },
     InputMenu {
         gfx: Gfx,
@@ -695,7 +703,6 @@ pub(crate) struct App {
     taskbar_worker: Option<thread::JoinHandle<()>>,
     taskbar_retry: bool,
     consent_window: Option<(isize, u32)>,
-    native_tray_until: Option<Instant>,
     taskbar_attempts: u8,
     fullscreen: bool,
     smart_hidden: bool,

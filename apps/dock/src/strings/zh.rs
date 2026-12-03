@@ -48,10 +48,9 @@ pub(super) const TEXT: Strings = Strings {
     jump_recent: "最近使用",
     jump_tasks: "任务",
     show_on_menu_bar: "在菜单栏中显示",
+    no_hidden_icons: "没有隐藏的图标",
     hide_from_menu_bar: "从菜单栏隐藏",
     remove_from_shelf: "从架子移除",
-    volume_mixer: "?????",
-    show_windows_taskbar: "?? Windows ???",
-    windows_tray: "Windows ?????",
+    volume_mixer: "音量合成器",
     app_menu: "应用菜单…",
 };

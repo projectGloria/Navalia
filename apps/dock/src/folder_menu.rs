@@ -12,17 +12,17 @@ use navalia_shell::{
 };
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, POINT, RECT, WPARAM},
+        Foundation::{COLORREF, HWND, LPARAM, POINT, RECT, WPARAM},
         Graphics::Gdi::{
-            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS, DeleteObject,
-            HBITMAP,
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, CreateSolidBrush,
+            DIB_RGB_COLORS, DeleteObject, HBITMAP, HBRUSH,
         },
         UI::WindowsAndMessaging::{
             CreatePopupMenu, DestroyMenu, GetForegroundWindow, GetMenuItemCount, HMENU,
             InsertMenuItemW, MENUINFO, MENUITEMINFOW, MFS_DISABLED, MIIM_BITMAP, MIIM_ID,
-            MIIM_STATE, MIIM_STRING, MIIM_SUBMENU, MIM_MAXHEIGHT, PostMessageW,
-            SetForegroundWindow, SetMenuInfo, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
-            WM_NULL,
+            MIIM_STATE, MIIM_STRING, MIIM_SUBMENU, MIM_BACKGROUND, MIM_MAXHEIGHT, MIM_STYLE,
+            MNS_NOCHECK, PostMessageW, SetForegroundWindow, SetMenuInfo, TPM_RETURNCMD,
+            TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_NULL,
         },
     },
     core::{HSTRING, PWSTR},
@@ -47,6 +47,8 @@ struct Open {
     bitmaps: Vec<HBITMAP>,
     /// Tallest each list may be, in pixels (see [`room`]); 0 for no limit.
     max_height: u32,
+    /// The taskbar's color, when the menu takes it.
+    background: Option<HBRUSH>,
 }
 
 impl Drop for Open {
@@ -55,6 +57,12 @@ impl Drop for Open {
             // SAFETY: Our own bitmaps; the menu that drew them is destroyed.
             unsafe {
                 let _ = DeleteObject((*bitmap).into());
+            }
+        }
+        if let Some(background) = self.background {
+            // SAFETY: Our own brush, as above.
+            unsafe {
+                let _ = DeleteObject(background.into());
             }
         }
     }
@@ -90,15 +98,22 @@ pub fn show(
         };
         room(placement, anchor, work)
     });
+    // A native menu cannot be translucent: it takes the color alone.
+    let background = crate::appearance::taskbar_fill(!dark, false).map(|fill| {
+        let color = u32::from_le_bytes([fill.R, fill.G, fill.B, 0]);
+        // SAFETY: Freed with the menu state.
+        unsafe { CreateSolidBrush(COLORREF(color)) }
+    });
     OPEN.with_borrow_mut(|open| {
         *open = Some(Open {
             pending: Vec::new(),
             commands: Vec::new(),
             bitmaps: Vec::new(),
             max_height,
+            background,
         });
     });
-    limit_height(root);
+    style(root);
     fill(root, folder);
 
     // SAFETY: Calls on our own menu and window; as for the dock's native
@@ -183,7 +198,7 @@ fn add_item(menu: HMENU, item: FolderItem) {
         let Ok(submenu) = (unsafe { CreatePopupMenu() }) else {
             return;
         };
-        limit_height(submenu);
+        style(submenu);
         info.fMask |= MIIM_SUBMENU;
         info.hSubMenu = submenu;
         OPEN.with_borrow_mut(|open| {
@@ -219,18 +234,30 @@ fn room(placement: Placement, anchor: POINT, work: RECT) -> u32 {
     u32::try_from(height).unwrap_or(0)
 }
 
-/// Applies [`room`] to `menu`, the root list or a folder's submenu.
-fn limit_height(menu: HMENU) {
-    let max_height = OPEN.with_borrow(|open| open.as_ref().map_or(0, |open| open.max_height));
-    if max_height == 0 {
-        return;
-    }
-    let info = MENUINFO {
+/// Applies [`room`] and the taskbar's color to `menu`, the root list or a
+/// folder's submenu.
+fn style(menu: HMENU) {
+    let (max_height, background) = OPEN.with_borrow(|open| {
+        open.as_ref()
+            .map_or((0, None), |open| (open.max_height, open.background))
+    });
+    let mut info = MENUINFO {
         cbSize: size_of::<MENUINFO>() as u32,
-        fMask: MIM_MAXHEIGHT,
-        cyMax: max_height,
         ..Default::default()
     };
+    if max_height > 0 {
+        info.fMask |= MIM_MAXHEIGHT;
+        info.cyMax = max_height;
+    }
+    if let Some(background) = background {
+        // The check mark column would keep the Windows gray.
+        info.fMask |= MIM_BACKGROUND | MIM_STYLE;
+        info.hbrBack = background;
+        info.dwStyle = MNS_NOCHECK;
+    }
+    if info.fMask.0 == 0 {
+        return;
+    }
     // SAFETY: Our own menu; `info` lives for the call.
     unsafe {
         let _ = SetMenuInfo(menu, &info);

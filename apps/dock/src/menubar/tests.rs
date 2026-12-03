@@ -1708,6 +1708,27 @@ mod mascot_tests {
     }
 
     #[test]
+    fn an_icon_from_the_arrows_list_goes_where_it_is_dropped() {
+        use super::super::input::{order_with, tray_slot_at};
+        let arrow = (0.0, 20.0, Action::HiddenIcons);
+        assert_eq!(tray_slot_at(&[arrow], 500.0, true), Some((0, 20.0)));
+        assert_eq!(tray_slot_at(&[arrow], 30.0, false), None);
+        let zones = [
+            arrow,
+            (30.0, 50.0, Action::TrayItem(0)),
+            (60.0, 80.0, Action::TrayItem(1)),
+        ];
+        assert_eq!(tray_slot_at(&zones, 55.0, true), Some((1, 60.0)));
+        assert_eq!(tray_slot_at(&zones, 500.0, true), Some((2, 80.0)));
+        assert_eq!(tray_slot_at(&zones, 500.0, false), None);
+
+        let bar = || ["a", "b"].map(str::to_owned).into_iter();
+        assert_eq!(order_with(bar(), "new", 1), ["a", "new", "b"]);
+        assert_eq!(order_with(bar(), "new", 9), ["a", "b", "new"]);
+        assert_eq!(order_with(bar(), "b", 0), ["b", "a"]);
+    }
+
+    #[test]
     fn a_shelf_program_takes_its_tray_icon_and_others_stay_in_the_tray() {
         assert_eq!(
             shelf_program(r"C:\Program Files\Nothing\Nothing.EXE").as_deref(),
@@ -1724,5 +1745,66 @@ mod mascot_tests {
         assert!(shelf_claims(&shelf, &icon("nothing.exe")));
         assert!(!shelf_claims(&shelf, &icon("discord.exe")));
         assert!(!shelf_claims(&shelf, &icon("")));
+    }
+
+    #[test]
+    fn the_hidden_icons_leave_out_every_app_navalia_already_shows() {
+        let item = |path: &str| ShelfItem {
+            path: path.to_owned(),
+            program: shelf_program(path),
+            icon: None,
+        };
+        let shelf = [
+            item(r"C:\Apps\Nothing.exe"),
+            item(r"C:\Scripts\leftRight.ahk"),
+            item(r"C:\Users\you\Projects"),
+        ];
+        let mut launcher = icon("launcher.exe");
+        launcher.tip = "Launcher\nReady".to_owned();
+        let mut security = icon("securityhealthsystray.exe");
+        security.callback = 0;
+        security.tip = "Windows Security - No actions needed.".to_owned();
+        let known = KnownApps::new(vec![launcher, security], &shelf);
+        let admit = |name: &str, programs: &[&str]| {
+            known.admit(OverflowIcon {
+                name: name.to_owned(),
+                programs: programs.iter().map(|&program| program.to_owned()).collect(),
+                paths: Vec::new(),
+                pid: 0,
+                image: None,
+            })
+        };
+
+        assert!(admit("Nothing search", &["nothing.exe"]).is_none());
+        assert!(admit("leftRight.ahk", &["autohotkey64.exe"]).is_none());
+        assert!(admit("Launcher Ready", &[]).is_none());
+        assert!(admit("Navalia", &[]).is_none());
+        assert!(admit("Headphones: 20%", &["explorer.exe"]).is_none());
+
+        let nvidia = admit("NVIDIA Settings", &["nvcontainer.exe"]);
+        assert!(nvidia.is_some_and(|(label, _)| label == "NVIDIA Settings"));
+        // An icon without a callback of its own still lends its program.
+        assert_eq!(overflow_label("App - Ready. App - Busy"), "App");
+        assert_eq!(overflow_label("Headset - 20%"), "Headset - 20%");
+        let security = admit(
+            "Windows Security - No actions needed. Windows Security",
+            &[],
+        );
+        assert!(security.is_some_and(|(_, icon)| icon.programs == ["securityhealthsystray.exe"]));
+    }
+
+    #[test]
+    fn a_script_on_the_shelf_takes_the_icon_named_after_it() {
+        let shelf = [ShelfItem {
+            path: r"C:\Scripts\leftRight.ahk".to_owned(),
+            program: None,
+            icon: None,
+        }];
+        let mut script = icon("autohotkey64.exe");
+        assert!(!shelf_claims(&shelf, &script));
+        script.tip = "leftRight.ahk".to_owned();
+        assert!(shelf_claims(&shelf, &script));
+        script.tip = "other.ahk".to_owned();
+        assert!(!shelf_claims(&shelf, &script));
     }
 }

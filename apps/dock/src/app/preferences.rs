@@ -214,9 +214,13 @@ impl App {
         Ok(())
     }
 
+    /// Places the bar's tray icons in this order, showing any that was hidden.
     pub(super) fn reorder_tray_icons(&mut self, mut order: Vec<String>) -> Result<()> {
         let saved = navalia_config::update(&navalia_config::default_path(), |saved| {
             let mut saved = saved.unwrap_or_default();
+            saved
+                .menu_bar_hidden_items
+                .retain(|key| !order.contains(key));
             let previous = std::mem::take(&mut saved.menu_bar_tray_order);
             for key in previous {
                 if !order.contains(&key) {
@@ -226,9 +230,11 @@ impl App {
             saved.menu_bar_tray_order = order;
             Ok(saved)
         })?;
+        self.config.menu_bar_hidden_items = saved.menu_bar_hidden_items;
         self.config.menu_bar_tray_order = saved.menu_bar_tray_order;
         if let Some(bar) = &mut self.menubar {
             bar.set_tray_order(&self.gfx, &self.config.menu_bar_tray_order)?;
+            bar.set_hidden_items(&self.gfx, &self.config.menu_bar_hidden_items)?;
         }
         Ok(())
     }
@@ -271,6 +277,7 @@ impl App {
         // The dock and the menu bar key their looks on it: `refresh` redraws both.
         crate::appearance::set(config.appearance);
         crate::appearance::set_menu_bar(config.menu_bar_appearance);
+        crate::appearance::set_taskbar(&config);
         if !config.genie {
             self.restore_transitions();
             self.snapshots.clear();

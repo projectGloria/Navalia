@@ -196,7 +196,9 @@ impl App {
             })
     }
 
-    pub(super) fn on_press(&mut self) -> Result<()> {
+    /// Returns whether the press hit no item, so that nothing else will take
+    /// the focus from the window in front.
+    pub(super) fn on_press(&mut self) -> Result<bool> {
         // Any press on the dock closes an unfolded group; on the group
         // itself, `on_click` then leaves it closed.
         self.group_was_open = self.group_view.as_ref().map(|view| view.group_id.clone());
@@ -205,10 +207,10 @@ impl App {
         // click outside a shell flyout opened from the menu bar.
         launcher::dismiss_flyouts();
         let Some(at) = self.pointer_at_click()? else {
-            return Ok(());
+            return Ok(false);
         };
         let Some(entry) = self.hovered.and_then(|index| self.entries.get(index)) else {
-            return Ok(());
+            return Ok(true);
         };
         let draggable = self.is_draggable(entry);
         self.press = entry.id.clone().map(|id| Press { id, at, draggable });
@@ -222,7 +224,7 @@ impl App {
                 SetTimer(Some(self.input), DRAG_TIMER, DRAG_POLL_MS, None);
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Button messages can arrive before a coalesced WM_MOUSEMOVE. Resolve

@@ -28,13 +28,14 @@ use windows::{
         Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::{
             Dwm::{
-                DWMWA_BORDER_COLOR, DWMWA_USE_HOSTBACKDROPBRUSH, DWMWA_WINDOW_CORNER_PREFERENCE,
-                DWMWCP_ROUND, DwmSetWindowAttribute,
+                DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_USE_HOSTBACKDROPBRUSH,
+                DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
             },
             Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint},
         },
         System::{
             LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW},
+            SystemServices::MK_LBUTTON,
             WinRT::Composition::ICompositorDesktopInterop,
         },
         UI::{
@@ -42,24 +43,26 @@ use windows::{
             HiDpi::GetDpiForWindow,
             Input::KeyboardAndMouse::{
                 GetAsyncKeyState, MAPVK_VK_TO_CHAR, MapVirtualKeyW, TME_LEAVE, TRACKMOUSEEVENT,
-                TrackMouseEvent, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_RETURN, VK_SPACE, VK_UP,
+                TrackMouseEvent, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LBUTTON, VK_RETURN,
+                VK_SPACE, VK_UP,
             },
             WindowsAndMessaging::{
                 AppendMenuW, CS_DROPSHADOW, CallNextHookEx, CreatePopupMenu, CreateWindowExW,
                 DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, GetForegroundWindow,
-                GetMessageW, HHOOK, HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW, MF_CHECKED,
-                MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, MSLLHOOKSTRUCT, PostMessageW,
-                PostQuitMessage, RegisterClassW, SPI_GETHIGHCONTRAST, SPI_GETSCREENREADER,
-                SW_SHOWNA, SWP_NOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursor,
-                SetForegroundWindow, SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow,
-                SystemParametersInfoW, TPM_BOTTOMALIGN, TPM_CENTERALIGN, TPM_LEFTALIGN,
-                TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_RIGHTBUTTON, TPM_TOPALIGN,
-                TPM_VCENTERALIGN, TRACK_POPUP_MENU_FLAGS, TrackPopupMenuEx, TranslateMessage,
-                UnhookWindowsHookEx, WA_INACTIVE, WH_MOUSE_LL, WM_ACTIVATE, WM_CANCELMODE, WM_CHAR,
-                WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_NULL,
+                GetMessageW, GetSystemMetrics, HHOOK, HWND_TOPMOST, IDC_ARROW, KillTimer,
+                LoadCursorW, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, MSLLHOOKSTRUCT,
+                PostMessageW, PostQuitMessage, RegisterClassW, SM_CXDRAG, SM_CYDRAG,
+                SPI_GETHIGHCONTRAST, SPI_GETSCREENREADER, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOZORDER,
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursor, SetForegroundWindow, SetTimer,
+                SetWindowPos, SetWindowsHookExW, ShowWindow, SystemParametersInfoW,
+                TPM_BOTTOMALIGN, TPM_CENTERALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
+                TPM_RIGHTALIGN, TPM_RIGHTBUTTON, TPM_TOPALIGN, TPM_VCENTERALIGN,
+                TRACK_POPUP_MENU_FLAGS, TrackPopupMenuEx, TranslateMessage, UnhookWindowsHookEx,
+                WA_INACTIVE, WH_MOUSE_LL, WM_ACTIVATE, WM_CANCELMODE, WM_CHAR, WM_KEYDOWN,
+                WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_NULL,
                 WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WM_TIMER,
-                WM_XBUTTONDOWN, WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-                WS_EX_TOPMOST, WS_POPUP,
+                WM_XBUTTONDOWN, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+                WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
             },
         },
     },
@@ -110,7 +113,92 @@ pub fn show(
     dark: bool,
     placement: Placement,
 ) -> Option<u32> {
-    show_at(gfx, owner, items, anchor, dark, placement)
+    if needs_native_menu() {
+        return show_native(owner, items, anchor, dark, placement);
+    }
+    match Popup::open(gfx, owner, items, anchor, dark, placement, &[], &[], false) {
+        Ok(popup) => popup.run(None),
+        Err(error) => {
+            navalia_shell::log::line(&format!("menu: {error:#}"));
+            show_native(owner, items, anchor, dark, placement)
+        }
+    }
+}
+
+/// How an item of [`show_picking`] was picked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pick {
+    Left,
+    Right,
+    /// Pulled out of the menu, with the left button still down.
+    Drag,
+}
+
+/// As [`show`], also telling how the item was picked. Only the `draggable`
+/// commands can be dragged, and only the `quittable` ones have an X. Clicking
+/// it calls `on_quit`, and the commands that answers leave the open menu.
+#[allow(clippy::too_many_arguments)]
+pub fn show_picking(
+    gfx: &Gfx,
+    owner: HWND,
+    items: &[MenuItem],
+    anchor: POINT,
+    dark: bool,
+    placement: Placement,
+    draggable: Vec<u32>,
+    quittable: &[u32],
+    on_quit: &mut dyn FnMut(u32) -> Vec<u32>,
+) -> Option<(u32, Pick)> {
+    let drawn = (!needs_native_menu())
+        .then(|| {
+            Popup::open(
+                gfx,
+                owner,
+                items,
+                anchor,
+                dark,
+                placement,
+                &[],
+                quittable,
+                false,
+            )
+            .ok()
+        })
+        .flatten();
+    let chosen = match drawn {
+        Some(mut popup) => {
+            popup.tells_right = true;
+            popup.draggable = draggable;
+            popup.run_quitting(None, on_quit)
+        }
+        None => show_native(owner, items, anchor, dark, placement),
+    };
+    chosen.map(|command| {
+        let pick = if command & DRAGGED != 0 {
+            Pick::Drag
+        } else if command & RIGHT_BUTTON != 0 {
+            Pick::Right
+        } else {
+            Pick::Left
+        };
+        (command & !(RIGHT_BUTTON | DRAGGED), pick)
+    })
+}
+
+/// Shows `items` in place of another app's open menu, which keeps the focus
+/// and the keyboard. `poll` answers `None` when this menu must close too,
+/// otherwise the row the keyboard is on.
+pub fn show_for_other_app(
+    gfx: &Gfx,
+    owner: HWND,
+    items: &[MenuItem],
+    anchor: POINT,
+    dark: bool,
+    placement: Placement,
+    poll: &dyn Fn() -> Option<Option<usize>>,
+) -> Result<Option<u32>> {
+    Popup::open(gfx, owner, items, anchor, dark, placement, &[], &[], true)
+        .map(|popup| popup.run(Some(poll)))
 }
 
 /// Where a menu opens from its anchor point: above it, centred (an icon on
@@ -191,6 +279,8 @@ pub fn show_previews(
             dark,
             placement,
             &windows[start..end],
+            &[],
+            false,
         ) {
             Ok(mut popup) => {
                 popup.preview_icon = Some(icon_zone(icon, anchor));
@@ -201,7 +291,7 @@ pub fn show_previews(
                     *area = joined(*area, before);
                 }
                 bounds = popup.preview_bounds;
-                popup.run()
+                popup.run(None)
             }
             Err(error) => {
                 navalia_shell::log::line(&format!("window previews: {error:#}"));
@@ -230,26 +320,6 @@ pub fn show_previews(
                 }
             }
             other => return other,
-        }
-    }
-}
-
-fn show_at(
-    gfx: &Gfx,
-    owner: HWND,
-    items: &[MenuItem],
-    anchor: POINT,
-    dark: bool,
-    placement: Placement,
-) -> Option<u32> {
-    if needs_native_menu() {
-        return show_native(owner, items, anchor, dark, placement);
-    }
-    match Popup::open(gfx, owner, items, anchor, dark, placement, &[]) {
-        Ok(popup) => popup.run(),
-        Err(error) => {
-            navalia_shell::log::line(&format!("menu: {error:#}"));
-            show_native(owner, items, anchor, dark, placement)
         }
     }
 }
@@ -341,9 +411,18 @@ const MIN_WIDTH: f32 = 180.0;
 const CLOSE_SIDE: f32 = 24.0;
 const CLOSE_RIGHT: f32 = 12.0;
 const CLOSE_GAP: f32 = 8.0;
+/// The X of a menu's row. It shows only while the row is selected, and takes
+/// its room from the label then, never from the menu's width.
+const QUIT_SIDE: f32 = 20.0;
+const QUIT_RIGHT: f32 = 8.0;
+const QUIT_GAP: f32 = 3.0;
 const CLOSE_GLYPH: char = '\u{E8BB}';
 /// Marks a popup's answer as "close the preview in this row".
 const CLOSE_PREVIEW: u32 = 1 << 30;
+/// Marks an answer given with the right button (see [`show_with_button`]).
+const RIGHT_BUTTON: u32 = 1 << 29;
+/// Marks an answer given by dragging the item out.
+const DRAGGED: u32 = 1 << 28;
 /// Space kept between the menu and the screen's edges.
 const MARGIN: f32 = 6.0;
 /// The release of the click that opened the menu must not pick an item.
@@ -357,6 +436,8 @@ const CHECK_MARK: char = '\u{E73E}';
 /// Set by the window procedure or outside-click hook when the menu is dismissed.
 static DISMISSED: AtomicBool = AtomicBool::new(false);
 static MENU_HWND: AtomicIsize = AtomicIsize::new(0);
+/// The menu stands in for another app's (see [`show_for_other_app`]).
+static FOR_OTHER_APP: AtomicBool = AtomicBool::new(false);
 static MENU_LEFT: AtomicI32 = AtomicI32::new(0);
 static MENU_TOP: AtomicI32 = AtomicI32::new(0);
 static MENU_RIGHT: AtomicI32 = AtomicI32::new(0);
@@ -368,6 +449,7 @@ struct OutsideClickHook(HHOOK);
 impl Drop for OutsideClickHook {
     fn drop(&mut self) {
         MENU_HWND.store(0, Ordering::Relaxed);
+        FOR_OTHER_APP.store(false, Ordering::Relaxed);
         // SAFETY: `self.0` was installed by `SetWindowsHookExW` on this thread.
         unsafe {
             let _ = UnhookWindowsHookEx(self.0);
@@ -412,7 +494,7 @@ struct Row {
     /// The label in the theme's ink, and in white over the selection.
     normal: Option<Visual>,
     selected: Option<Visual>,
-    /// Behind a window preview's X, shown while the pointer is on it.
+    /// Behind the row's X, shown while the pointer is on it.
     close: Option<Visual>,
 }
 
@@ -424,9 +506,18 @@ struct Popup {
     preview_icon: Option<RECT>,
     /// A window was just closed from here, which can move the focus.
     closed_one: bool,
+    /// The answer tells which button gave it.
+    tells_right: bool,
+    /// The commands that can be dragged out, and the one the left button went
+    /// down on, with where it did.
+    draggable: Vec<u32>,
+    pressed_row: Option<(u32, POINT)>,
     /// The X under the pointer, and the one the button went down on.
     hot_close: Option<usize>,
     pressed_close: Option<usize>,
+    /// The size of an X and the place of its right edge.
+    close_side: f32,
+    close_right: f32,
     hwnd: HWND,
     owner: HWND,
     _target: DesktopWindowTarget,
@@ -445,6 +536,7 @@ struct Popup {
 }
 
 impl Popup {
+    #[allow(clippy::too_many_arguments)]
     fn open(
         gfx: &Gfx,
         owner: HWND,
@@ -453,6 +545,8 @@ impl Popup {
         dark: bool,
         placement: Placement,
         previews: &[isize],
+        quittable: &[u32],
+        for_other_app: bool,
     ) -> Result<Self> {
         let c = &gfx.compositor;
         // SAFETY: Read-only query on our own window.
@@ -533,6 +627,34 @@ impl Popup {
             CLOSE_GAP + CLOSE_SIDE + CLOSE_RIGHT
         });
         let width = (text_width + text_left + text_right).max(px(MIN_WIDTH));
+        let (close_side, close_right) = if previews.is_empty() {
+            (px(QUIT_SIDE), width - px(QUIT_RIGHT))
+        } else {
+            (px(CLOSE_SIDE), width - px(CLOSE_RIGHT))
+        };
+        let has_quit = |command: &u32| previews.is_empty() && quittable.contains(command);
+        // The selected label makes room for the X.
+        for (item, label) in items.iter().zip(&mut labels) {
+            if let (
+                MenuItem::Action {
+                    command,
+                    label: text,
+                    ..
+                },
+                Some(label),
+            ) = (item, label)
+                && has_quit(command)
+            {
+                label.selected = Some(gfx.text_brush_fitted(
+                    &strip_mnemonic(text).0,
+                    scale,
+                    FONT,
+                    false,
+                    Ink::Light,
+                    close_right - close_side - px(QUIT_GAP) - text_left,
+                )?);
+            }
+        }
         let mut height = px(PAD_Y) * 2.0;
         for item in items {
             height += match item {
@@ -581,8 +703,8 @@ impl Popup {
                     Some(brushes),
                 ) => {
                     let row_height = row;
-                    let close = if rows.len() < previews.len() {
-                        let side = px(CLOSE_SIDE);
+                    let close = if rows.len() < previews.len() || has_quit(command) {
+                        let side = close_side;
                         let shape = c.CreateRoundedRectangleGeometry()?;
                         shape.SetSize(Vector2::new(side, side))?;
                         shape.SetCornerRadius(Vector2::new(
@@ -595,7 +717,7 @@ impl Popup {
                         visual.Shapes()?.Append(&fill)?;
                         visual.SetSize(Vector2::new(side, side))?;
                         visual.SetOffset(Vector3::new(
-                            width - px(CLOSE_RIGHT) - side,
+                            close_right - side,
                             top + ((row_height - side) / 2.0).round(),
                             0.0,
                         ))?;
@@ -652,8 +774,9 @@ impl Popup {
                         }
                     }
                     if close.is_some() {
-                        let side = px(CLOSE_SIDE);
-                        for (visual, close_ink) in std::iter::once((&normal, ink))
+                        for (visual, close_ink) in (!previews.is_empty())
+                            .then_some((&normal, ink))
+                            .into_iter()
                             .chain(selected.iter().map(|s| (s, Ink::Light)))
                         {
                             let glyph =
@@ -662,7 +785,7 @@ impl Popup {
                             add_sprite(
                                 &group.Children()?,
                                 glyph.brush.cast()?,
-                                width - px(CLOSE_RIGHT) - ((side + glyph.width) / 2.0).round(),
+                                close_right - ((close_side + glyph.width) / 2.0).round(),
                                 top + ((row_height - glyph.height) / 2.0).round(),
                                 glyph.width,
                                 glyph.height,
@@ -769,7 +892,7 @@ impl Popup {
             unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pointer) }
                 .ok()
                 .map(|()| pointer);
-        let hwnd = create_window(dark)?;
+        let hwnd = create_window(for_other_app)?;
         // SAFETY: `hwnd` is the live window created above.
         let target = unsafe {
             gfx.compositor
@@ -787,7 +910,7 @@ impl Popup {
             let previous = GetForegroundWindow();
             SetWindowPos(hwnd, Some(HWND_TOPMOST), left, top, w, h, SWP_NOACTIVATE)?;
             let _ = ShowWindow(hwnd, SW_SHOWNA);
-            if previews.is_empty() {
+            if previews.is_empty() && !for_other_app {
                 let _ = SetForegroundWindow(hwnd);
             }
             DISMISSED.store(false, Ordering::Relaxed);
@@ -797,11 +920,17 @@ impl Popup {
             MENU_RIGHT.store(left + w, Ordering::Relaxed);
             MENU_BOTTOM.store(top + h, Ordering::Relaxed);
             MENU_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+            FOR_OTHER_APP.store(for_other_app, Ordering::Relaxed);
             let outside_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(outside_click_proc), None, 0)
                 .ok()
                 .map(OutsideClickHook);
             // Previews hold the dock still: let go soon after the pointer moves on.
-            let poll = if previews.is_empty() { 250 } else { 100 };
+            // Another app's menu is followed closely: the keyboard moves there.
+            let poll = match (for_other_app, previews.is_empty()) {
+                (true, _) => 40,
+                (false, true) => 250,
+                (false, false) => 100,
+            };
             SetTimer(Some(hwnd), FOCUS_TIMER, poll, None);
             (previous, has_foreground, outside_hook)
         };
@@ -830,8 +959,13 @@ impl Popup {
             preview_bounds,
             preview_icon: None,
             closed_one: false,
+            tells_right: false,
+            draggable: Vec::new(),
+            pressed_row: None,
             hot_close: None,
             pressed_close: None,
+            close_side,
+            close_right,
             hwnd,
             owner,
             _target: target,
@@ -852,8 +986,19 @@ impl Popup {
 
     /// The modal loop: input for the menu is handled here; everything else
     /// is dispatched, so the dock keeps animating.
-    fn run(mut self) -> Option<u32> {
+    /// `poll`, if any, decides when to close instead of the focus.
+    fn run(self, poll: Option<&dyn Fn() -> Option<Option<usize>>>) -> Option<u32> {
+        self.run_quitting(poll, &mut |_| Vec::new())
+    }
+
+    /// As [`Self::run`], for rows with an X (see [`show_picking`]).
+    fn run_quitting(
+        mut self,
+        poll: Option<&dyn Fn() -> Option<Option<usize>>>,
+        on_quit: &mut dyn FnMut(u32) -> Vec<u32>,
+    ) -> Option<u32> {
         let mut chosen = None;
+        let mut followed = None;
         let mut msg = MSG::default();
         loop {
             if DISMISSED.load(Ordering::Relaxed) {
@@ -869,6 +1014,21 @@ impl Popup {
                 }
                 break;
             }
+            if let Some(poll) = poll
+                && msg.hwnd == self.hwnd
+                && msg.message == WM_TIMER
+                && msg.wParam.0 == FOCUS_TIMER
+            {
+                match poll() {
+                    None => break,
+                    Some(row) if row != followed => {
+                        followed = row;
+                        self.set_hot(row);
+                    }
+                    Some(_) => {}
+                }
+                continue;
+            }
             match self.handle(&msg) {
                 Handled::No => {
                     // SAFETY: Dispatching a message retrieved above.
@@ -878,6 +1038,13 @@ impl Popup {
                     }
                 }
                 Handled::Yes => {}
+                Handled::Quit(command) => {
+                    let gone = on_quit(command);
+                    self.remove_rows(&gone);
+                    if self.rows.is_empty() {
+                        break;
+                    }
+                }
                 Handled::Close(command) => {
                     chosen = command;
                     break;
@@ -932,6 +1099,20 @@ impl Popup {
                     return Handled::Yes;
                 }
                 self.opening_pointer = None;
+                if let Some((command, from)) = self.pressed_row {
+                    // SAFETY: Reads Windows' drag thresholds.
+                    let (dx, dy) = unsafe {
+                        (
+                            GetSystemMetrics(SM_CXDRAG).max(1),
+                            GetSystemMetrics(SM_CYDRAG).max(1),
+                        )
+                    };
+                    if msg.wParam.0 & MK_LBUTTON.0 as usize == 0 {
+                        self.pressed_row = None;
+                    } else if (msg.pt.x - from.x).abs() >= dx || (msg.pt.y - from.y).abs() >= dy {
+                        return Handled::Close(Some(command | DRAGGED));
+                    }
+                }
                 let hot = self.row_at(x, y);
                 if hot.is_some() || !self.inside(x, y) {
                     self.set_hot(hot);
@@ -953,6 +1134,12 @@ impl Popup {
                 Handled::Yes
             }
             WM_MOUSELEAVE if own => {
+                // SAFETY: Read-only button state.
+                if let Some((command, _)) = self.pressed_row.take()
+                    && unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) } < 0
+                {
+                    return Handled::Close(Some(command | DRAGGED));
+                }
                 self.set_hot(None);
                 self.set_hot_close(None);
                 Handled::Yes
@@ -967,26 +1154,50 @@ impl Popup {
                 } else {
                     None
                 };
+                self.pressed_row = (msg.message == WM_LBUTTONDOWN)
+                    .then(|| self.rows[self.row_at(x, y)?].command)
+                    .flatten()
+                    .filter(|command| {
+                        self.pressed_close.is_none() && self.draggable.contains(command)
+                    })
+                    .map(|command| (command, msg.pt));
                 Handled::Yes
             }
             WM_LBUTTONUP | WM_RBUTTONUP if own => {
+                self.pressed_row = None;
                 if !self.armed && self.opened.elapsed() < ARM_DELAY {
                     return Handled::Yes;
                 }
                 let pressed = self.pressed_close.take();
-                let over = self.close_at(x, y);
+                // The right button opens the app's menu on the X too.
+                let over = if self.tells_right && msg.message == WM_RBUTTONUP {
+                    None
+                } else {
+                    self.close_at(x, y)
+                };
                 if pressed.is_some() || over.is_some() {
                     // The rows move up after a close: the second half of a
                     // double click must not close the next window too.
                     return match over {
                         Some(index) if pressed == over && self.opened.elapsed() > ARM_DELAY => {
-                            Handled::Close(Some(CLOSE_PREVIEW | index as u32))
+                            if self.preview_bounds.is_some() {
+                                Handled::Close(Some(CLOSE_PREVIEW | index as u32))
+                            } else {
+                                self.rows[index].command.map_or(Handled::Yes, Handled::Quit)
+                            }
                         }
                         _ => Handled::Yes,
                     };
                 }
+                let button = if self.tells_right && msg.message == WM_RBUTTONUP {
+                    RIGHT_BUTTON
+                } else {
+                    0
+                };
                 match self.row_at(x, y) {
-                    Some(index) => Handled::Close(self.rows[index].command),
+                    Some(index) => {
+                        Handled::Close(self.rows[index].command.map(|command| command | button))
+                    }
                     None => Handled::Yes,
                 }
             }
@@ -1083,10 +1294,9 @@ impl Popup {
             .position(|row| row.enabled && y >= row.top && y < row.top + row.height)
     }
 
-    /// The window preview whose X is at this point.
+    /// The row whose X is at this point.
     fn close_at(&self, x: f32, y: f32) -> Option<usize> {
-        let px = |logical: f32| (logical * self.scale).round();
-        let (side, right) = (px(CLOSE_SIDE), self.width - px(CLOSE_RIGHT));
+        let (side, right) = (self.close_side, self.close_right);
         self.row_at(x, y).filter(|&index| {
             let row = &self.rows[index];
             let top = row.top + ((row.height - side) / 2.0).round();
@@ -1133,6 +1343,64 @@ impl Popup {
         }
     }
 
+    /// Takes rows out of the open menu, which shrinks towards the taskbar: a
+    /// menu closed and opened again without them would flicker.
+    fn remove_rows(&mut self, commands: &[u32]) {
+        self.set_hot(None);
+        self.set_hot_close(None);
+        let mut removed = 0.0;
+        self.rows.retain_mut(|row| {
+            let visuals = [&row.normal, &row.selected, &row.close];
+            if row
+                .command
+                .is_some_and(|command| commands.contains(&command))
+            {
+                for visual in visuals.into_iter().flatten() {
+                    let _ = visual.SetIsVisible(false);
+                }
+                removed += row.height;
+                return false;
+            }
+            for visual in visuals.into_iter().flatten() {
+                if let Ok(at) = visual.Offset() {
+                    let _ = visual.SetOffset(Vector3::new(at.X, at.Y - removed, at.Z));
+                }
+            }
+            row.top -= removed;
+            true
+        });
+        if removed == 0.0 || self.rows.is_empty() {
+            return;
+        }
+        self.height -= removed;
+        let (left, bottom) = (
+            MENU_LEFT.load(Ordering::Relaxed),
+            MENU_BOTTOM.load(Ordering::Relaxed),
+        );
+        let top = bottom - self.height as i32;
+        MENU_TOP.store(top, Ordering::Relaxed);
+        let mut pointer = POINT::default();
+        // SAFETY: Our own live window and a local POINT.
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                None,
+                left,
+                top,
+                self.width as i32,
+                bottom - top,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+            let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pointer);
+        }
+        // Another row is under the pointer now. The second half of a double
+        // click must not quit that one too.
+        self.opened = Instant::now();
+        let (x, y) = ((pointer.x - left) as f32, (pointer.y - top) as f32);
+        self.set_hot(self.row_at(x, y));
+        self.set_hot_close(self.close_at(x, y));
+    }
+
     fn close(mut self) {
         self._outside_hook.take();
         // SAFETY: Our own window, destroyed once; the owner gets a message
@@ -1155,10 +1423,16 @@ impl Popup {
 enum Handled {
     No,
     Yes,
+    /// The X of this command's row was clicked.
+    Quit(u32),
     Close(Option<u32>),
 }
 
-fn create_window(dark: bool) -> Result<HWND> {
+fn create_window(for_other_app: bool) -> Result<HWND> {
+    let mut style = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
+    if for_other_app {
+        style |= WS_EX_NOACTIVATE;
+    }
     static CLASS: OnceLock<()> = OnceLock::new();
     // SAFETY: The class is registered once with a procedure that lives for
     // the whole process; the window is configured before it is shown.
@@ -1177,7 +1451,7 @@ fn create_window(dark: bool) -> Result<HWND> {
             });
         });
         let hwnd = CreateWindowExW(
-            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            style,
             class,
             w!("Navalia"),
             WS_POPUP,
@@ -1190,21 +1464,18 @@ fn create_window(dark: bool) -> Result<HWND> {
             Some(instance.into()),
             None,
         )?;
-        apply_popup_frame(hwnd, dark);
+        apply_popup_frame(hwnd);
         Ok(hwnd)
     }
 }
 
 /// Applies the native frame used by dock popups. Returns whether DWM
 /// accepted the corner preference so callers can provide a fallback.
-pub(crate) fn apply_popup_frame(hwnd: HWND, dark: bool) -> bool {
+pub(crate) fn apply_popup_frame(hwnd: HWND) -> bool {
     let enable = BOOL::from(true);
     let round = DWMWCP_ROUND;
-    let border = if dark {
-        COLORREF(0x0058_5654)
-    } else {
-        COLORREF(0x00C8_C6C4)
-    };
+    // Without this, Windows draws a light line around a rounded window.
+    let border = COLORREF(DWMWA_COLOR_NONE);
     // SAFETY: Attribute values have the expected type and size; hwnd is a
     // live window owned by the caller. Older systems can reject attributes.
     unsafe {
@@ -1240,7 +1511,8 @@ pub(crate) fn draw_popup_background(
 ) -> Result<()> {
     let tint = popup_tint(dark, glass);
     let compositor = layers.Compositor()?;
-    if glass {
+    // Nothing behind shows through an opaque taskbar's menus either.
+    if glass && tint.A < u8::MAX {
         add_sprite(
             layers,
             compositor.CreateHostBackdropBrush()?.cast()?,
@@ -1260,7 +1532,12 @@ pub(crate) fn draw_popup_background(
     )
 }
 
+/// The taskbar's background, so that its menus look like part of it, or a
+/// neutral gray without one.
 pub(crate) fn popup_tint(dark: bool, glass: bool) -> Color {
+    if let Some(fill) = crate::appearance::taskbar_fill(!dark, glass) {
+        return fill;
+    }
     match (dark, glass) {
         (true, true) => rgba(38, 38, 40, 175),
         (false, true) => rgba(246, 246, 248, 215),
@@ -1288,7 +1565,47 @@ unsafe extern "system" fn menu_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
     unsafe { DefWindowProcW(hwnd, msg, w, l) }
 }
 
+/// Hands the mouse to a menu that stands in for another app's. That app is in
+/// its own menu loop and would take a click here for one outside its menu, so
+/// the click must not reach it. Returns whether to swallow the event.
+unsafe fn route_to_stand_in(message: u32, point: POINT) -> bool {
+    let window = MENU_HWND.load(Ordering::Relaxed);
+    let (left, top) = (
+        MENU_LEFT.load(Ordering::Relaxed),
+        MENU_TOP.load(Ordering::Relaxed),
+    );
+    let inside = point_in_rect(
+        left,
+        top,
+        MENU_RIGHT.load(Ordering::Relaxed),
+        MENU_BOTTOM.load(Ordering::Relaxed),
+        point,
+    );
+    let button = matches!(
+        message,
+        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP
+    );
+    if window == 0 || !inside || !(button || message == WM_MOUSEMOVE) {
+        return false;
+    }
+    let (x, y) = (point.x - left, point.y - top);
+    let place = LPARAM((u32::from(x as u16) | (u32::from(y as u16) << 16)) as isize);
+    // SAFETY: A message without pointers to this thread's own window.
+    unsafe {
+        let _ = PostMessageW(Some(HWND(window as *mut _)), message, WPARAM(0), place);
+    }
+    button
+}
+
 unsafe extern "system" fn outside_click_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if code >= 0 && FOR_OTHER_APP.load(Ordering::Relaxed) {
+        // SAFETY: Windows provides an MSLLHOOKSTRUCT for mouse hook actions.
+        let swallow =
+            unsafe { route_to_stand_in(w.0 as u32, (*(l.0 as *const MSLLHOOKSTRUCT)).pt) };
+        if swallow {
+            return LRESULT(1);
+        }
+    }
     if code >= 0
         && matches!(
             w.0 as u32,
@@ -1316,7 +1633,7 @@ unsafe extern "system" fn outside_click_proc(code: i32, w: WPARAM, l: LPARAM) ->
             }
         }
     }
-    // SAFETY: Never consume the click; the target application must receive it.
+    // SAFETY: A click elsewhere is never consumed; its target must receive it.
     unsafe { CallNextHookEx(None, code, w, l) }
 }
 
@@ -1586,6 +1903,8 @@ mod tests {
                 true,
                 Placement::Below,
                 &[],
+                &[],
+                false,
             )?;
             let mut bounds = RECT::default();
             unsafe {
@@ -1605,7 +1924,7 @@ mod tests {
                     LPARAM(0),
                 )?;
             }
-            let chosen = popup.run();
+            let chosen = popup.run(None);
             assert_eq!(bounds.top, anchor.y);
             assert_eq!(chosen, Some(1));
             assert_eq!(unsafe { GetForegroundWindow() }, previous);
@@ -1615,6 +1934,94 @@ mod tests {
             let _ = DestroyWindow(owner);
         }
         result
+    }
+
+    #[test]
+    #[ignore = "Opens a temporary menu on an interactive desktop"]
+    fn a_rows_x_quits_without_widening_the_menu() -> Result<()> {
+        use windows::Win32::System::WinRT::{
+            CreateDispatcherQueueController, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT,
+            DispatcherQueueOptions,
+        };
+        let _queue = unsafe {
+            CreateDispatcherQueueController(DispatcherQueueOptions {
+                dwSize: size_of::<DispatcherQueueOptions>() as u32,
+                threadType: DQTYPE_THREAD_CURRENT,
+                apartmentType: DQTAT_COM_STA,
+            })?
+        };
+        let gfx = Gfx::new()?;
+        let items = [
+            MenuItem::action(1, "Claude"),
+            MenuItem::action(2, "Windows Security - Actions recommended."),
+        ];
+        let open = |quittable: &[u32]| {
+            let mut popup = Popup::open(
+                &gfx,
+                unsafe { GetForegroundWindow() },
+                &items,
+                POINT { x: 500, y: 600 },
+                true,
+                Placement::Above,
+                &[],
+                quittable,
+                false,
+            )?;
+            popup.tells_right = true;
+            popup.draggable = vec![1, 2];
+            anyhow::Ok(popup)
+        };
+        let plain = open(&[])?.width;
+        // What was picked, and what was quit.
+        let click = |down: u32, up: u32, from_right: f32| -> Result<(Option<u32>, Vec<u32>)> {
+            let popup = open(&[2])?;
+            assert_eq!(popup.width, plain);
+            let row = &popup.rows[1];
+            let (x, y) = (
+                popup.width - from_right * popup.scale,
+                row.top + row.height / 2.0,
+            );
+            assert_eq!(popup.close_at(x, popup.rows[0].top + 5.0), None);
+            // Clicks are ignored just after it opens.
+            std::thread::sleep(ARM_DELAY * 2);
+            let position = LPARAM(((y as isize) << 16) | x as isize);
+            unsafe {
+                PostMessageW(Some(popup.hwnd), down, WPARAM(0), position)?;
+                PostMessageW(Some(popup.hwnd), up, WPARAM(0), position)?;
+            }
+            let hwnd = popup.hwnd.0 as isize;
+            let mut quit = Vec::new();
+            let bottom = MENU_BOTTOM.load(Ordering::Relaxed);
+            let before = MENU_TOP.load(Ordering::Relaxed);
+            let picked = popup.run_quitting(None, &mut |command| {
+                quit.push(command);
+                // The menu stays open for the row that is left.
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(hwnd as *mut _)),
+                        WM_KEYDOWN,
+                        WPARAM(usize::from(VK_ESCAPE.0)),
+                        LPARAM(0),
+                    );
+                }
+                vec![command]
+            });
+            let shrunk = MENU_TOP.load(Ordering::Relaxed) - before;
+            assert_eq!(shrunk > 0, !quit.is_empty());
+            assert_eq!(MENU_BOTTOM.load(Ordering::Relaxed), bottom);
+            Ok((picked, quit))
+        };
+        let on_x = QUIT_RIGHT + QUIT_SIDE / 2.0;
+        assert_eq!(click(WM_LBUTTONDOWN, WM_LBUTTONUP, on_x)?, (None, vec![2]));
+        assert_eq!(
+            click(WM_LBUTTONDOWN, WM_LBUTTONUP, 80.0)?,
+            (Some(2), vec![])
+        );
+        assert_eq!(
+            click(WM_RBUTTONDOWN, WM_RBUTTONUP, on_x)?,
+            (Some(2 | RIGHT_BUTTON), vec![])
+        );
+        Ok(())
     }
 
     #[test]
@@ -1671,6 +2078,8 @@ mod tests {
             true,
             Placement::Above,
             &windows,
+            &[],
+            false,
         )?;
         assert_eq!(unsafe { GetForegroundWindow() }, foreground);
         assert_eq!(popup._thumbnails.registered_count(), 4);
@@ -1680,7 +2089,7 @@ mod tests {
             PostMessageW(Some(popup.hwnd), WM_LBUTTONDOWN, WPARAM(0), position)?;
             PostMessageW(Some(popup.hwnd), WM_LBUTTONUP, WPARAM(0), position)?;
         }
-        assert_eq!(popup.run(), Some(3));
+        assert_eq!(popup.run(None), Some(3));
 
         let mut popup = Popup::open(
             &Gfx::new()?,
@@ -1690,6 +2099,8 @@ mod tests {
             true,
             Placement::Above,
             &windows,
+            &[],
+            false,
         )?;
         let row = &popup.rows[1];
         let (x, y) = (

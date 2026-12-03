@@ -48,10 +48,9 @@ pub(super) const TEXT: Strings = Strings {
     jump_recent: "حديثة",
     jump_tasks: "المهام",
     show_on_menu_bar: "إظهار في شريط القوائم",
+    no_hidden_icons: "لا توجد أيقونات مخفية",
     hide_from_menu_bar: "إخفاء من شريط القوائم",
     remove_from_shelf: "إزالة من الرف",
-    volume_mixer: "???? ????? ?????",
-    show_windows_taskbar: "????? ???? ???? Windows",
-    windows_tray: "????? ????? Windows?",
+    volume_mixer: "خالط مستوى الصوت",
     app_menu: "قائمة التطبيق…",
 };

@@ -48,10 +48,9 @@ pub(super) const TEXT: Strings = Strings {
     jump_recent: "Recentes",
     jump_tasks: "Tarefas",
     show_on_menu_bar: "Mostrar na barra de menus",
+    no_hidden_icons: "Nenhum ícone oculto",
     hide_from_menu_bar: "&Ocultar da barra de menus",
     remove_from_shelf: "&Remover da prateleira",
     volume_mixer: "Misturador de volume",
-    show_windows_taskbar: "Mostrar a barra de tarefas do Windows",
-    windows_tray: "?rea de notifica??o do Windows?",
     app_menu: "&Menu do app…",
 };

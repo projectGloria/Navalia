@@ -44,7 +44,7 @@ impl App {
         };
         let anchor = stage.screen_rect(*rect);
         let (icon, scale) = (stage.icon.round(), stage.scale);
-        let theme = Theme::new(stage.key.look);
+        let theme = Theme::for_dock_panel(stage.key.look);
         // The dock's own display, which a hidden dock can move between.
         let (screen, edge) = (stage.key.screen, stage.frame.edge);
         let items = self.group_items(id, icon as u32);

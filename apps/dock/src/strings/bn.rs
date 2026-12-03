@@ -48,10 +48,9 @@ pub(super) const TEXT: Strings = Strings {
     jump_recent: "সাম্প্রতিক",
     jump_tasks: "কাজ",
     show_on_menu_bar: "মেনু বারে দেখান",
+    no_hidden_icons: "কোনো লুকানো আইকন নেই",
     hide_from_menu_bar: "মেনু বার থেকে লুকান",
     remove_from_shelf: "তাক থেকে সরান",
-    volume_mixer: "????? ???????",
-    show_windows_taskbar: "Windows ???????? ?????",
-    windows_tray: "Windows ????????? ??????",
+    volume_mixer: "ভলিউম মিক্সার",
     app_menu: "অ্যাপ মেনু…",
 };

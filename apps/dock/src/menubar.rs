@@ -22,9 +22,10 @@ use navalia_shell::{
     accessories::{Kind as AccessoryKind, Snapshot as AccessorySnapshot},
     appbar::AppBar,
     launcher,
+    overflow::{OverflowIcon, same_tip},
     status::{self, AudioWatch, Network, NetworkWatch, Privacy, TaskbarButtons, Volume},
     system::{self, Battery},
-    tray::{self, IconKey, TrayClick, TrayHost, TrayIcon},
+    tray::{IconKey, TrayClick, TrayHost, TrayIcon},
     watch::RegistryWatch,
 };
 use std::{
@@ -371,10 +372,114 @@ pub(super) fn shelf_program(path: &str) -> Option<String> {
 
 /// Whether a shelf item stands for `icon`'s app, so the tray need not show it.
 pub(super) fn shelf_claims(shelf: &[ShelfItem], icon: &TrayIcon) -> bool {
-    !icon.program.is_empty()
-        && shelf
-            .iter()
-            .any(|item| item.program.as_deref() == Some(icon.program.as_str()))
+    shelf.iter().any(|item| item.claims(icon))
+}
+
+impl ShelfItem {
+    fn claims(&self, icon: &TrayIcon) -> bool {
+        match &self.program {
+            Some(program) => !program.is_empty() && *program == icon.program,
+            None => self
+                .script()
+                .is_some_and(|script| names_script(&icon.tip, &script)),
+        }
+    }
+
+    /// The file name of a script or document (`leftright.ahk`, lowercase): its
+    /// icon belongs to the program that runs it, but is named after it.
+    fn script(&self) -> Option<String> {
+        let path = std::path::Path::new(&self.path);
+        (self.program.is_none() && path.extension().is_some())
+            .then(|| path.file_name())
+            .flatten()
+            .map(|name| name.to_string_lossy().to_lowercase())
+    }
+}
+
+/// Whether a tooltip starts with the file name `script`.
+fn names_script(tip: &str, script: &str) -> bool {
+    tip.trim_start()
+        .to_lowercase()
+        .strip_prefix(script)
+        .is_some_and(|rest| !rest.starts_with(char::is_alphanumeric))
+}
+
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Explorer joins an icon's description and its tooltip, which often both start
+/// with the app's name ("App - Ready. App - Busy"): the name is enough then.
+fn overflow_label(name: &str) -> String {
+    let line = name.lines().next().unwrap_or_default().trim();
+    match line.split_once(" - ") {
+        Some((app, rest)) if !app.is_empty() && rest.contains(app) => app.to_owned(),
+        _ => line.to_owned(),
+    }
+}
+
+/// Tells which of Explorer's tray icons (`navalia_shell::overflow`) stand for
+/// an app that Navalia already shows, on its bar, its shelf or in the list.
+pub(crate) struct KnownApps {
+    tips: Vec<String>,
+    programs: std::collections::HashSet<String>,
+    scripts: Vec<String>,
+    /// Icons that cannot be clicked here, but know their app and its picture.
+    silent: Vec<TrayIcon>,
+}
+
+impl KnownApps {
+    fn new(host: Vec<TrayIcon>, shelf: &[ShelfItem]) -> Self {
+        let (active, silent): (Vec<_>, Vec<_>) =
+            host.into_iter().partition(|icon| icon.callback != 0);
+        Self {
+            tips: active.iter().map(|icon| icon.tip.clone()).collect(),
+            programs: active
+                .into_iter()
+                .map(|icon| icon.program)
+                .chain(shelf.iter().filter_map(|item| item.program.clone()))
+                .chain(["navalia.exe".to_owned(), "explorer.exe".to_owned()])
+                .filter(|program| !program.is_empty())
+                .collect(),
+            scripts: shelf.iter().filter_map(ShelfItem::script).collect(),
+            silent,
+        }
+    }
+
+    /// These programs' icons are on the bar too.
+    fn and_programs(mut self, programs: impl Iterator<Item = String>) -> Self {
+        self.programs.extend(programs);
+        self
+    }
+
+    /// The icon with its label, or `None` when its app is already shown.
+    pub(crate) fn admit(&self, mut icon: OverflowIcon) -> Option<(String, OverflowIcon)> {
+        let name = one_line(&icon.name);
+        let silent = self.silent.iter().find(|silent| {
+            let tip = one_line(&silent.tip);
+            !tip.is_empty() && name.contains(&tip)
+        });
+        if let Some(silent) = silent {
+            icon.programs = vec![silent.program.clone()];
+            icon.pid = silent.owner_pid;
+            if let Some(image) = &silent.image {
+                icon.image = Some(image.as_ref().clone());
+            }
+        }
+        let known = name.is_empty()
+            || name == "Navalia"
+            || self.tips.iter().any(|tip| same_tip(tip, &icon.name))
+            || self
+                .scripts
+                .iter()
+                .any(|script| names_script(&icon.name, script))
+            || icon
+                .programs
+                .iter()
+                .any(|program| self.programs.contains(program));
+        let label = silent.map_or_else(|| overflow_label(&icon.name), TrayIcon::display_name);
+        (!known).then_some((label, icon))
+    }
 }
 
 /// Network, volume and taskbar buttons, read only when Windows reports a change.
@@ -774,8 +879,13 @@ pub struct MenuBar {
     /// Other apps' notification-area icons, received while the bar lives.
     tray_host: Option<TrayHost>,
     tray_items: Vec<TrayIcon>,
+    /// The icons only Explorer knows that the user placed on the bar.
+    explorers_items: Vec<TrayIcon>,
+    explorers_read: Option<Instant>,
     tray_order: Vec<String>,
     tray_press: Option<(IconKey, f32, f32)>,
+    /// The icon being dragged, when it comes from the arrow's list.
+    tray_pulled: Option<TrayIcon>,
     tray_dragging: bool,
     tray_marker: Option<ShapeVisual>,
     tray_drag_preview: Option<TrayDragPreview>,
@@ -1193,10 +1303,13 @@ impl MenuBar {
             audio: AudioWatch::new(hwnd.0 as isize, AUDIO_CHANGED),
             tray_host: TrayHost::start(hwnd.0 as isize, TRAY_ICONS_CHANGED),
             tray_items: Vec::new(),
+            explorers_items: Vec::new(),
+            explorers_read: None,
             tray_icons: HashMap::new(),
             tray_last_click: None,
             tray_order: Vec::new(),
             tray_press: None,
+            tray_pulled: None,
             tray_dragging: false,
             tray_marker: None,
             tray_drag_preview: None,
@@ -1420,9 +1533,8 @@ impl MenuBar {
     }
 
     /// The live tray icon a shelf entry stands in for, if its program has one.
-    pub(super) fn shelf_tray_icon(&self, program: Option<&str>) -> Option<&TrayIcon> {
-        let program = program?;
-        self.tray_items.iter().find(|icon| icon.program == program)
+    pub(super) fn shelf_tray_icon(&self, item: &ShelfItem) -> Option<&TrayIcon> {
+        self.tray_items.iter().find(|icon| item.claims(icon))
     }
 
     pub(super) fn is_hidden(&self, key: &str) -> bool {

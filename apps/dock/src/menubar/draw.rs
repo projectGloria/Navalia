@@ -2016,12 +2016,14 @@ pub(super) fn island_surface(
     let silhouette = gfx.island_mask(island_width, island_height, scale)?;
     content.InsertAtTop(&island_shadow(c, &silhouette.cast()?, size, geometry)?)?;
 
-    let tint = match (look.light, look.glass) {
-        (true, true) => rgba(247, 249, 252, 243),
-        (false, true) => rgba(7, 9, 13, 242),
-        (true, false) => rgba(247, 249, 252, 255),
-        (false, false) => rgba(10, 12, 17, 255),
-    };
+    let tint = crate::appearance::taskbar_fill(look.light, look.glass).unwrap_or(
+        match (look.light, look.glass) {
+            (true, true) => rgba(247, 249, 252, 243),
+            (false, true) => rgba(7, 9, 13, 242),
+            (true, false) => rgba(247, 249, 252, 255),
+            (false, false) => rgba(10, 12, 17, 255),
+        },
+    );
     if look.glass {
         // The backdrop cannot be used as a mask-brush source. Inset its
         // rounded clip so it stays entirely inside the curved silhouette.

@@ -19,11 +19,12 @@ use windows::{
             CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
             TreeScope_Descendants, UIA_AutomationIdPropertyId, UIA_InvokePatternId,
         },
+        UI::WindowsAndMessaging::FindWindowExW,
     },
-    core::{BSTR, Result},
+    core::{BSTR, PCWSTR, Result, w},
 };
 
-struct ComGuard(bool);
+pub(crate) struct ComGuard(pub(crate) bool);
 
 impl Drop for ComGuard {
     fn drop(&mut self) {
@@ -38,9 +39,11 @@ impl Drop for ComGuard {
 /// (the chevron, the input indicator, network, volume, clock and so on).
 const SYSTEM_TRAY_BUTTON: &str = "SystemTrayIcon";
 
+/// The taskbar's child window that hosts its XAML buttons.
+pub(crate) const XAML_HOST: PCWSTR = w!("Windows.UI.Composition.DesktopWindowContentBridge");
+
 /// Presses the hidden-icons chevron of Explorer's taskbar. Returns false when
-/// the button cannot be found or pressed (Windows 10, or no hidden icons), so
-/// the caller can fall back to the keyboard.
+/// the button cannot be found or pressed (Windows 10, or no hidden icons).
 ///
 /// Call it off the UI thread: UI Automation waits on Explorer.
 pub(crate) fn press() -> bool {
@@ -59,7 +62,10 @@ unsafe fn press_in(tray: HWND) -> Result<bool> {
     unsafe {
         let automation: IUIAutomation =
             CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
-        let root = automation.ElementFromHandle(tray)?;
+        // While the taskbar is auto-hidden, UI Automation leaves the buttons
+        // out of the taskbar's own tree; their host window still lists them.
+        let host = FindWindowExW(Some(tray), None, XAML_HOST, None).unwrap_or(tray);
+        let root = automation.ElementFromHandle(host)?;
         let condition = automation.CreatePropertyCondition(
             UIA_AutomationIdPropertyId,
             &VARIANT::from(BSTR::from(SYSTEM_TRAY_BUTTON)),

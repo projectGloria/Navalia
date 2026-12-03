@@ -1,5 +1,51 @@
 use super::*;
 
+/// Where an icon dropped at `x` goes among the tray icons, and the edge to mark.
+/// One from the arrow's list (`anywhere`) may be dropped on any part of the bar.
+pub(super) fn tray_slot_at(
+    zones: &[(f32, f32, Action)],
+    x: f32,
+    anywhere: bool,
+) -> Option<(usize, f32)> {
+    let mut end = None;
+    for (left, right, action) in zones {
+        if let Action::TrayItem(index) = action {
+            if !anywhere && end.is_none() && x < left - 12.0 {
+                return None;
+            }
+            if x < (left + right) * 0.5 {
+                return Some((*index, *left));
+            }
+            end = Some((index + 1, *right));
+        }
+    }
+    if anywhere {
+        return end.or_else(|| {
+            let arrow = zones.iter().find(|zone| zone.2 == Action::HiddenIcons);
+            Some((0, arrow?.1))
+        });
+    }
+    end.filter(|(_, edge)| x <= edge + 12.0)
+}
+
+/// The icons' order once `key` is placed at `slot`.
+pub(super) fn order_with(
+    keys: impl Iterator<Item = String>,
+    key: &str,
+    slot: usize,
+) -> Vec<String> {
+    let mut order: Vec<_> = keys.collect();
+    let slot = slot.min(order.len());
+    order.insert(slot, key.to_owned());
+    let mut index = 0;
+    // It may have come to the bar by itself meanwhile.
+    order.retain(|entry| {
+        index += 1;
+        entry != key || index - 1 == slot
+    });
+    order
+}
+
 impl MenuBar {
     pub fn press_tray(&mut self, gfx: &Gfx, x: f32, y: f32) -> bool {
         self.ignore_tray_release = false;
@@ -10,10 +56,30 @@ impl MenuBar {
             .look
             .as_ref()
             .and_then(|look| look.tray_items.get(*index))
+            .cloned()
         else {
             return false;
         };
+        self.hold_tray_icon(gfx, &icon, x, y);
+        true
+    }
+
+    /// Goes on with a drag of `icon` that began in the arrow's list.
+    pub fn pull_tray_icon(&mut self, gfx: &Gfx, icon: TrayIcon) {
+        let (x, y) = cursor_anchor();
+        self.hold_tray_icon(
+            gfx,
+            &icon,
+            (x - self.bounds.left) as f32,
+            (y - (self.bounds.bottom - self.visual_height)) as f32,
+        );
+        self.tray_pulled = Some(icon);
+        self.tray_dragging = true;
+    }
+
+    fn hold_tray_icon(&mut self, gfx: &Gfx, icon: &TrayIcon, x: f32, y: f32) {
         self.tray_press = Some((icon.key, x, y));
+        self.tray_pulled = None;
         let scale = self.look.as_ref().map_or(1.0, |look| look.scale);
         let side = (28.0 * scale).round().max(1.0) as i32;
         let (screen_x, screen_y) = cursor_anchor();
@@ -60,7 +126,6 @@ impl MenuBar {
         unsafe {
             SetTimer(Some(self.hwnd), TRAY_DRAG_TIMER, 16, None);
         }
-        true
     }
 
     fn place_tray_preview(&self) {
@@ -156,19 +221,7 @@ impl MenuBar {
         {
             return None;
         }
-        let mut end = None;
-        for (left, right, action) in &self.zones {
-            if let Action::TrayItem(index) = action {
-                if end.is_none() && x < left - 12.0 {
-                    return None;
-                }
-                if x < (left + right) * 0.5 {
-                    return Some((*index, *left));
-                }
-                end = Some((index + 1, *right));
-            }
-        }
-        end.filter(|(_, edge)| x <= edge + 12.0)
+        tray_slot_at(&self.zones, x, self.tray_pulled.is_some())
     }
 
     pub fn release_tray(&mut self, point: (f32, f32), polled: bool) -> (bool, Option<TrayDrop>) {
@@ -178,6 +231,8 @@ impl MenuBar {
         let (x, y) = point;
         self.move_tray_drag(x, y);
         self.tray_press = None;
+        let slot = self.tray_slot(x, y);
+        let pulled = self.tray_pulled.take();
         let dragging = std::mem::take(&mut self.tray_dragging);
         TRAY_DRAGGING.store(false, Ordering::Relaxed);
         self.ignore_tray_release = polled && dragging;
@@ -192,6 +247,19 @@ impl MenuBar {
                 SetCursor(Some(cursor));
             }
         }
+        if let Some(icon) = pulled {
+            let drop = slot.map(|(slot, _)| {
+                let key = icon.preference_key();
+                let items = self.look.as_ref().map_or(&[][..], |look| &look.tray_items);
+                let order = order_with(items.iter().map(TrayIcon::preference_key), &key, slot);
+                if matches!(icon.key, IconKey::Explorers(_)) {
+                    self.explorers_items.retain(|item| item.key != icon.key);
+                    self.explorers_items.push(icon);
+                }
+                TrayDrop::Reorder(order)
+            });
+            return (dragging, drop);
+        }
         let drop = dragging.then(|| {
             let items = &self.look.as_ref()?.tray_items;
             let from = items.iter().position(|icon| icon.key == key)?;
@@ -205,7 +273,7 @@ impl MenuBar {
             }) {
                 return Some(TrayDrop::Overflow(items[from].preference_key()));
             }
-            let (raw_slot, _) = self.tray_slot(x, y)?;
+            let (raw_slot, _) = slot?;
             let insert = raw_slot
                 .saturating_sub(usize::from(from < raw_slot))
                 .min(items.len().saturating_sub(1));
@@ -645,21 +713,35 @@ impl MenuBar {
                     }
                     _ => None,
                 });
-                let shown: std::collections::HashSet<_> = shown.map(|icon| icon.key).collect();
+                let shown: Vec<_> = shown.collect();
+                let placed = shown
+                    .iter()
+                    .filter(|icon| matches!(icon.key, IconKey::Explorers(_)))
+                    .map(|icon| icon.program.clone());
+                let host = self
+                    .tray_host
+                    .as_ref()
+                    .map_or_else(Vec::new, TrayHost::peek);
+                let known = KnownApps::new(host, &self.shelf).and_programs(placed);
+                let shown: std::collections::HashSet<_> =
+                    shown.into_iter().map(|icon| icon.key).collect();
                 let icons = self
                     .tray_items
                     .iter()
-                    .filter(|icon| !shown.contains(&icon.key) && !shelf_claims(&self.shelf, icon))
+                    .filter(|icon| {
+                        !shown.contains(&icon.key)
+                            && icon.program != "navalia.exe"
+                            && !shelf_claims(&self.shelf, icon)
+                    })
                     .cloned()
                     .collect();
                 Some(Outside::TrayOverflow {
-                    gfx: gfx.clone(),
                     icons,
+                    known,
                     anchor: POINT {
                         x: anchor.0,
                         y: anchor.1 - 6,
                     },
-                    dark: !crate::appearance::menu_bar_light(),
                 })
             }
             // Windows' own pages list which apps use each device.
@@ -720,7 +802,12 @@ impl MenuBar {
         } else {
             TrayClick::Left
         };
-        if tray::click(item, kind, cursor_anchor()) {
+        let pointer = cursor_anchor();
+        let anchor = POINT {
+            x: pointer.0,
+            y: self.bounds.top - 6,
+        };
+        if crate::app::click_tray_icon(item, kind, pointer, anchor) {
             return true;
         }
         if let Some(host) = &self.tray_host {

@@ -18,12 +18,69 @@ pub(super) fn tray_apps(icons: Vec<TrayIcon>) -> Vec<TrayIcon> {
         .collect()
 }
 
+/// How often the icons only Explorer knows are read again, and while one the
+/// user placed on the bar is missing (its app may be starting).
+const EXPLORERS_INTERVAL: Duration = Duration::from_secs(30);
+const EXPLORERS_RETRY: Duration = Duration::from_secs(5);
+
 impl MenuBar {
+    /// Has the icons only Explorer knows read again when some belong on the
+    /// bar; `set_explorers_items` gets them.
+    fn read_explorers_items(&mut self) {
+        let mut wanted = self
+            .tray_order
+            .iter()
+            .filter(|key| {
+                key.ends_with(navalia_shell::tray::EXPLORERS_SUFFIX) && !self.is_hidden(key)
+            })
+            .peekable();
+        if wanted.peek().is_none() {
+            return;
+        }
+        let complete = wanted.all(|key| {
+            self.explorers_items
+                .iter()
+                .any(|item| item.preference_key() == *key)
+        });
+        let interval = if complete {
+            EXPLORERS_INTERVAL
+        } else {
+            EXPLORERS_RETRY
+        };
+        if self
+            .explorers_read
+            .is_some_and(|read| read.elapsed() < interval)
+        {
+            return;
+        }
+        self.explorers_read = Some(Instant::now());
+        let host = self
+            .tray_host
+            .as_ref()
+            .map_or_else(Vec::new, TrayHost::peek);
+        crate::app::read_explorers_icons(
+            KnownApps::new(host, &self.shelf),
+            self.tray_order.clone(),
+        );
+    }
+
+    pub fn set_explorers_items(&mut self, gfx: &Gfx, items: Vec<TrayIcon>) -> Result<()> {
+        let same = self.explorers_items.len() == items.len()
+            && self
+                .explorers_items
+                .iter()
+                .zip(&items)
+                .all(|(old, new)| old.same_visual(new));
+        self.explorers_items = items;
+        if same { Ok(()) } else { self.refresh(gfx) }
+    }
+
     pub fn tray_changed(&mut self, gfx: &Gfx) -> Result<()> {
         let Some(host) = &self.tray_host else {
             return Ok(());
         };
         let items = tray_apps(host.icons());
+        self.read_explorers_items();
         // Apps rewrite their tooltips often (a download's progress every
         // second); the bar does not show them, so update in place with no redraw.
         if self.tray_items.len() == items.len()
@@ -36,8 +93,12 @@ impl MenuBar {
             self.tray_items = items;
             return Ok(());
         }
-        self.tray_icons
-            .retain(|id, _| items.iter().any(|item| item.id() == *id));
+        self.tray_icons.retain(|id, _| {
+            items
+                .iter()
+                .chain(&self.explorers_items)
+                .any(|item| item.id() == *id)
+        });
         self.tray_items = items;
         self.refresh(gfx)
     }
@@ -309,6 +370,7 @@ impl MenuBar {
             return Ok(());
         };
         self.dirty = false;
+        self.read_explorers_items();
         let active_providers = self.target_providers();
         let track = self.media.as_ref().and_then(media::Watch::snapshot);
         self.panel = available_panel(
@@ -336,6 +398,7 @@ impl MenuBar {
         let mut tray_items: Vec<_> = self
             .tray_items
             .iter()
+            .chain(&self.explorers_items)
             .filter(|item| {
                 (item.shown() || tray_order.contains_key(item.preference_key().as_str()))
                     && !self.is_hidden(&item.preference_key())
@@ -366,7 +429,7 @@ impl MenuBar {
             dock_cutout: self.dock_cutout,
             taskbar_backdrop: self.taskbar_backdrop,
             material: appearance.material,
-            light: appearance.light,
+            light: appearance::menu_bar_light(),
             glass: appearance.glass,
             clock: system::clock_text(),
             input: system::input_language(),
@@ -391,7 +454,7 @@ impl MenuBar {
             shelf_tray: self
                 .shelf
                 .iter()
-                .map(|item| self.shelf_tray_icon(item.program.as_deref()).cloned())
+                .map(|item| self.shelf_tray_icon(item).cloned())
                 .collect(),
         };
         self.apply_look(gfx, look)

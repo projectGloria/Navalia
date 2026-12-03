@@ -30,7 +30,7 @@ pub fn display_name(parsing_name: &str) -> String {
         })
 }
 
-fn file_description(path: &str) -> Option<String> {
+pub(crate) fn file_description(path: &str) -> Option<String> {
     let path = HSTRING::from(path);
     // SAFETY: The buffer has the size requested by the API, and pointers
     // returned by VerQueryValueW refer to it while it remains alive.

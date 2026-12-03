@@ -58,13 +58,12 @@ pub struct Strings {
     pub remove_from_dock: &'static str,
     /// A menu bar icon's right-click menu: hide that icon.
     pub show_on_menu_bar: &'static str,
+    pub no_hidden_icons: &'static str,
     pub hide_from_menu_bar: &'static str,
     pub remove_from_shelf: &'static str,
     /// A tray icon's right-click menu: the app's own menu.
     pub app_menu: &'static str,
     pub volume_mixer: &'static str,
-    pub windows_tray: &'static str,
-    pub show_windows_taskbar: &'static str,
     pub shell_operation_failed: &'static str,
     pub keyboard_settings: &'static str,
     pub keyboard: &'static str,

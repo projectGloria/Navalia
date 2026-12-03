@@ -740,8 +740,13 @@ impl Gfx {
     }
 
     /// How many windows an app has: only the number, with no pill behind it.
-    /// A thin dark edge keeps it readable on a light icon.
-    pub fn count_brush(&self, count: usize, scale: f32) -> Result<LabelBrush> {
+    /// A thin dark edge keeps it readable on any icon.
+    pub fn count_brush(
+        &self,
+        count: usize,
+        scale: f32,
+        color: windows::UI::Color,
+    ) -> Result<LabelBrush> {
         let fonts = self.count_font.get_or_init(|| {
             load_count_font(&self.dwrite)
                 .inspect_err(|error| {
@@ -758,7 +763,7 @@ impl Gfx {
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
-                14.0 * scale,
+                16.0 * scale,
                 w!(""),
             )?;
             let layout = self
@@ -768,15 +773,19 @@ impl Gfx {
             layout.GetMetrics(&mut metrics)?;
             (layout, metrics)
         };
-        let edge = scale.max(1.0);
+        let edge = (1.75 * scale).max(1.5);
         let pad = edge.ceil() + 1.0;
         let width = (metrics.width + 2.0 * pad).ceil();
         let height = (metrics.height + 2.0 * pad).ceil();
         let brush = self.draw(width as u32, height as u32, |dc| {
             // SAFETY: The brushes and the layout live through the drawing calls.
             unsafe {
-                let dark = dc.CreateSolidColorBrush(&rgb(0.0, 0.0, 0.0, 0.5), None)?;
-                let white = dc.CreateSolidColorBrush(&WHITE, None)?;
+                let dark = dc.CreateSolidColorBrush(&rgb(0.0, 0.0, 0.0, 0.8), None)?;
+                let channel = |value: u8| f32::from(value) / 255.0;
+                let ink = dc.CreateSolidColorBrush(
+                    &rgb(channel(color.R), channel(color.G), channel(color.B), 1.0),
+                    None,
+                )?;
                 let text = |x: f32, y: f32, ink: &_| {
                     dc.DrawTextLayout(
                         Vector2 {
@@ -788,11 +797,11 @@ impl Gfx {
                         D2D1_DRAW_TEXT_OPTIONS_NONE,
                     );
                 };
-                for step in 0..8 {
-                    let (y, x) = (step as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
+                for step in 0..16 {
+                    let (y, x) = (step as f32 * std::f32::consts::FRAC_PI_8).sin_cos();
                     text(x * edge, y * edge, &dark);
                 }
-                text(0.0, 0.0, &white);
+                text(0.0, 0.0, &ink);
             }
             Ok(())
         })?;

@@ -54,7 +54,7 @@ fn independent_windows() -> windows::core::Result<Vec<(isize, u32)>> {
     Ok(windows)
 }
 
-fn window_pid(window: isize) -> u32 {
+pub(crate) fn window_pid(window: isize) -> u32 {
     let mut pid = 0;
     // SAFETY: Read-only query; a destroyed window yields zero.
     unsafe {
@@ -63,11 +63,11 @@ fn window_pid(window: isize) -> u32 {
     pid
 }
 
-fn protected_pid(pid: u32, own: u32, shell: u32) -> bool {
+pub(crate) fn protected_pid(pid: u32, own: u32, shell: u32) -> bool {
     pid <= 4 || pid == own || pid == shell
 }
 
-fn shared_host(image: &str) -> bool {
+pub(crate) fn shared_host(image: &str) -> bool {
     matches!(
         image
             .rsplit('\\')
