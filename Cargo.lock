@@ -2186,7 +2186,7 @@ dependencies = [
 
 [[package]]
 name = "navalia"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "anyhow",
  "navalia-config",
@@ -2204,7 +2204,7 @@ dependencies = [
 
 [[package]]
 name = "navalia-config"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "serde",
  "serde_json",
@@ -2213,11 +2213,11 @@ dependencies = [
 
 [[package]]
 name = "navalia-core"
-version = "0.2.7"
+version = "0.2.8"
 
 [[package]]
 name = "navalia-settings"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "base64 0.23.1",
  "navalia-config",
@@ -2233,7 +2233,7 @@ dependencies = [
 
 [[package]]
 name = "navalia-shell"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "serde",
  "thiserror 2.0.21",

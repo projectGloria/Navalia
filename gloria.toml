@@ -1,6 +1,6 @@
 id = "Navalia"
 name = "Navalia"
-version = "0.2.7"
+version = "0.2.8"
 main_exe = "Navalia.exe"
 icon = "assets/brand/navalia.ico"
 accent = "#38bdf8"
