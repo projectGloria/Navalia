@@ -910,6 +910,23 @@ impl MenuBar {
                 Action::TrayItem(idx),
             ));
         }
+        let (marker, _) = retained_rounded_box(
+            c,
+            &layers,
+            0.0,
+            0.0,
+            px(2.0),
+            tray_side,
+            px(1.0),
+            if effective_light {
+                rgba(35, 75, 160, 255)
+            } else {
+                rgba(180, 210, 255, 255)
+            },
+            None,
+        )?;
+        marker.SetIsVisible(false)?;
+        self.tray_marker = Some(marker);
         let left_wing_end = tray_spans
             .last()
             .map_or(tray_start, |(_, icon_right)| *icon_right + tray_gap);

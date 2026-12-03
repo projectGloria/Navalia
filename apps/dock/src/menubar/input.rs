@@ -74,8 +74,8 @@ impl MenuBar {
                 let _ = SetWindowPos(
                     preview.window,
                     Some(HWND_TOPMOST),
-                    x + 5,
-                    y - preview.side - 5,
+                    x - preview.side / 2,
+                    y - preview.side / 2,
                     0,
                     0,
                     SWP_NOACTIVATE | SWP_NOSIZE | SWP_SHOWWINDOW,
@@ -129,8 +129,46 @@ impl MenuBar {
         }
         if self.tray_dragging {
             self.place_tray_preview();
+            if let Some(marker) = &self.tray_marker {
+                let slot = self.tray_slot(x, y);
+                if let Some((_, edge)) = slot {
+                    let height = (self.bounds.bottom - self.bounds.top) as f32;
+                    let scale = self.look.as_ref().map_or(1.0, |look| look.scale);
+                    let _ = marker.SetOffset(Vector3::new(
+                        edge,
+                        self.visual_height as f32 - height / 2.0 - 8.0 * scale,
+                        0.0,
+                    ));
+                }
+                let _ = marker.SetIsVisible(slot.is_some());
+            }
         }
         true
+    }
+
+    fn tray_slot(&self, x: f32, y: f32) -> Option<(usize, f32)> {
+        let bar_y = (self.bounds.top - (self.bounds.bottom - self.visual_height)) as f32;
+        if !(bar_y - 14.0..self.visual_height as f32 + 8.0).contains(&y)
+            || self
+                .zones
+                .iter()
+                .any(|(l, r, a)| *a == Action::HiddenIcons && (*l - 4.0..*r + 4.0).contains(&x))
+        {
+            return None;
+        }
+        let mut end = None;
+        for (left, right, action) in &self.zones {
+            if let Action::TrayItem(index) = action {
+                if end.is_none() && x < left - 12.0 {
+                    return None;
+                }
+                if x < (left + right) * 0.5 {
+                    return Some((*index, *left));
+                }
+                end = Some((index + 1, *right));
+            }
+        }
+        end.filter(|(_, edge)| x <= edge + 12.0)
     }
 
     pub fn release_tray(&mut self, point: (f32, f32), polled: bool) -> (bool, Option<TrayDrop>) {
@@ -143,6 +181,9 @@ impl MenuBar {
         let dragging = std::mem::take(&mut self.tray_dragging);
         TRAY_DRAGGING.store(false, Ordering::Relaxed);
         self.ignore_tray_release = polled && dragging;
+        if let Some(marker) = &self.tray_marker {
+            let _ = marker.SetIsVisible(false);
+        }
         self.tray_drag_preview = None;
         // SAFETY: Stops this bar's timer and restores the shared cursor.
         unsafe {
@@ -164,21 +205,7 @@ impl MenuBar {
             }) {
                 return Some(TrayDrop::Overflow(items[from].preference_key()));
             }
-            let tray_zones: Vec<(f32, f32)> = self
-                .zones
-                .iter()
-                .filter_map(|(left, right, action)| {
-                    matches!(action, Action::TrayItem(_)).then_some((*left, *right))
-                })
-                .collect();
-            let (first_left, last_right) = (tray_zones.first()?.0, tray_zones.last()?.1);
-            if x < first_left - 12.0 || x > last_right + 12.0 {
-                return None;
-            }
-            let raw_slot = tray_zones
-                .iter()
-                .take_while(|(left, right)| x >= (left + right) * 0.5)
-                .count();
+            let (raw_slot, _) = self.tray_slot(x, y)?;
             let insert = raw_slot
                 .saturating_sub(usize::from(from < raw_slot))
                 .min(items.len().saturating_sub(1));
@@ -622,7 +649,7 @@ impl MenuBar {
                 let icons = self
                     .tray_items
                     .iter()
-                    .filter(|icon| !shown.contains(&icon.key))
+                    .filter(|icon| !shown.contains(&icon.key) && !shelf_claims(&self.shelf, icon))
                     .cloned()
                     .collect();
                 Some(Outside::TrayOverflow {

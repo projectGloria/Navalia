@@ -47,6 +47,7 @@ pub(super) const TEXT: Strings = Strings {
     jump_frequent: "अक्सर इस्तेमाल हुए",
     jump_recent: "हाल के",
     jump_tasks: "कार्य",
+    show_on_menu_bar: "मेन्यू बार पर दिखाएँ",
     hide_from_menu_bar: "मेनू बार से छिपाएँ",
     remove_from_shelf: "शेल्फ़ से हटाएँ",
     volume_mixer: "??????? ??????",

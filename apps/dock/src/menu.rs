@@ -295,6 +295,7 @@ struct Popup {
     width: f32,
     height: f32,
     scale: f32,
+    opening_pointer: Option<POINT>,
     hot: Option<usize>,
     opened: Instant,
     armed: bool,
@@ -551,6 +552,12 @@ impl Popup {
             (screen.bottom - margin - h).max(screen.top + margin),
         );
 
+        let mut pointer = POINT::default();
+        // SAFETY: The output points to a local POINT.
+        let opening_pointer =
+            unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pointer) }
+                .ok()
+                .map(|()| pointer);
         let hwnd = create_window(dark)?;
         // SAFETY: `hwnd` is the live window created above.
         let target = unsafe {
@@ -593,6 +600,7 @@ impl Popup {
             width,
             height,
             scale,
+            opening_pointer,
             hot: None,
             opened: Instant::now(),
             armed: false,
@@ -664,6 +672,10 @@ impl Popup {
                 Handled::Yes
             }
             WM_MOUSEMOVE if own => {
+                if self.opening_pointer == Some(msg.pt) {
+                    return Handled::Yes;
+                }
+                self.opening_pointer = None;
                 let hot = self.row_at(x, y);
                 if hot.is_some() || !self.inside(x, y) {
                     self.set_hot(hot);

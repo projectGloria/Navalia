@@ -47,6 +47,7 @@ pub(super) const TEXT: Strings = Strings {
     jump_frequent: "متكررة",
     jump_recent: "حديثة",
     jump_tasks: "المهام",
+    show_on_menu_bar: "إظهار في شريط القوائم",
     hide_from_menu_bar: "إخفاء من شريط القوائم",
     remove_from_shelf: "إزالة من الرف",
     volume_mixer: "???? ????? ?????",

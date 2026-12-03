@@ -142,20 +142,23 @@ pub(super) fn run_outside(outside: Outside) {
             dark,
         } => {
             let open_windows_tray = || launcher::toggle_hidden_icons((anchor.x, anchor.y + 6));
-            if icons.is_empty() {
-                open_windows_tray();
-                return;
-            }
+
             const WINDOWS_TRAY: u32 = u32::MAX;
             const WINDOWS_TASKBAR: u32 = u32::MAX - 1;
             let mut items: Vec<_> = icons
                 .iter()
                 .enumerate()
-                .map(|(index, icon)| {
-                    MenuItem::action(index as u32 + 1, icon.display_name().replace('&', "&&"))
+                .map(|(index, icon)| MenuItem::Action {
+                    command: index as u32 + 1,
+                    label: icon.display_name().replace('&', "&&"),
+                    checked: false,
+                    enabled: true,
+                    icon: icon.image.as_deref().cloned(),
                 })
                 .collect();
-            items.push(MenuItem::Separator);
+            if !items.is_empty() {
+                items.push(MenuItem::Separator);
+            }
             items.push(MenuItem::action(WINDOWS_TRAY, text().windows_tray));
             items.push(MenuItem::action(
                 WINDOWS_TASKBAR,
@@ -185,6 +188,31 @@ pub(super) fn run_outside(outside: Outside) {
             if let Some(icon) =
                 chosen.and_then(|command| icons.get(command.saturating_sub(1) as usize))
             {
+                let actions = [
+                    MenuItem::action(1, text().app_menu),
+                    MenuItem::action(2, text().show_on_menu_bar),
+                ];
+                with_app("open tray actions", |app| {
+                    app.menu_open = true;
+                    Ok(())
+                });
+                let action = menu::show(
+                    &gfx,
+                    main_window(),
+                    &actions,
+                    anchor,
+                    dark,
+                    menu::Placement::Above,
+                );
+                with_app("close tray actions", App::after_menu);
+                if action == Some(2) {
+                    let key = icon.preference_key();
+                    with_app("show tray icon", move |app| app.show_tray_icon(key));
+                    return;
+                }
+                if action != Some(1) {
+                    return;
+                }
                 let mut point = anchor;
                 // SAFETY: The output points to a writable POINT.
                 let _ =

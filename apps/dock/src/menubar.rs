@@ -777,6 +777,7 @@ pub struct MenuBar {
     tray_order: Vec<String>,
     tray_press: Option<(IconKey, f32, f32)>,
     tray_dragging: bool,
+    tray_marker: Option<ShapeVisual>,
     tray_drag_preview: Option<TrayDragPreview>,
     ignore_tray_release: bool,
     /// Drawn pictures by icon id, with the picture's serial.
@@ -1197,6 +1198,7 @@ impl MenuBar {
             tray_order: Vec::new(),
             tray_press: None,
             tray_dragging: false,
+            tray_marker: None,
             tray_drag_preview: None,
             ignore_tray_release: false,
             hidden: Vec::new(),

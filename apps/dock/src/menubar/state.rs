@@ -4,16 +4,26 @@ pub(super) fn same_volume_indicator(old: Option<Volume>, new: Option<Volume>) ->
     old.map(|v| (v.level, v.muted)) == new.map(|v| (v.level, v.muted))
 }
 
+pub(super) fn tray_apps(icons: Vec<TrayIcon>) -> Vec<TrayIcon> {
+    let mut programs = std::collections::HashSet::new();
+    let mut candidates: Vec<_> = icons
+        .into_iter()
+        .filter(|icon| !icon.hidden && icon.callback != 0)
+        .collect();
+    // Prefer an actionable picture when an app registers several icons.
+    candidates.sort_by_key(|icon| icon.image.is_none());
+    candidates
+        .into_iter()
+        .filter(|icon| icon.program.is_empty() || programs.insert(icon.program.clone()))
+        .collect()
+}
+
 impl MenuBar {
     pub fn tray_changed(&mut self, gfx: &Gfx) -> Result<()> {
         let Some(host) = &self.tray_host else {
             return Ok(());
         };
-        let items: Vec<TrayIcon> = host
-            .icons()
-            .into_iter()
-            .filter(|icon| !icon.hidden && icon.callback != 0)
-            .collect();
+        let items = tray_apps(host.icons());
         // Apps rewrite their tooltips often (a download's progress every
         // second); the bar does not show them, so update in place with no redraw.
         if self.tray_items.len() == items.len()
@@ -327,7 +337,7 @@ impl MenuBar {
             .tray_items
             .iter()
             .filter(|item| {
-                item.shown()
+                (item.shown() || tray_order.contains_key(item.preference_key().as_str()))
                     && !self.is_hidden(&item.preference_key())
                     && !shelf_claims(&self.shelf, item)
             })

@@ -303,8 +303,9 @@ fn apply(
             true
         }
         (NIM_SETVERSION, Some(index)) => {
+            let changed = icons[index].version != notify.version;
             icons[index].version = notify.version;
-            false
+            changed
         }
         (NIM_ADD | NIM_MODIFY, Some(index)) => update(&mut icons[index], notify, image, serial),
         // Explorer refuses an add it already has: icons re-sent after
@@ -318,8 +319,8 @@ fn apply(
             true
         }
         // A change to an icon added before the host existed: kept if
-        // Explorer knows it and the call says where its clicks go.
-        (NIM_MODIFY, None) if accepted && notify.flags & NIF_MESSAGE != 0 => {
+        // Explorer knows it. Picture and callback may arrive in separate updates.
+        (NIM_MODIFY, None) if accepted && notify.flags & (NIF_MESSAGE | NIF_ICON) != 0 => {
             icons.push(new_icon(notify, image, serial));
             true
         }
@@ -1058,7 +1059,15 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             {
                 let accepted = answer.is_some_and(|result| result.0 != 0);
                 note(&notify, accepted);
-                // Without Explorer, the call still reached a tray: ours.
+                // Explorer can reject a duplicate after our TaskbarCreated broadcast.
+                // The app must see its registration succeed here to finish setup.
+                if notify.message == NIM_ADD
+                    && notify.hwnd != 0
+                    && notify.flags & NIF_MESSAGE != 0
+                    && notify.callback != 0
+                {
+                    return LRESULT(1);
+                }
                 return answer.unwrap_or(LRESULT(1));
             }
             answer.unwrap_or(LRESULT(0))
@@ -1300,10 +1309,14 @@ mod tests {
         let serial = AtomicU64::new(0);
         let mut icons = Vec::new();
         let picture_only = parse_notify(&message(NIM_MODIFY, NIF_ICON, |_| {})).ok_or("x")?;
-        assert!(!apply(&mut icons, &picture_only, image(1), true, &serial));
+        assert!(!apply(&mut icons, &picture_only, image(1), false, &serial));
         let full = parse_notify(&message(NIM_MODIFY, NIF_MESSAGE | NIF_ICON, |_| {})).ok_or("x")?;
         assert!(!apply(&mut icons, &full, image(1), false, &serial));
-        assert!(apply(&mut icons, &full, image(1), true, &serial));
+        assert!(apply(&mut icons, &picture_only, image(1), true, &serial));
+        assert!(!icons[0].shown());
+        let callback = parse_notify(&message(NIM_MODIFY, NIF_MESSAGE, |_| {})).ok_or("x")?;
+        assert!(apply(&mut icons, &callback, None, true, &serial));
+        assert!(icons[0].shown());
         assert_eq!(icons.len(), 1);
         Ok(())
     }

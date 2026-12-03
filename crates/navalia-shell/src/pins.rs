@@ -377,7 +377,28 @@ fn id_from_details(link: &Path, details: &LinkDetails) -> Option<String> {
 /// Requires COM to be initialized on the calling thread.
 #[must_use]
 pub fn shortcut_target(link: &Path) -> Option<String> {
-    read_link(link)?.0
+    let (target, arguments) = read_link(link)?;
+    let target = target?;
+    if Path::new(&target)
+        .file_name()?
+        .eq_ignore_ascii_case("Update.exe")
+    {
+        let mut args = arguments.trim();
+        while let Some((arg, rest)) = args.split_once(char::is_whitespace) {
+            args = rest.trim_start();
+            if arg.eq_ignore_ascii_case("--processStart")
+                || arg.eq_ignore_ascii_case("--processStartAndWait")
+            {
+                let name = if let Some(quoted) = args.strip_prefix('"') {
+                    quoted.split_once('"')?.0
+                } else {
+                    args.split_whitespace().next()?
+                };
+                return Some(name.to_owned());
+            }
+        }
+    }
+    Some(target)
 }
 
 /// `true` when Windows lists `app_id` as an app of its own rather than as a

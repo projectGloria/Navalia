@@ -47,6 +47,7 @@ pub(super) const TEXT: Strings = Strings {
     jump_frequent: "Frequentes",
     jump_recent: "Recentes",
     jump_tasks: "Tarefas",
+    show_on_menu_bar: "Mostrar na barra de menus",
     hide_from_menu_bar: "&Ocultar da barra de menus",
     remove_from_shelf: "&Remover da prateleira",
     volume_mixer: "Misturador de volume",

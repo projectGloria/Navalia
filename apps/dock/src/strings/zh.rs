@@ -47,6 +47,7 @@ pub(super) const TEXT: Strings = Strings {
     jump_frequent: "常用",
     jump_recent: "最近使用",
     jump_tasks: "任务",
+    show_on_menu_bar: "在菜单栏中显示",
     hide_from_menu_bar: "从菜单栏隐藏",
     remove_from_shelf: "从架子移除",
     volume_mixer: "?????",

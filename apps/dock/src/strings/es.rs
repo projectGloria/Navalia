@@ -47,6 +47,7 @@ pub(super) const TEXT: Strings = Strings {
     folder_unavailable: "Carpeta no disponible",
     change_folder: "&Cambiar de carpeta…",
     remove_from_dock: "&Quitar del Dock",
+    show_on_menu_bar: "Mostrar en la barra de menús",
     hide_from_menu_bar: "&Ocultar de la barra de menús",
     remove_from_shelf: "&Quitar del estante",
     volume_mixer: "Mezclador de volumen",

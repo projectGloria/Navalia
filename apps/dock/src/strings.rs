@@ -57,6 +57,7 @@ pub struct Strings {
     pub change_folder: &'static str,
     pub remove_from_dock: &'static str,
     /// A menu bar icon's right-click menu: hide that icon.
+    pub show_on_menu_bar: &'static str,
     pub hide_from_menu_bar: &'static str,
     pub remove_from_shelf: &'static str,
     /// A tray icon's right-click menu: the app's own menu.

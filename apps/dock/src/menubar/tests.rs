@@ -1672,6 +1672,41 @@ mod mascot_tests {
         assert!(shelf_spans(narrow, 3, 16.0, 14.0).is_empty());
     }
 
+    fn icon(program: &str) -> TrayIcon {
+        TrayIcon {
+            key: navalia_shell::tray::IconKey::Window { hwnd: 1, uid: 1 },
+            owner: 1,
+            owner_pid: 1,
+            program: program.to_owned(),
+            uid: 1,
+            callback: 42,
+            version: 0,
+            tip: String::new(),
+            hidden: false,
+            image: None,
+            serial: 0,
+        }
+    }
+
+    #[test]
+    fn multiple_registrations_produce_one_actionable_entry_per_program() {
+        let mut hidden = icon("discord.exe");
+        hidden.hidden = true;
+        let mut second = icon("discord.exe");
+        second.key = IconKey::Window { hwnd: 2, uid: 2 };
+        let mut inactive = icon("inactive.exe");
+        inactive.callback = 0;
+        let items = state::tray_apps(vec![
+            hidden,
+            inactive,
+            icon("discord.exe"),
+            second,
+            icon("steam.exe"),
+        ]);
+        let names: Vec<_> = items.iter().map(|icon| icon.program.as_str()).collect();
+        assert_eq!(names, ["discord.exe", "steam.exe"]);
+    }
+
     #[test]
     fn a_shelf_program_takes_its_tray_icon_and_others_stay_in_the_tray() {
         assert_eq!(
@@ -1686,19 +1721,6 @@ mod mascot_tests {
             program: shelf_program(r"C:\Program Files\Nothing\Nothing.exe"),
             icon: None,
         }];
-        let icon = |program: &str| TrayIcon {
-            key: navalia_shell::tray::IconKey::Window { hwnd: 1, uid: 1 },
-            owner: 1,
-            owner_pid: 1,
-            program: program.to_owned(),
-            uid: 1,
-            callback: 0,
-            version: 0,
-            tip: String::new(),
-            hidden: false,
-            image: None,
-            serial: 0,
-        };
         assert!(shelf_claims(&shelf, &icon("nothing.exe")));
         assert!(!shelf_claims(&shelf, &icon("discord.exe")));
         assert!(!shelf_claims(&shelf, &icon("")));

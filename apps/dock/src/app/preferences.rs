@@ -197,6 +197,23 @@ impl App {
         Ok(())
     }
 
+    pub(super) fn show_tray_icon(&mut self, key: String) -> Result<()> {
+        let saved = navalia_config::update(&navalia_config::default_path(), |saved| {
+            let mut saved = saved.unwrap_or_default();
+            saved.menu_bar_hidden_items.retain(|entry| entry != &key);
+            saved.menu_bar_tray_order.retain(|entry| entry != &key);
+            saved.menu_bar_tray_order.insert(0, key);
+            Ok(saved)
+        })?;
+        self.config.menu_bar_hidden_items = saved.menu_bar_hidden_items;
+        self.config.menu_bar_tray_order = saved.menu_bar_tray_order;
+        if let Some(bar) = &mut self.menubar {
+            bar.set_tray_order(&self.gfx, &self.config.menu_bar_tray_order)?;
+            bar.set_hidden_items(&self.gfx, &self.config.menu_bar_hidden_items)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn reorder_tray_icons(&mut self, mut order: Vec<String>) -> Result<()> {
         let saved = navalia_config::update(&navalia_config::default_path(), |saved| {
             let mut saved = saved.unwrap_or_default();

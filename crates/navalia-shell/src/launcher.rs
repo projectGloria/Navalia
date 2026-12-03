@@ -626,7 +626,7 @@ fn open_overflow() -> Option<HWND> {
     })
 }
 
-/// Opens Windows Volume Mixer (`sndvol.exe`) and positions it at the bottom-left
+/// Opens Windows Volume Mixer (`sndvol.exe`) and positions it at the bottom-right
 /// of the primary monitor, above `anchor_top` (the top of Navalia's menu bar).
 pub fn open_volume_mixer(anchor_top: i32) {
     allow_foreground();
@@ -662,7 +662,7 @@ pub fn open_volume_mixer(anchor_top: i32) {
                 return;
             };
             // `sndvol.exe` can apply its saved registry position shortly after
-            // first becoming visible; hold it at the bottom-left while it settles.
+            // first becoming visible; hold it at the bottom-right while it settles.
             let settle = Instant::now() + Duration::from_millis(300);
             let mut focused = false;
             while Instant::now() < settle {
@@ -730,19 +730,18 @@ fn find_volume_mixer_window() -> Option<HWND> {
     found
 }
 
-fn bottom_left_position(
+fn bottom_right_position(
     screen: RECT,
     anchor_top: i32,
     width: i32,
     height: i32,
     gap: i32,
 ) -> (i32, i32) {
-    let left =
-        (screen.left + gap).clamp(screen.left, (screen.right - gap - width).max(screen.left));
+    let left = (screen.right - gap - width).max(screen.left + gap);
     let bottom_limit = anchor_top.min(screen.bottom) - gap;
     let top = (bottom_limit - height).clamp(
         screen.top + gap,
-        (screen.bottom - gap - height).max(screen.top),
+        (screen.bottom - gap - height).max(screen.top + gap),
     );
     (left, top)
 }
@@ -762,11 +761,11 @@ fn place_volume_mixer(hwnd: HWND, anchor_top: i32) -> bool {
         return false;
     }
     let (left, top) =
-        bottom_left_position(monitor.screen, anchor_top, width, height, HIDDEN_ICONS_GAP);
+        bottom_right_position(monitor.screen, anchor_top, width, height, HIDDEN_ICONS_GAP);
     if (rect.left, rect.top) == (left, top) {
         return true;
     }
-    // SAFETY: Moves `sndvol.exe` to the bottom-left while preserving its size.
+    // SAFETY: Moves `sndvol.exe` to the bottom-right while preserving its size.
     unsafe {
         let _ = SetWindowPos(
             hwnd,
@@ -1191,7 +1190,7 @@ mod tests {
     }
 
     #[test]
-    fn volume_mixer_opens_at_bottom_left() {
+    fn volume_mixer_opens_at_bottom_right() {
         let screen = RECT {
             left: 0,
             top: 0,
@@ -1199,10 +1198,10 @@ mod tests {
             bottom: 1080,
         };
         assert_eq!(
-            bottom_left_position(screen, 1046, 520, 360, 8),
-            (8, 1046 - 8 - 360)
+            bottom_right_position(screen, 1046, 520, 360, 8),
+            (1392, 1046 - 8 - 360)
         );
         // Oversized or tall anchor clamps cleanly inside the monitor.
-        assert_eq!(bottom_left_position(screen, 200, 520, 360, 8), (8, 8));
+        assert_eq!(bottom_right_position(screen, 200, 520, 360, 8), (1392, 8));
     }
 }
