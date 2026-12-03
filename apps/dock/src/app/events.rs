@@ -734,6 +734,18 @@ pub(super) unsafe extern "system" fn wndproc(
         WM_TIMER if w.0 == PROCESS_WATCH_TIMER => {
             with_app("process exit check", App::check_windowless_processes);
         }
+        WM_TIMER if w.0 == super::WINDOW_PREVIEW_TIMER => {
+            // SAFETY: This timer belongs to the dock input window.
+            unsafe {
+                let _ = KillTimer(Some(hwnd), super::WINDOW_PREVIEW_TIMER);
+            }
+            with_app_then("window previews", |app| {
+                Ok(app
+                    .preview_for
+                    .clone()
+                    .and_then(|id| app.window_previews(&id)))
+            });
+        }
         WM_TIMER if w.0 == HOVER_LABEL_TIMER => {
             // SAFETY: `hwnd` is this live window on its owning UI thread.
             unsafe {

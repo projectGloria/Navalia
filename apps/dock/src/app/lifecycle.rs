@@ -309,6 +309,7 @@ pub fn run() -> Result<()> {
             stage: None,
             hovering: false,
             hovered: None,
+            preview_for: None,
             hover_label_for: None,
             hover_label_ready: false,
             tracking_leave: false,

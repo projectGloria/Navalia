@@ -45,6 +45,14 @@ impl Thumbnails {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn registered_count(&self) -> usize {
+        self.live
+            .values()
+            .filter(|thumbnail| thumbnail.placed.is_some())
+            .count()
+    }
+
     /// Keeps one thumbnail per window in `windows`, releasing the others.
     pub fn sync(&mut self, windows: &[isize]) {
         self.live.retain(|hwnd, _| windows.contains(hwnd));

@@ -419,6 +419,7 @@ fn reflection_axis(edge: DockEdge) -> (Vector2, Vector2) {
 
 #[derive(Clone, Copy, Default)]
 pub struct SlotContent<'a> {
+    pub window_count: usize,
     pub icon: Option<&'a CompositionSurfaceBrush>,
     pub label: Option<&'a LabelBrush>,
     pub running: bool,
@@ -954,6 +955,20 @@ impl Scene {
                 }
                 (ItemKind::Icon, Some(icon)) => visual.SetBrush(icon)?,
                 (ItemKind::Icon, None) => {}
+            }
+            if item.window_count > 1 {
+                let count = gfx.pill_brush(
+                    &item.window_count.to_string(),
+                    scale * 0.78,
+                    theme.light,
+                    68.0 * scale,
+                )?;
+                let badge = c.CreateSpriteVisual()?;
+                badge.SetBrush(&count.brush)?;
+                badge.SetSize(v2(count.width, count.height))?;
+                badge.SetRelativeOffsetAdjustment(v3(0.0, 1.0))?;
+                badge.SetOffset(v3(0.0, -count.height))?;
+                visual.Children()?.InsertAtTop(&badge)?;
             }
             children.InsertAtTop(&visual)?;
             slots.push(visual);

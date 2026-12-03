@@ -509,6 +509,23 @@ impl App {
         self.render()
     }
 
+    pub(super) fn window_count(&self, id: &str) -> usize {
+        self.windows
+            .iter()
+            .filter(|window| window.app_id == id)
+            .count()
+    }
+
+    fn window_counts_changed(&self) -> bool {
+        self.entries.iter().any(|entry| {
+            entry.role == super::Role::App
+                && entry
+                    .id
+                    .as_deref()
+                    .is_some_and(|id| self.window_count(id) != entry.window_count)
+        })
+    }
+
     pub(super) fn windows_of(&self, id: &str) -> Vec<isize> {
         self.windows
             .iter()
@@ -628,7 +645,11 @@ impl App {
         if live_pruned {
             self.stage = None;
         }
-        if changed || self.minimized != minimized_before || live_pruned {
+        if changed
+            || self.minimized != minimized_before
+            || live_pruned
+            || self.window_counts_changed()
+        {
             self.refresh()?;
         }
         let all_watched = if self.session_locked || !has_windowless {
@@ -700,7 +721,7 @@ impl App {
             .iter()
             .map(|window| window.app_id.as_str())
             .chain(self.windowless_apps.iter().map(String::as_str));
-        if self.roster.sync(running) {
+        if self.roster.sync(running) || self.window_counts_changed() {
             return self.sync();
         }
         #[cfg(feature = "recover-browser-z-order")]

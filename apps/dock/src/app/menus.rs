@@ -59,6 +59,49 @@ pub(super) fn run_outside(outside: Outside) {
         }
     };
     match outside {
+        Outside::WindowPreviews {
+            gfx,
+            app_id,
+            windows,
+            anchor,
+            placement,
+        } => {
+            with_app("open window previews", |app| {
+                app.menu_open = true;
+                app.render()
+            });
+            let items: Vec<_> = windows
+                .iter()
+                .enumerate()
+                .map(|(index, hwnd)| {
+                    let title = navalia_shell::tracker::title(*hwnd);
+                    let label = if title.is_empty() {
+                        format!("#{}", index + 1)
+                    } else {
+                        title.replace('&', "&&")
+                    };
+                    MenuItem::action(index as u32 + 1, label)
+                })
+                .collect();
+            let chosen = menu::show_previews(
+                &gfx,
+                main_window(),
+                &items,
+                &windows,
+                anchor,
+                placement,
+                !crate::appearance::light(),
+            );
+            with_app_then("select window preview", move |app| {
+                app.after_menu()?;
+                let hwnd = chosen
+                    .and_then(|cmd| cmd.checked_sub(1))
+                    .and_then(|i| windows.get(i as usize));
+                Ok(hwnd
+                    .filter(|hwnd| app.windows_of(&app_id).contains(hwnd))
+                    .and_then(|hwnd| app.activating(vec![*hwnd])))
+            });
+        }
         Outside::Open(id) => submit(ShellAction::Open { id }),
         Outside::MenuBar(launch) => match launch {
             super::MenuBarLaunch::QuickSettings => launcher::open_quick_settings(),
@@ -415,6 +458,39 @@ pub(super) fn run_outside(outside: Outside) {
 }
 
 impl App {
+    pub(super) fn window_previews(&mut self, id: &str) -> Option<Outside> {
+        let index = self.hovered?;
+        if self.menu_open
+            || !self.hovering
+            || self.press.is_some()
+            || self.drag.is_some()
+            || self.entries.get(index)?.id.as_deref() != Some(id)
+        {
+            return None;
+        }
+        let windows = self.windows_of(id);
+        if windows.len() < 2 {
+            return None;
+        }
+        let anchor = self.anchor_beside(index)?;
+        let placement = self.stage.as_ref()?.menu_placement();
+        // SAFETY: The input window owns this one-shot hover timer.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(
+                Some(self.input),
+                super::WINDOW_PREVIEW_TIMER,
+            );
+        }
+        self.menu_open = true;
+        Some(Outside::WindowPreviews {
+            gfx: self.gfx.clone(),
+            app_id: id.to_owned(),
+            windows,
+            anchor,
+            placement,
+        })
+    }
+
     /// The shortcuts folder's menu, above its icon. The label hides while
     /// the menu is open, as for the context menu.
     pub(super) fn folder_menu(&mut self, folder: String) -> Result<Option<Outside>> {

@@ -70,6 +70,7 @@ use windows_numerics::{Vector2, Vector3};
 
 use crate::gfx::{Gfx, Ink, LabelBrush};
 
+#[derive(Clone)]
 pub enum MenuItem {
     Action {
         command: u32,
@@ -147,6 +148,51 @@ impl Placement {
     }
 }
 
+pub fn show_previews(
+    gfx: &Gfx,
+    owner: HWND,
+    items: &[MenuItem],
+    windows: &[isize],
+    anchor: POINT,
+    placement: Placement,
+    dark: bool,
+) -> Option<u32> {
+    if needs_native_menu() {
+        return show_native(owner, items, anchor, dark, placement);
+    }
+    const PAGE: usize = 4;
+    const PREVIOUS: u32 = u32::MAX;
+    const NEXT: u32 = u32::MAX - 1;
+    let mut start = 0;
+    loop {
+        let end = (start + PAGE).min(items.len());
+        let mut page = items[start..end].to_vec();
+        if start > 0 {
+            page.push(MenuItem::action(PREVIOUS, "<"));
+        }
+        if end < items.len() {
+            page.push(MenuItem::action(NEXT, ">"));
+        }
+        let choice = match Popup::open(
+            gfx,
+            owner,
+            &page,
+            anchor,
+            dark,
+            placement,
+            &windows[start..end],
+        ) {
+            Ok(popup) => popup.run(),
+            Err(_) => return show_native(owner, items, anchor, dark, placement),
+        };
+        match choice {
+            Some(PREVIOUS) => start = start.saturating_sub(PAGE),
+            Some(NEXT) => start = end,
+            other => return other,
+        }
+    }
+}
+
 fn show_at(
     gfx: &Gfx,
     owner: HWND,
@@ -158,7 +204,7 @@ fn show_at(
     if needs_native_menu() {
         return show_native(owner, items, anchor, dark, placement);
     }
-    match Popup::open(gfx, owner, items, anchor, dark, placement) {
+    match Popup::open(gfx, owner, items, anchor, dark, placement, &[]) {
         Ok(popup) => popup.run(),
         Err(error) => {
             navalia_shell::log::line(&format!("menu: {error:#}"));
@@ -286,6 +332,8 @@ struct Row {
 }
 
 struct Popup {
+    _thumbnails: crate::thumbnails::Thumbnails,
+    preview_bounds: Option<RECT>,
     hwnd: HWND,
     owner: HWND,
     _target: DesktopWindowTarget,
@@ -311,6 +359,7 @@ impl Popup {
         anchor: POINT,
         dark: bool,
         placement: Placement,
+        previews: &[isize],
     ) -> Result<Self> {
         let c = &gfx.compositor;
         // SAFETY: Read-only query on our own window.
@@ -318,6 +367,27 @@ impl Popup {
         let px = |logical: f32| (logical * scale).round();
         let ink = if dark { Ink::Light } else { Ink::Dark };
 
+        // Placed from the anchor, and inside its monitor.
+        let mut monitor = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `monitor` is a valid structure with its size set.
+        unsafe {
+            let _ = GetMonitorInfoW(
+                MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST),
+                &mut monitor,
+            );
+        }
+        let screen: RECT = monitor.rcMonitor;
+        let row = if previews.is_empty() {
+            px(ROW)
+        } else {
+            px(76.0).min(
+                ((screen.bottom - screen.top) as f32 - px(2.0 * (PAD_Y + MARGIN)))
+                    / items.len().max(1) as f32,
+            )
+        };
         // Labels first: they decide the width.
         struct Label {
             normal: LabelBrush,
@@ -339,10 +409,15 @@ impl Popup {
                 MenuItem::Separator | MenuItem::Header(_) => None,
                 MenuItem::Action { label, .. } => {
                     let (text, _) = strip_mnemonic(label);
-                    let normal = gfx.text_brush_sized(&text, scale, FONT, false, ink)?;
-                    let selected = (!dark)
-                        .then(|| gfx.text_brush_sized(&text, scale, FONT, false, Ink::Light))
-                        .transpose()?;
+                    let label = |ink| {
+                        if previews.is_empty() {
+                            gfx.text_brush_sized(&text, scale, FONT, false, ink)
+                        } else {
+                            gfx.text_brush_fitted(&text, scale, FONT, false, ink, px(220.0))
+                        }
+                    };
+                    let normal = label(ink)?;
+                    let selected = (!dark).then(|| label(Ink::Light)).transpose()?;
                     text_width = text_width.max(normal.width);
                     Some(Label { normal, selected })
                 }
@@ -352,15 +427,21 @@ impl Popup {
         let has_icons = items
             .iter()
             .any(|item| matches!(item, MenuItem::Action { icon: Some(_), .. }));
-        let text_left = px(if has_icons { ICON_TEXT_LEFT } else { TEXT_LEFT });
+        let text_left = px(if !previews.is_empty() {
+            128.0
+        } else if has_icons {
+            ICON_TEXT_LEFT
+        } else {
+            TEXT_LEFT
+        });
         let width = (text_width + text_left + px(TEXT_RIGHT)).max(px(MIN_WIDTH));
         let mut height = px(PAD_Y) * 2.0;
         for item in items {
-            height += px(match item {
-                MenuItem::Separator => SEPARATOR,
-                MenuItem::Header(_) => HEADER,
-                MenuItem::Action { .. } => ROW,
-            });
+            height += match item {
+                MenuItem::Separator => px(SEPARATOR),
+                MenuItem::Header(_) => px(HEADER),
+                MenuItem::Action { .. } => row,
+            };
         }
 
         let glass = navalia_shell::system::transparency_enabled();
@@ -371,13 +452,13 @@ impl Popup {
 
         let selection = c.CreateShapeVisual()?;
         let selection_shape = c.CreateRoundedRectangleGeometry()?;
-        selection_shape.SetSize(Vector2::new(width - px(INSET) * 2.0, px(ROW)))?;
+        selection_shape.SetSize(Vector2::new(width - px(INSET) * 2.0, row))?;
         selection_shape
             .SetCornerRadius(Vector2::new(px(SELECTION_RADIUS), px(SELECTION_RADIUS)))?;
         let fill = c.CreateSpriteShapeWithGeometry(&selection_shape)?;
         fill.SetFillBrush(&c.CreateColorBrushWithColor(accent())?)?;
         selection.Shapes()?.Append(&fill)?;
-        selection.SetSize(Vector2::new(width, px(ROW)))?;
+        selection.SetSize(Vector2::new(width, row))?;
         selection.SetOffset(Vector3::new(px(INSET), 0.0, 0.0))?;
         selection.SetIsVisible(false)?;
         layers.InsertAtTop(&selection)?;
@@ -401,7 +482,7 @@ impl Popup {
                     },
                     Some(brushes),
                 ) => {
-                    let row_height = px(ROW);
+                    let row_height = row;
                     let place = |brush: &LabelBrush| -> Result<Visual> {
                         let group = c.CreateContainerVisual()?;
                         let text_top = top + ((row_height - brush.height) / 2.0).round();
@@ -527,19 +608,6 @@ impl Popup {
             }
         }
 
-        // Placed from the anchor, and inside its monitor.
-        let mut monitor = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        // SAFETY: `monitor` is a valid structure with its size set.
-        unsafe {
-            let _ = GetMonitorInfoW(
-                MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST),
-                &mut monitor,
-            );
-        }
-        let screen: RECT = monitor.rcMonitor;
         let (w, h) = (width as i32, height as i32);
         let margin = px(MARGIN) as i32;
         let (left, top) = placement.corner(anchor, w, h);
@@ -576,7 +644,9 @@ impl Popup {
             let previous = GetForegroundWindow();
             SetWindowPos(hwnd, Some(HWND_TOPMOST), left, top, w, h, SWP_NOACTIVATE)?;
             let _ = ShowWindow(hwnd, SW_SHOWNA);
-            let _ = SetForegroundWindow(hwnd);
+            if previews.is_empty() {
+                let _ = SetForegroundWindow(hwnd);
+            }
             DISMISSED.store(false, Ordering::Relaxed);
             let has_foreground = GetForegroundWindow() == hwnd;
             MENU_LEFT.store(left, Ordering::Relaxed);
@@ -590,7 +660,31 @@ impl Popup {
             SetTimer(Some(hwnd), FOCUS_TIMER, 250, None);
             (previous, has_foreground, outside_hook)
         };
+        let mut thumbnails = crate::thumbnails::Thumbnails::new(hwnd);
+        thumbnails.sync(previews);
+        for (source, row) in previews.iter().zip(&rows) {
+            thumbnails.place(
+                *source,
+                (px(INSET), row.top, px(116.0), row.height),
+                0.0,
+                255,
+            );
+        }
+        let preview_bounds = if previews.is_empty() {
+            None
+        } else {
+            let point = opening_pointer.unwrap_or(anchor);
+            let pad = px(6.0) as i32;
+            Some(RECT {
+                left: left.min(point.x) - pad,
+                right: (left + w).max(point.x) + pad,
+                top: top.min(point.y) - pad,
+                bottom: (top + h).max(point.y) + pad,
+            })
+        };
         Ok(Self {
+            _thumbnails: thumbnails,
+            preview_bounds,
             hwnd,
             owner,
             _target: target,
@@ -653,6 +747,16 @@ impl Popup {
         let own = msg.hwnd == self.hwnd;
         match msg.message {
             WM_TIMER if own && msg.wParam.0 == FOCUS_TIMER => {
+                if let Some(area) = self.preview_bounds {
+                    let mut p = POINT::default();
+                    // SAFETY: Writes the current pointer position into p.
+                    if unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut p) }
+                        .is_ok()
+                        && !point_in_rect(area.left, area.top, area.right, area.bottom, p)
+                    {
+                        return Handled::Close(None);
+                    }
+                }
                 // SAFETY: Read-only queries.
                 let front = unsafe { GetForegroundWindow() };
                 let (close, next_has_foreground) = focus_poll_decision(
@@ -1287,6 +1391,7 @@ mod tests {
                 anchor,
                 true,
                 Placement::Below,
+                &[],
             )?;
             let mut bounds = RECT::default();
             unsafe {
@@ -1316,6 +1421,73 @@ mod tests {
             let _ = DestroyWindow(owner);
         }
         result
+    }
+
+    #[test]
+    #[ignore = "Opens a temporary non-activating preview on an interactive desktop"]
+    fn four_live_window_previews_select_the_clicked_window() -> Result<()> {
+        use windows::Win32::System::WinRT::{
+            CreateDispatcherQueueController, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT,
+            DispatcherQueueOptions,
+        };
+        let _queue = unsafe {
+            CreateDispatcherQueueController(DispatcherQueueOptions {
+                dwSize: size_of::<DispatcherQueueOptions>() as u32,
+                threadType: DQTYPE_THREAD_CURRENT,
+                apartmentType: DQTAT_COM_STA,
+            })?
+        };
+        struct Source(HWND);
+        impl Drop for Source {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = DestroyWindow(self.0);
+                }
+            }
+        }
+        let mut sources = Vec::new();
+        for _ in 0..4 {
+            sources.push(Source(unsafe {
+                CreateWindowExW(
+                    Default::default(),
+                    w!("STATIC"),
+                    w!("Preview source"),
+                    WS_POPUP,
+                    0,
+                    0,
+                    300,
+                    180,
+                    None,
+                    None,
+                    None,
+                    None,
+                )?
+            }));
+        }
+        let windows: Vec<_> = sources.iter().map(|source| source.0.0 as isize).collect();
+        let items: Vec<_> = (1..=4)
+            .map(|index| MenuItem::action(index, index.to_string()))
+            .collect();
+        let foreground = unsafe { GetForegroundWindow() };
+        let popup = Popup::open(
+            &Gfx::new()?,
+            sources[0].0,
+            &items,
+            POINT { x: 500, y: 600 },
+            true,
+            Placement::Above,
+            &windows,
+        )?;
+        assert_eq!(unsafe { GetForegroundWindow() }, foreground);
+        assert_eq!(popup._thumbnails.registered_count(), 4);
+        let row = &popup.rows[2];
+        let position = LPARAM((((row.top + row.height / 2.0) as isize) << 16) | 20);
+        unsafe {
+            PostMessageW(Some(popup.hwnd), WM_LBUTTONDOWN, WPARAM(0), position)?;
+            PostMessageW(Some(popup.hwnd), WM_LBUTTONUP, WPARAM(0), position)?;
+        }
+        assert_eq!(popup.run(), Some(3));
+        Ok(())
     }
 
     #[test]

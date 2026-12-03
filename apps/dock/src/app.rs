@@ -248,6 +248,7 @@ const RAISE_DELAY_MS: u32 = 16;
 const PROCESS_WATCH_TIMER: usize = 20;
 const PROCESS_WATCH_SLOW_MS: u32 = 5_000;
 const HOVER_LABEL_TIMER: usize = 21;
+const WINDOW_PREVIEW_TIMER: usize = 23;
 const LIVE_ICON_TIMER: usize = 22;
 const DRAG_POLL_MS: u32 = 16;
 
@@ -355,6 +356,7 @@ struct Entry {
     kind: ItemKind,
     id: Option<String>,
     role: Role,
+    window_count: usize,
     running: bool,
     /// A group's apps, in order; empty for anything else. Part of the
     /// scene's key: the group's tile shows them.
@@ -398,6 +400,13 @@ pub(crate) enum MenuBarLaunch {
 }
 
 pub(crate) enum Outside {
+    WindowPreviews {
+        gfx: Gfx,
+        app_id: String,
+        windows: Vec<isize>,
+        anchor: POINT,
+        placement: menu::Placement,
+    },
     Open(String),
     MenuBar(MenuBarLaunch),
     OpenStart,
@@ -765,6 +774,7 @@ pub(crate) struct App {
     stage: Option<Stage>,
     hovering: bool,
     hovered: Option<usize>,
+    preview_for: Option<String>,
     hover_label_for: Option<usize>,
     hover_label_ready: bool,
     tracking_leave: bool,

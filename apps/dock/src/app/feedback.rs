@@ -635,6 +635,7 @@ mod attention_tests {
             id: Some("chat".into()),
             role: Role::App,
             running: true,
+            window_count: 1,
             members: Vec::new(),
         };
         let group = Entry {

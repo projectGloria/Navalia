@@ -213,9 +213,11 @@ impl App {
         let draggable = self.is_draggable(entry);
         self.press = entry.id.clone().map(|id| Press { id, at, draggable });
         if self.press.is_some() {
+            self.preview_for = None;
             // Capture cancels prior `TrackMouseEvent` tracking.
             self.tracking_leave = false;
             unsafe {
+                let _ = KillTimer(Some(self.input), super::WINDOW_PREVIEW_TIMER);
                 SetCapture(self.input);
                 SetTimer(Some(self.input), DRAG_TIMER, DRAG_POLL_MS, None);
             }
@@ -322,6 +324,11 @@ impl App {
             } else {
                 Outside::Open(id)
             });
+        }
+        if windows.len() > 1
+            && let Some(previews) = self.window_previews(&id)
+        {
+            return Some(previews);
         }
         if windows.is_empty() && !app_exists(&id) {
             // Uninstalled while the dock was running: it leaves the dock

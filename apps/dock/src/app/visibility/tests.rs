@@ -129,6 +129,7 @@ impl Fixture {
             stage: None,
             hovering: false,
             hovered: None,
+            preview_for: None,
             hover_label_for: None,
             hover_label_ready: false,
             tracking_leave: false,
@@ -165,6 +166,42 @@ fn queue() -> windows::core::Result<windows::System::DispatcherQueueController> 
             apartmentType: DQTAT_COM_STA,
         })
     }
+}
+
+#[test]
+#[ignore = "Uses the native dock fixture on an interactive Windows desktop"]
+fn grouped_window_counts_follow_windows_opened_minimized_and_closed() -> Result<()> {
+    let _queue = queue()?;
+    let mut fixture = Fixture::new()?;
+    let app = &mut fixture.app;
+    let explorer = super::super::preferences::explorer_id();
+    let cmd = r"c:\windows\system32\cmd.exe";
+    app.roster.sync([cmd, explorer.as_str()]);
+    for (hwnd, id) in [
+        (1, cmd),
+        (2, cmd),
+        (3, cmd),
+        (4, cmd),
+        (5, explorer.as_str()),
+        (6, explorer.as_str()),
+    ] {
+        app.windows.push(navalia_shell::tracker::TrackedWindow {
+            hwnd,
+            app_id: id.to_owned(),
+            minimized: hwnd == 2,
+        });
+    }
+    let count = |app: &App, id: &str| {
+        app.current_entries()
+            .into_iter()
+            .find(|entry| entry.id.as_deref() == Some(id))
+            .map(|entry| entry.window_count)
+    };
+    assert_eq!(count(app, cmd), Some(4));
+    assert_eq!(count(app, &explorer), Some(2));
+    app.windows.retain(|window| window.hwnd >= 4);
+    assert_eq!(count(app, cmd), Some(1));
+    Ok(())
 }
 
 #[test]

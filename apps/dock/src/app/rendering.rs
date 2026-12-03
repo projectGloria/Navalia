@@ -39,6 +39,7 @@ impl App {
             kind: ItemKind::Separator,
             id: None,
             role: Role::Folder,
+            window_count: 0,
             running: false,
             members: Vec::new(),
         };
@@ -46,6 +47,11 @@ impl App {
             kind: ItemKind::Icon,
             id: Some(id.to_owned()),
             role,
+            window_count: if role == Role::App {
+                self.window_count(id)
+            } else {
+                0
+            },
             running,
             members: Vec::new(),
         };
@@ -365,6 +371,7 @@ impl App {
                     .and_then(|window| self.assets.get(&window.app_id))
                     .and_then(|asset| asset.icon.as_ref());
                 SlotContent {
+                    window_count: entry.window_count,
                     icon: asset.and_then(|asset| asset.icon.as_ref()),
                     label: asset.and_then(|asset| asset.label.as_ref()),
                     running: entry.running && self.config.show_indicators,
@@ -691,6 +698,21 @@ impl App {
         let raw_hovered = self
             .hovered
             .filter(|&index| !self.menu_open && open_group != Some(index));
+        let preview_id = raw_hovered
+            .filter(|_| self.press.is_none() && self.hovering)
+            .and_then(|index| self.entries.get(index))
+            .filter(|entry| entry.window_count > 1)
+            .and_then(|entry| entry.id.as_deref());
+        if self.preview_for.as_deref() != preview_id {
+            self.preview_for = preview_id.map(str::to_owned);
+            // SAFETY: The input window owns this one-shot hover timer.
+            unsafe {
+                let _ = KillTimer(Some(self.input), super::WINDOW_PREVIEW_TIMER);
+                if preview_id.is_some() {
+                    SetTimer(Some(self.input), super::WINDOW_PREVIEW_TIMER, 1000, None);
+                }
+            }
+        }
         let shown_label = if !self.config.show_hover_labels {
             if self.hover_label_for.is_some() || self.hover_label_ready {
                 self.hover_label_for = None;

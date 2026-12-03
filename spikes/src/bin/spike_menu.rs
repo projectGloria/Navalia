@@ -9,6 +9,8 @@
 mod gfx;
 #[path = "../../../apps/dock/src/menu.rs"]
 mod menu;
+#[path = "../../../apps/dock/src/thumbnails.rs"]
+mod thumbnails;
 
 use std::{io::Write, time::Duration};
 
