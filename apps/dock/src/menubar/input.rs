@@ -573,11 +573,10 @@ impl MenuBar {
             };
             ISLAND_HOOK_WINDOW.store(self.hwnd.0 as isize, Ordering::Relaxed);
             self.outside_click_hook = Some(hook);
-        } else if !needed && let Some(hook) = self.outside_click_hook {
+        } else if !needed && let Some(hook) = self.outside_click_hook.take() {
+            ISLAND_HOOK_WINDOW.store(0, Ordering::Relaxed);
             // SAFETY: This hook was installed by this MenuBar.
             unsafe { UnhookWindowsHookEx(hook)? };
-            self.outside_click_hook = None;
-            ISLAND_HOOK_WINDOW.store(0, Ordering::Relaxed);
         }
         Ok(())
     }

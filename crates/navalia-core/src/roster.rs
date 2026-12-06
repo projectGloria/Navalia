@@ -7,6 +7,15 @@ pub const MAX_RECENT: usize = 3;
 
 /// Ids of groups start with this, so they never collide with an app's.
 pub const GROUP_PREFIX: &str = "navalia:group:";
+const APPS_FOLDER: &str = "shell:AppsFolder\\";
+
+fn same_app_id(a: &str, b: &str) -> bool {
+    if a.starts_with(APPS_FOLDER) && b.starts_with(APPS_FOLDER) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
 
 #[must_use]
 pub fn is_group_id(id: &str) -> bool {
@@ -93,31 +102,46 @@ impl Roster {
         self
     }
 
+    fn canonical_id<'a>(&'a self, id: &'a str) -> &'a str {
+        if let Some(pinned) = self.pinned.iter().find(|p| same_app_id(p, id)) {
+            return pinned.as_str();
+        }
+        for group in &self.groups {
+            if let Some(member) = group.apps.iter().find(|m| same_app_id(m, id)) {
+                return member.as_str();
+            }
+        }
+        id
+    }
+
     /// Updates open apps and returns `true` if the dock's displayed items change.
     pub fn sync<'a>(&mut self, running: impl IntoIterator<Item = &'a str>) -> bool {
         let before = (self.apps(), self.recent.clone());
 
         let mut now: Vec<String> = Vec::new();
         for id in running {
-            if !now.iter().any(|seen| seen == id) {
-                now.push(id.to_owned());
+            let canonical = self.canonical_id(id);
+            if !now.iter().any(|seen| same_app_id(seen, canonical)) {
+                now.push(canonical.to_owned());
             }
         }
         let closed: Vec<String> = self
             .extra
             .iter()
-            .filter(|id| !now.contains(id))
+            .filter(|id| !now.iter().any(|n| same_app_id(n, id)))
             .cloned()
             .collect();
-        self.extra.retain(|id| now.contains(id));
+        self.extra
+            .retain(|id| now.iter().any(|n| same_app_id(n, id)));
         for id in &now {
             // Apps in a group are pinned: they stay in their group.
-            if !self.is_pinned(id) && !self.extra.contains(id) {
+            if !self.is_pinned(id) && !self.extra.iter().any(|e| same_app_id(e, id)) {
                 self.extra.push(id.clone());
             }
         }
         // Reopened apps are no longer recent; closed apps become recent.
-        self.recent.retain(|id| !now.contains(id));
+        self.recent
+            .retain(|id| !now.iter().any(|n| same_app_id(n, id)));
         for id in closed {
             self.remember(id);
         }
@@ -128,13 +152,13 @@ impl Roster {
 
     #[must_use]
     pub fn is_running(&self, id: &str) -> bool {
-        self.running.iter().any(|running| running == id)
+        self.running.iter().any(|running| same_app_id(running, id))
     }
 
     /// `true` for a pinned app, on its own or in a group, and for a group.
     #[must_use]
     pub fn is_pinned(&self, id: &str) -> bool {
-        self.pinned.iter().any(|pinned| pinned == id) || self.group_of(id).is_some()
+        self.pinned.iter().any(|pinned| same_app_id(pinned, id)) || self.group_of(id).is_some()
     }
 
     #[must_use]
@@ -152,7 +176,7 @@ impl Roster {
     pub fn group_of(&self, app: &str) -> Option<&Group> {
         self.groups
             .iter()
-            .find(|group| group.apps.iter().any(|member| member == app))
+            .find(|group| group.apps.iter().any(|member| same_app_id(member, app)))
     }
 
     #[must_use]

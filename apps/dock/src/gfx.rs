@@ -8,16 +8,21 @@ use std::{
     cell::{OnceCell, RefCell},
     collections::HashMap,
     rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use anyhow::{Context, Result};
 use navalia_core::frame::DockEdge;
 use navalia_shell::icons::IconImage;
 use windows::{
-    Foundation::Size,
+    Foundation::{Size, TypedEventHandler},
     Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat},
     UI::Composition::{
         CompositionDrawingSurface, CompositionGraphicsDevice, CompositionSurfaceBrush, Compositor,
+        RenderingDeviceReplacedEventArgs,
     },
     Win32::{
         Foundation::{HMODULE, POINT},
@@ -49,7 +54,7 @@ use windows::{
                 DWriteCreateFactory, IDWriteFactory, IDWriteFactory5, IDWriteFontCollection,
                 IDWriteTextFormat, IDWriteTextLayout,
             },
-            Dxgi::{Common::DXGI_FORMAT_B8G8R8A8_UNORM, IDXGIDevice},
+            Dxgi::{Common::DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ERROR_DEVICE_RESET, IDXGIDevice},
         },
         System::WinRT::Composition::{ICompositionDrawingSurfaceInterop, ICompositorInterop},
     },
@@ -119,6 +124,7 @@ pub struct Gfx {
     formats: Rc<RefCell<HashMap<TextFormatKey, IDWriteTextFormat>>>,
     /// The bundled digits (see `count_font`), loaded for the first count.
     count_font: Rc<OnceCell<Option<IDWriteFontCollection>>>,
+    device_replaced: Arc<AtomicBool>,
     on_error: Option<fn(&anyhow::Error)>,
 }
 
@@ -148,6 +154,15 @@ impl Gfx {
                 .CreateGraphicsDevice(&d2d)?;
             (d3d, d2d, graphics)
         };
+        let device_replaced = Arc::new(AtomicBool::new(false));
+        let replaced_flag = Arc::clone(&device_replaced);
+        let _ = graphics.RenderingDeviceReplaced(&TypedEventHandler::<
+            CompositionGraphicsDevice,
+            RenderingDeviceReplacedEventArgs,
+        >::new(move |_, _| {
+            replaced_flag.store(true, Ordering::Release);
+            Ok(())
+        }));
         Ok(Self {
             compositor,
             graphics,
@@ -156,6 +171,7 @@ impl Gfx {
             dwrite: unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? },
             formats: Rc::new(RefCell::new(HashMap::new())),
             count_font: Rc::new(OnceCell::new()),
+            device_replaced,
             on_error: None,
         })
     }
@@ -222,6 +238,9 @@ impl Gfx {
     /// A read-only query on the UI thread, reusing the watchdog's existing
     /// heartbeat. Detects lost devices even when the dock has nothing to redraw.
     pub fn check_device(&self) -> Result<()> {
+        if self.device_replaced.load(Ordering::Acquire) {
+            return Err(windows::core::Error::from_hresult(DXGI_ERROR_DEVICE_RESET).into());
+        }
         // SAFETY: The owned device is queried only on its creation thread.
         unsafe { self.d3d.GetDeviceRemovedReason()? };
         Ok(())

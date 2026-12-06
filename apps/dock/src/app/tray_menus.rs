@@ -75,6 +75,7 @@ impl Entry {
     }
 }
 
+const MAX_READY: usize = 64;
 static READY: Mutex<VecDeque<Ready>> = Mutex::new(VecDeque::new());
 
 fn ready() -> std::sync::MutexGuard<'static, VecDeque<Ready>> {
@@ -85,7 +86,15 @@ fn ready() -> std::sync::MutexGuard<'static, VecDeque<Ready>> {
 
 /// `owner` is the dock's window: only the UI thread knows it.
 fn hand_over(owner: isize, item: Ready) {
-    ready().push_back(item);
+    {
+        let mut q = ready();
+        while q.len() >= MAX_READY {
+            if let Some(Ready::Menu { menu, .. }) = q.pop_front() {
+                menu.cancel();
+            }
+        }
+        q.push_back(item);
+    }
     // SAFETY: A message without pointers to the dock's own window.
     unsafe {
         let _ = PostMessageW(
@@ -137,8 +146,19 @@ pub(super) fn show_ready() {
 /// Opens the arrow's list: `icons`, and those of Explorer's whose app is not
 /// among the `known` ones.
 pub(super) fn list_icons(icons: Vec<TrayIcon>, known: KnownApps, anchor: POINT) {
+    static LISTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if LISTING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
     let owner = main_window().0 as isize;
     spawn("navalia-tray-list", move || {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                LISTING.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let _reset = Reset;
         let others = overflow::list();
         let running = Running::now();
         let others = others
@@ -163,8 +183,19 @@ pub(super) fn list_icons(icons: Vec<TrayIcon>, known: KnownApps, anchor: POINT) 
 
 /// Reads Explorer's icons that have a place in the bar's `order`.
 pub(crate) fn read_explorers_icons(known: KnownApps, order: Vec<String>) {
+    static READING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if READING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
     let owner = main_window().0 as isize;
     spawn("navalia-tray-read", move || {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                READING.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let _reset = Reset;
         let mut icons: Vec<TrayIcon> = Vec::new();
         let listed = overflow::list();
         let running = Running::now();
@@ -199,13 +230,24 @@ pub(crate) fn click_tray_icon(
     }
     let wait = wait_for(right);
     let watch = adopts_menus().then(|| Watch::start(Some(icon.owner_pid)));
-    if !tray::click(icon, click, pointer) {
-        return false;
+    match tray::try_click(icon, click, pointer) {
+        tray::ClickOutcome::Sent => {
+            if let Some(watch) = watch {
+                adopt(watch, wait, anchor);
+            }
+            true
+        }
+        tray::ClickOutcome::Blocked => {
+            drop(watch);
+            if !icon.tip.is_empty() {
+                click_explorers_icon(icon.tip.clone(), right, anchor);
+                true
+            } else {
+                false
+            }
+        }
+        tray::ClickOutcome::Gone => false,
     }
-    if let Some(watch) = watch {
-        adopt(watch, wait, anchor);
-    }
-    true
 }
 
 fn click_explorers_icon(name: String, right: bool, anchor: POINT) {
@@ -472,7 +514,6 @@ fn show_app_menu(gfx: &Gfx, menu: NativeMenu, anchor: POINT, dark: bool) {
         } else if gone.get() {
             // The keyboard went back from a submenu, or chose something and
             // the app is closing its menus one after another.
-            thread::sleep(Duration::from_millis(40));
             open.retain(NativeMenu::is_open);
         } else {
             current.cancel();

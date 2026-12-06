@@ -27,8 +27,8 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{
-            CloseHandle, ERROR_CLASS_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT,
-            RECT, WPARAM,
+            CloseHandle, ERROR_ACCESS_DENIED, ERROR_CLASS_ALREADY_EXISTS, GetLastError, HANDLE,
+            HWND, LPARAM, LRESULT, RECT, WPARAM,
         },
         System::{
             DataExchange::COPYDATASTRUCT,
@@ -98,7 +98,7 @@ const HOST_TIMER: usize = 1;
 const SET_PAUSED: u32 = WM_APP + 1;
 /// How often the host checks it is still in front of Explorer's taskbar,
 /// and drops icons whose app died without removing them.
-const HOST_TICK_MS: u32 = 5_000;
+const HOST_TICK_MS: u32 = 1_000;
 /// How long Explorer may take to answer a forwarded message.
 const FORWARD_TIMEOUT_MS: u32 = 1_000;
 
@@ -307,18 +307,32 @@ fn apply(
     serial: &AtomicU64,
 ) -> bool {
     let key = notify.key();
-    let found = icons.iter().position(|icon| icon.key == key);
+    let found = icons.iter().position(|icon| icon.key == key).or_else(|| {
+        (notify.hwnd != 0).then(|| {
+            icons
+                .iter()
+                .position(|icon| icon.owner == notify.hwnd && icon.uid == notify.uid)
+        })?
+    });
     match (notify.message, found) {
         (NIM_DELETE, Some(index)) => {
             icons.remove(index);
             true
         }
         (NIM_SETVERSION, Some(index)) => {
+            if notify.flags & NIF_GUID != 0 {
+                icons[index].key = key;
+            }
             let changed = icons[index].version != notify.version;
             icons[index].version = notify.version;
             changed
         }
-        (NIM_ADD | NIM_MODIFY, Some(index)) => update(&mut icons[index], notify, image, serial),
+        (NIM_ADD | NIM_MODIFY, Some(index)) => {
+            if notify.flags & NIF_GUID != 0 {
+                icons[index].key = key;
+            }
+            update(&mut icons[index], notify, image, serial)
+        }
         // Explorer refuses an add it already has: icons re-sent after
         // `TaskbarCreated` are kept if they carry a window and visible/callback
         // data, while truly rejected empty adds are dropped.
@@ -472,6 +486,9 @@ static CLICKED_ICON: Mutex<Option<ClickedIcon>> = Mutex::new(None);
 /// Explorer retains its own icon positions. During an activation from
 /// Navalia, report the position the user clicked if the app asks for it.
 fn clicked_icon_position(bytes: &[u8]) -> Option<LRESULT> {
+    if read_u32(bytes, 0)? != TRAY_SIGNATURE {
+        return None;
+    }
     let command = read_u32(bytes, 4)?;
     let owner = read_handle(bytes, 16)?;
     let uid = read_u32(bytes, 20)?;
@@ -496,13 +513,35 @@ fn clicked_icon_position(bytes: &[u8]) -> Option<LRESULT> {
     ))
 }
 
+/// Result of forwarding a click to a tray icon's owning window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClickOutcome {
+    Sent,
+    Blocked,
+    Gone,
+}
+
+/// Puts the tray host back in front of Explorer's taskbar if it is running.
+pub fn nudge_in_front() {
+    let host = HOST_HWND.load(Ordering::Acquire);
+    if host != 0 {
+        keep_in_front(HWND(host as *mut _));
+    }
+}
+
 /// Clicks `icon` as the taskbar would, `anchor` being the screen point the
 /// app may open its menu or flyout at. `false` if its app is gone.
 pub fn click(icon: &TrayIcon, click: TrayClick, anchor: (i32, i32)) -> bool {
+    matches!(try_click(icon, click, anchor), ClickOutcome::Sent)
+}
+
+/// Clicks `icon` and reports whether the message was sent, blocked by UIPI, or
+/// the owning window is gone.
+pub fn try_click(icon: &TrayIcon, click: TrayClick, anchor: (i32, i32)) -> ClickOutcome {
     let owner = HWND(icon.owner as *mut _);
     // SAFETY: Read-only check on a window handle.
     if icon.callback == 0 || !unsafe { IsWindow(Some(owner)) }.as_bool() {
-        return false;
+        return ClickOutcome::Gone;
     }
     let mut pid = 0u32;
     // SAFETY: Read-only lookups; the app may come to the foreground, as it
@@ -513,10 +552,7 @@ pub fn click(icon: &TrayIcon, click: TrayClick, anchor: (i32, i32)) -> bool {
             let _ = AllowSetForegroundWindow(pid);
         }
     }
-    let host = HOST_HWND.load(Ordering::Acquire);
-    if host != 0 {
-        keep_in_front(HWND(host as *mut _));
-    }
+    nudge_in_front();
     if let Ok(mut recent) = CLICKED_ICON.lock() {
         let (x, y) = anchor;
         *recent = Some(ClickedIcon {
@@ -537,11 +573,15 @@ pub fn click(icon: &TrayIcon, click: TrayClick, anchor: (i32, i32)) -> bool {
         // SAFETY: Notifications without pointers; they return at once.
         let sent =
             unsafe { SendNotifyMessageW(owner, icon.callback, WPARAM(wparam), LPARAM(lparam)) };
-        if sent.is_err() {
-            return false;
+        if let Err(err) = sent {
+            return if err.code() == ERROR_ACCESS_DENIED.into() {
+                ClickOutcome::Blocked
+            } else {
+                ClickOutcome::Gone
+            };
         }
     }
-    true
+    ClickOutcome::Sent
 }
 
 struct Shared {
@@ -791,9 +831,9 @@ fn run_host(shared: Arc<Shared>, ready: &mpsc::Sender<Option<isize>>) {
         return;
     };
     HOST_HWND.store(window.0 as isize, Ordering::Release);
-    let _ = ready.send(Some(window.0 as isize));
     keep_in_front(window);
-    ask_for_icons();
+    let _ = ready.send(Some(window.0 as isize));
+    spawn_ask_for_icons();
     let mut msg = MSG::default();
     // SAFETY: A standard message loop for the host's window on this thread.
     unsafe {
@@ -986,6 +1026,22 @@ fn is_navalia_process(pid: u32, folder: Option<&std::path::Path>) -> bool {
             .is_some_and(|name| name.to_ascii_lowercase().starts_with("navalia"))
 }
 
+fn spawn_ask_for_icons() {
+    static ASKING: AtomicBool = AtomicBool::new(false);
+    if ASKING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("navalia-tray-ask".into())
+        .spawn(|| {
+            ask_for_icons();
+            ASKING.store(false, Ordering::Release);
+        });
+    if spawned.is_err() {
+        ASKING.store(false, Ordering::Release);
+    }
+}
+
 /// Posts `TaskbarCreated` to the other apps' windows, as Explorer does after
 /// it restarts: each adds its icons again, now through the host. Navalia's
 /// own processes are left out: for the dock it means taking the taskbar
@@ -1106,8 +1162,7 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 // The app must see its registration succeed here to finish setup.
                 if notify.message == NIM_ADD
                     && notify.hwnd != 0
-                    && notify.flags & NIF_MESSAGE != 0
-                    && notify.callback != 0
+                    && notify.flags & (NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_GUID) != 0
                 {
                     return LRESULT(1);
                 }
@@ -1123,7 +1178,7 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         }
         _ if is_taskbar_created(msg) => {
             keep_in_front(hwnd);
-            ask_for_icons();
+            spawn_ask_for_icons();
             LRESULT(0)
         }
         SET_PAUSED => {
@@ -1441,6 +1496,8 @@ mod tests {
             });
         }
         let mut request = vec![0u8; 40];
+        assert!(clicked_icon_position(&request).is_none());
+        request[0..4].copy_from_slice(&TRAY_SIGNATURE.to_le_bytes());
         request[4..8].copy_from_slice(&1u32.to_le_bytes());
         request[16..20].copy_from_slice(&(owner as u32).to_le_bytes());
         request[20..24].copy_from_slice(&uid.to_le_bytes());

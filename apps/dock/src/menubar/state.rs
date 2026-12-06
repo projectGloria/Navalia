@@ -5,7 +5,7 @@ pub(super) fn same_volume_indicator(old: Option<Volume>, new: Option<Volume>) ->
 }
 
 pub(super) fn tray_apps(icons: Vec<TrayIcon>) -> Vec<TrayIcon> {
-    let mut programs = std::collections::HashSet::new();
+    let mut seen_program_tips = std::collections::HashSet::new();
     let mut candidates: Vec<_> = icons
         .into_iter()
         .filter(|icon| !icon.hidden && icon.callback != 0)
@@ -14,7 +14,10 @@ pub(super) fn tray_apps(icons: Vec<TrayIcon>) -> Vec<TrayIcon> {
     candidates.sort_by_key(|icon| icon.image.is_none());
     candidates
         .into_iter()
-        .filter(|icon| icon.program.is_empty() || programs.insert(icon.program.clone()))
+        .filter(|icon| {
+            icon.program.is_empty()
+                || seen_program_tips.insert((icon.program.clone(), icon.tip.trim().to_owned()))
+        })
         .collect()
 }
 
@@ -73,6 +76,10 @@ impl MenuBar {
                 .all(|(old, new)| old.same_visual(new));
         self.explorers_items = items;
         if same { Ok(()) } else { self.refresh(gfx) }
+    }
+
+    pub fn clear_icon_caches(&mut self) {
+        self.tray_icons.clear();
     }
 
     pub fn tray_changed(&mut self, gfx: &Gfx) -> Result<()> {

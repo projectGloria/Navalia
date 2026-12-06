@@ -688,6 +688,17 @@ impl App {
             self.render()?;
         }
         // A foreground-window change may mean an app entered or exited full-screen mode.
+        if self.tracker.has_pending_identities() {
+            if self.pending_id_retries < 8 {
+                self.pending_id_retries += 1;
+                // SAFETY: `self.input` is our live window on this UI thread.
+                unsafe {
+                    SetTimer(Some(self.input), super::SYNC_TIMER, 250, None);
+                }
+            }
+        } else {
+            self.pending_id_retries = 0;
+        }
         self.update_fullscreen()
     }
 
@@ -704,7 +715,10 @@ impl App {
 
     pub(super) fn on_foreground_changed(&mut self) -> Result<()> {
         let foreground = tracker::foreground_window();
-        if let Some((last, at)) = self.last_foreground_handled
+        let already_tracked =
+            foreground != 0 && self.windows.iter().any(|window| window.hwnd == foreground);
+        if already_tracked
+            && let Some((last, at)) = self.last_foreground_handled
             && last == foreground
             && at.elapsed() < std::time::Duration::from_millis(30)
         {
@@ -712,16 +726,18 @@ impl App {
         }
         self.last_foreground_handled = Some((foreground, Instant::now()));
         self.flights.retain(|flight| flight.is_current(foreground));
+        if foreground != 0 && !already_tracked {
+            return self.sync();
+        }
         // The app roster can stay identical while its windows change z-order.
         // Refresh their order so the next dock activation selects the actual
         // most recently used window rather than a stale group leader.
         let attention_changed = self.read_windows();
-        let running = self
+        let has_new_running = self
             .windows
             .iter()
-            .map(|window| window.app_id.as_str())
-            .chain(self.windowless_apps.iter().map(String::as_str));
-        if self.roster.sync(running) || self.window_counts_changed() {
+            .any(|window| !self.roster.is_running(&window.app_id));
+        if has_new_running || self.window_counts_changed() {
             return self.sync();
         }
         #[cfg(feature = "recover-browser-z-order")]
@@ -738,6 +754,7 @@ impl App {
     /// to the window in front instead, or to the desktop when none is left,
     /// so that no tooltip of the invisible taskbar shows (issue #48).
     pub(super) fn leave_hidden_taskbar(&mut self) -> Result<()> {
+        navalia_shell::tray::nudge_in_front();
         self.on_foreground_changed()?;
         let windows: Vec<isize> = self.windows.iter().map(|window| window.hwnd).collect();
         launcher::focus_front_or_desktop(&windows);

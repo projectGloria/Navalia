@@ -262,6 +262,7 @@ pub fn run() -> Result<()> {
             process_watch: tracker::ProcessExitWatch::default(),
             session_locked: false,
             last_foreground_handled: None,
+            pending_id_retries: 0,
             last_rects: HashMap::new(),
             entries: Vec::new(),
             icons: Visuals::new(visual, ASSETS_READY)?,
@@ -480,9 +481,17 @@ pub fn run() -> Result<()> {
     APP.set(None);
     // SAFETY: Balances `OleInitialize` above, on the same thread.
     unsafe { OleUninitialize() };
-    // Wait for taskbar takeover to finish before restoring it.
+    // Wait briefly for taskbar takeover to finish before restoring it.
     if let Some(worker) = taking_over {
-        let _ = worker.join();
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::WaitForSingleObject;
+        // SAFETY: `worker` owns its thread handle until joined or dropped.
+        let signaled =
+            unsafe { WaitForSingleObject(HANDLE(worker.as_raw_handle()), 1_500) == WAIT_OBJECT_0 };
+        if signaled {
+            let _ = worker.join();
+        }
     }
     Ok(())
 }
@@ -658,7 +667,7 @@ impl App {
             // request. Retry briefly without blocking the UI or polling forever.
             if self.taskbar_attempts < TASKBAR_MAX_ATTEMPTS {
                 unsafe {
-                    SetTimer(Some(self.input), TASKBAR_TIMER, TASKBAR_DELAY_MS, None);
+                    SetTimer(Some(main_window()), TASKBAR_TIMER, TASKBAR_DELAY_MS, None);
                 }
             } else if self.taskbar_attempts == TASKBAR_MAX_ATTEMPTS {
                 // From here on, only `check_taskbar` retries, quietly.
@@ -669,11 +678,13 @@ impl App {
             return Ok(());
         }
         self.taskbar_attempts = 0;
+        navalia_shell::tray::nudge_in_front();
         if rebuild {
             self.appbar = None;
             self.appbar = AppBar::register(self.visual, APPBAR_CALLBACK);
             self.menubar = None;
             self.apply_menu_bar_setting();
+            crate::notify_icon::announce_again();
         }
         self.stage = None;
         self.refresh()

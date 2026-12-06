@@ -713,6 +713,7 @@ pub(crate) struct App {
     process_watch: navalia_shell::tracker::ProcessExitWatch,
     session_locked: bool,
     last_foreground_handled: Option<(isize, Instant)>,
+    pending_id_retries: u8,
     /// Where each window was last seen on screen while not maximized, for
     /// the genie of snapped windows (see `tracker::rect_before_minimize`).
     last_rects: HashMap<isize, RECT>,

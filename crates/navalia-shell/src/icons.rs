@@ -274,8 +274,8 @@ pub fn dynamic_window_icon_if_changed(
     }
 }
 
-/// The pixels of `icon`, premultiplied; `None` for a monochrome icon. The
-/// caller keeps the icon and destroys it.
+/// The pixels of `icon`, premultiplied; `None` only if the icon cannot be read.
+/// The caller keeps the icon and destroys it.
 #[must_use]
 pub fn icon_image(icon: HICON) -> Option<IconImage> {
     let mut info = ICONINFO::default();
@@ -283,9 +283,9 @@ pub fn icon_image(icon: HICON) -> Option<IconImage> {
     // bitmaps, owned below.
     unsafe { GetIconInfo(icon, &mut info) }.ok()?;
     let (color, mask) = (OwnedBitmap(info.hbmColor), OwnedBitmap(info.hbmMask));
-    // A monochrome icon has no color bitmap: left to the shell.
     if color.0.is_invalid() {
-        return None;
+        let (width, height, mask_bits) = read_bits(&mask)?;
+        return decode_monochrome_mask(width, height, &mask_bits);
     }
     let (width, height, mut bgra) = read_bits(&color)?;
     if bgra.as_chunks::<4>().0.iter().any(|px| px[3] != 0) {
@@ -307,6 +307,42 @@ pub fn icon_image(icon: HICON) -> Option<IconImage> {
             } else {
                 *px = [0; 4];
             }
+        }
+    }
+    Some(IconImage {
+        width,
+        height,
+        bgra,
+    })
+}
+
+/// Decodes a monochrome icon's double-height mask bitmap (top half AND, bottom half XOR)
+/// into premultiplied BGRA pixels.
+fn decode_monochrome_mask(width: u32, mask_height: u32, mask_bgra: &[u8]) -> Option<IconImage> {
+    let height = mask_height / 2;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let half_bytes = (width * height * 4) as usize;
+    if mask_bgra.len() < half_bytes * 2 {
+        return None;
+    }
+    let (and_half, xor_half) = mask_bgra.split_at(half_bytes);
+    let mut bgra = vec![0u8; half_bytes];
+    for ((out, and_px), xor_px) in bgra
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(and_half.as_chunks::<4>().0)
+        .zip(xor_half[..half_bytes].as_chunks::<4>().0)
+    {
+        if and_px[0] == 0 {
+            let v = xor_px[0];
+            *out = [v, v, v, 255];
+        } else if xor_px[0] != 0 {
+            *out = [255, 255, 255, 255];
+        } else {
+            *out = [0, 0, 0, 0];
         }
     }
     Some(IconImage {
@@ -439,6 +475,26 @@ mod tests {
         let mut bgra = [200, 100, 50, 128, 10, 20, 30, 255, 90, 90, 90, 0];
         premultiply(&mut bgra);
         assert_eq!(bgra, [100, 50, 25, 128, 10, 20, 30, 255, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn monochrome_mask_decodes_opaque_transparent_and_xor_pixels() {
+        // 2x1 icon -> 2x2 mask: top row AND, bottom row XOR
+        // Pixel 0: AND=0, XOR=0 -> black opaque
+        // Pixel 1: AND=255, XOR=0 -> transparent
+        let mask = [
+            0, 0, 0, 255, 255, 255, 255, 255, // AND
+            0, 0, 0, 255, 0, 0, 0, 255, // XOR
+        ];
+        let image = decode_monochrome_mask(2, 2, &mask);
+        assert_eq!(
+            image,
+            Some(IconImage {
+                width: 2,
+                height: 1,
+                bgra: vec![0, 0, 0, 255, 0, 0, 0, 0],
+            })
+        );
     }
 
     #[test]

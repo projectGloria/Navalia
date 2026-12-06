@@ -313,6 +313,10 @@ pub fn menu_bar_bluetooth_changed() {
 /// A right click on the bar: `true` if handled (either an icon menu or
 /// Navalia's dock context menu on empty space).
 pub fn menu_bar_right_clicked(x: f32, y: f32, shift: bool) -> bool {
+    let dock = with_app_value("menu bar right click focus", |app| Ok(app.input.0 as isize));
+    if dock != 0 {
+        take_focus(HWND(dock as *mut _));
+    }
     let mut handled = false;
     with_app_now("menu bar icon menu", |app| {
         let Some(bar) = &mut app.menubar else {
@@ -511,7 +515,15 @@ pub(super) unsafe extern "system" fn wndproc(
                 // The watchdog also pointed overlay calls back at the taskbar.
                 crate::overlays::reclaim();
             }
-            with_app("graphics device status", |app| app.gfx.check_device());
+            with_app("graphics device status", |app| {
+                let status = app.gfx.check_device();
+                if status.is_err()
+                    && let Some(bar) = &mut app.menubar
+                {
+                    bar.clear_icon_caches();
+                }
+                status
+            });
             with_app("Windows taskbar check", move |app| {
                 app.check_taskbar(given_back)
             });
@@ -823,6 +835,7 @@ pub(super) unsafe extern "system" fn wndproc(
             });
             // SAFETY: `hwnd` is this live window on its owning UI thread.
             unsafe { SetTimer(Some(hwnd), TASKBAR_TIMER, TASKBAR_DELAY_MS, None) };
+            queue_sync_now(hwnd);
             // Timers do not count the time asleep: aim it again by the clock.
             with_app("refresh", |app| {
                 app.schedule_update();
@@ -852,6 +865,7 @@ pub(super) unsafe extern "system" fn wndproc(
             });
             // SAFETY: `hwnd` is this live window on its owning UI thread.
             unsafe { SetTimer(Some(hwnd), TASKBAR_TIMER, TASKBAR_DELAY_MS, None) };
+            queue_sync_now(hwnd);
         }
         // A folder's submenu in the shortcuts folder's menu is about to open.
         WM_INITMENUPOPUP if folder_menu::init_popup(HMENU(w.0 as *mut _)) => {}

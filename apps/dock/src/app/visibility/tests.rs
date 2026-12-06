@@ -81,6 +81,7 @@ impl Fixture {
             process_watch: navalia_shell::tracker::ProcessExitWatch::default(),
             session_locked: false,
             last_foreground_handled: None,
+            pending_id_retries: 0,
             last_rects: HashMap::new(),
             entries: Vec::new(),
             icons: Visuals::new(visual, ASSETS_READY)?,

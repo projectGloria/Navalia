@@ -82,16 +82,20 @@ fn dropped_files(data: &IDataObject) -> Vec<String> {
         let Ok(mut medium) = data.GetData(&format) else {
             return Vec::new();
         };
-        let drop = HDROP(medium.u.hGlobal.0);
-        let count = DragQueryFileW(drop, u32::MAX, None);
-        let files = (0..count)
-            .map(|index| {
-                let len = DragQueryFileW(drop, index, None) as usize;
-                let mut buffer = vec![0u16; len + 1];
-                DragQueryFileW(drop, index, Some(&mut buffer));
-                String::from_utf16_lossy(&buffer[..len])
-            })
-            .collect();
+        let files = if medium.tymed == TYMED_HGLOBAL.0 as u32 && !medium.u.hGlobal.0.is_null() {
+            let drop = HDROP(medium.u.hGlobal.0);
+            let count = DragQueryFileW(drop, u32::MAX, None);
+            (0..count)
+                .map(|index| {
+                    let len = DragQueryFileW(drop, index, None) as usize;
+                    let mut buffer = vec![0u16; len + 1];
+                    DragQueryFileW(drop, index, Some(&mut buffer));
+                    String::from_utf16_lossy(&buffer[..len])
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         ReleaseStgMedium(&mut medium);
         files
     }

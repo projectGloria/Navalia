@@ -62,23 +62,83 @@ unsafe fn press_in(tray: HWND) -> Result<bool> {
     unsafe {
         let automation: IUIAutomation =
             CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
-        // While the taskbar is auto-hidden, UI Automation leaves the buttons
-        // out of the taskbar's own tree; their host window still lists them.
-        let host = FindWindowExW(Some(tray), None, XAML_HOST, None).unwrap_or(tray);
-        let root = automation.ElementFromHandle(host)?;
         let condition = automation.CreatePropertyCondition(
             UIA_AutomationIdPropertyId,
             &VARIANT::from(BSTR::from(SYSTEM_TRAY_BUTTON)),
         )?;
-        let buttons = root.FindAll(TreeScope_Descendants, &condition)?;
-        for index in 0..buttons.Length()? {
-            let button = buttons.GetElement(index)?;
-            if is_chevron(&automation, &button)? {
-                let invoke: IUIAutomationInvokePattern =
-                    button.GetCurrentPatternAs(UIA_InvokePatternId)?;
-                invoke.Invoke()?;
+        let mut hosts = Vec::new();
+        let mut prev = None;
+        while let Ok(host) = FindWindowExW(Some(tray), prev, XAML_HOST, None) {
+            hosts.push(host);
+            prev = Some(host);
+        }
+        if hosts.is_empty() {
+            hosts.push(tray);
+        }
+        let mut fallback = None;
+        for host in hosts {
+            let Ok(buttons) = automation
+                .ElementFromHandle(host)
+                .and_then(|root| root.FindAll(TreeScope_Descendants, &condition))
+            else {
+                continue;
+            };
+            for index in 0..buttons.Length()? {
+                let button = buttons.GetElement(index)?;
+                if is_known_chevron(&automation, &button)? {
+                    let invoke: IUIAutomationInvokePattern =
+                        button.GetCurrentPatternAs(UIA_InvokePatternId)?;
+                    invoke.Invoke()?;
+                    return Ok(true);
+                }
+                if fallback.is_none() && is_chevron(&automation, &button)? {
+                    fallback = Some(button);
+                }
+            }
+        }
+        if let Some(button) = fallback {
+            let invoke: IUIAutomationInvokePattern =
+                button.GetCurrentPatternAs(UIA_InvokePatternId)?;
+            invoke.Invoke()?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
+fn is_known_chevron_glyph(text: &str) -> bool {
+    let mut chars = text.chars();
+    matches!(
+        (chars.next(), chars.next()),
+        (
+            Some(
+                '\u{E70E}'
+                    | '\u{E70D}'
+                    | '\u{E971}'
+                    | '\u{E972}'
+                    | '\u{E010}'
+                    | '\u{E011}'
+                    | '\u{E96D}'
+                    | '\u{E96E}'
+            ),
+            None
+        )
+    )
+}
+
+unsafe fn is_known_chevron(
+    automation: &IUIAutomation,
+    button: &IUIAutomationElement,
+) -> Result<bool> {
+    // SAFETY: See `press`.
+    unsafe {
+        let walker = automation.RawViewWalker()?;
+        let mut child = walker.GetFirstChildElement(button).ok();
+        while let Some(element) = child {
+            if is_known_chevron_glyph(&element.CurrentName()?.to_string()) {
                 return Ok(true);
             }
+            child = walker.GetNextSiblingElement(&element).ok();
         }
         Ok(false)
     }

@@ -878,8 +878,10 @@ impl MenuBar {
                         .inspect(|brush| {
                             let _ = brush.SetStretch(CompositionStretch::Uniform);
                         });
-                    self.tray_icons
-                        .insert(id, (tray_item.serial, brush.clone()));
+                    if brush.is_some() {
+                        self.tray_icons
+                            .insert(id, (tray_item.serial, brush.clone()));
+                    }
                     brush
                 }
             };

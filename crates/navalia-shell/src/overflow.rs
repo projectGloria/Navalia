@@ -27,7 +27,7 @@ use windows::{
             Accessibility::{
                 CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationElement3,
                 IUIAutomationInvokePattern, TreeScope_Descendants, UIA_AutomationIdPropertyId,
-                UIA_InvokePatternId,
+                UIA_ButtonControlTypeId, UIA_ControlTypePropertyId, UIA_InvokePatternId,
             },
             WindowsAndMessaging::{FindWindowExW, FindWindowW, IsWindowVisible},
         },
@@ -132,10 +132,16 @@ pub fn list() -> Vec<OverflowIcon> {
     names
         .into_iter()
         .map(|name| {
-            let known: Vec<_> = remembered
+            let mut known: Vec<_> = remembered
                 .iter()
                 .filter(|entry| same_tip(&entry.tip, &name))
                 .collect();
+            if known.is_empty() {
+                known = remembered
+                    .iter()
+                    .filter(|entry| same_tip_prefix(&entry.tip, &name))
+                    .collect();
+            }
             OverflowIcon {
                 programs: known.iter().map(|entry| entry.program.clone()).collect(),
                 paths: known.iter().map(|entry| entry.path.clone()).collect(),
@@ -180,6 +186,20 @@ fn click(name: &str, action: impl Fn(&IUIAutomationElement) -> Result<()>) -> bo
         }
         Ok(false)
     })
+    .and_then(|found| {
+        if found {
+            Ok(true)
+        } else {
+            with_buttons(|button| {
+                // SAFETY: A live element; COM is initialized by `with_buttons`.
+                if same_tip_prefix(&unsafe { button.CurrentName()? }.to_string(), name) {
+                    action(button)?;
+                    return Ok(true);
+                }
+                Ok(false)
+            })
+        }
+    })
     .unwrap_or_else(|error| {
         crate::log::line(&format!("hidden icon click: {error}"));
         false
@@ -198,27 +218,71 @@ fn with_buttons(mut visit: impl FnMut(&IUIAutomationElement) -> Result<bool>) ->
             UIA_AutomationIdPropertyId,
             &VARIANT::from(BSTR::from(ICON_BUTTON)),
         )?;
+        let mut saw_xaml_host = false;
         for owner in [flyout(), crate::taskbar::explorer_tray()]
             .into_iter()
             .flatten()
         {
-            let Ok(host) = FindWindowExW(Some(owner), None, XAML_HOST, None) else {
-                continue;
-            };
-            let Ok(buttons) = automation
-                .ElementFromHandle(host)
-                .and_then(|root| root.FindAll(TreeScope_Descendants, &condition))
-            else {
-                continue;
-            };
-            for index in 0..buttons.Length()? {
-                if visit(&buttons.GetElement(index)?)? {
-                    return Ok(true);
+            let mut prev = None;
+            while let Ok(host) = FindWindowExW(Some(owner), prev, XAML_HOST, None) {
+                saw_xaml_host = true;
+                prev = Some(host);
+                let Ok(buttons) = automation
+                    .ElementFromHandle(host)
+                    .and_then(|root| root.FindAll(TreeScope_Descendants, &condition))
+                else {
+                    continue;
+                };
+                for index in 0..buttons.Length()? {
+                    if visit(&buttons.GetElement(index)?)? {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        if !saw_xaml_host {
+            let btn_cond = automation.CreatePropertyCondition(
+                UIA_ControlTypePropertyId,
+                &VARIANT::from(UIA_ButtonControlTypeId.0),
+            )?;
+            for toolbar in legacy_toolbars() {
+                let Ok(buttons) = automation
+                    .ElementFromHandle(toolbar)
+                    .and_then(|root| root.FindAll(TreeScope_Descendants, &btn_cond))
+                else {
+                    continue;
+                };
+                for index in 0..buttons.Length()? {
+                    if visit(&buttons.GetElement(index)?)? {
+                        return Ok(true);
+                    }
                 }
             }
         }
         Ok(false)
     }
+}
+
+/// Windows 10 / Win11 21H2 fallback: `ToolbarWindow32` inside `NotifyIconOverflowWindow`
+/// and `Shell_TrayWnd -> TrayNotifyWnd -> SysPager -> ToolbarWindow32`.
+fn legacy_toolbars() -> Vec<HWND> {
+    let mut toolbars = Vec::new();
+    // SAFETY: Read-only window class lookups.
+    unsafe {
+        if let Ok(overflow) = FindWindowW(w!("NotifyIconOverflowWindow"), None)
+            && let Ok(tb) = FindWindowExW(Some(overflow), None, w!("ToolbarWindow32"), None)
+        {
+            toolbars.push(tb);
+        }
+        if let Some(tray) = crate::taskbar::explorer_tray()
+            && let Ok(notify) = FindWindowExW(Some(tray), None, w!("TrayNotifyWnd"), None)
+            && let Ok(pager) = FindWindowExW(Some(notify), None, w!("SysPager"), None)
+            && let Ok(tb) = FindWindowExW(Some(pager), None, w!("ToolbarWindow32"), None)
+        {
+            toolbars.push(tb);
+        }
+    }
+    toolbars
 }
 
 /// Explorer's flyout. It creates the window the first time the flyout opens
@@ -258,6 +322,24 @@ pub fn same_tip(a: &str, b: &str) -> bool {
     a.split_whitespace().eq(b.split_whitespace()) && !a.trim().is_empty()
 }
 
+/// Leading app-name segment of a tooltip before `" - "`, `": "`, or a line break.
+fn tip_prefix(tip: &str) -> &str {
+    let first_line = tip.lines().next().unwrap_or("").trim();
+    let end = [first_line.find(" - "), first_line.find(": ")]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(first_line.len());
+    first_line[..end].trim()
+}
+
+/// Fallback match for dynamic tooltips (e.g. "Windows Security - Actions recommended").
+fn same_tip_prefix(a: &str, b: &str) -> bool {
+    let pa = tip_prefix(a);
+    let pb = tip_prefix(b);
+    !pa.is_empty() && pa == pb
+}
+
 struct Remembered {
     key: String,
     tip: String,
@@ -289,7 +371,7 @@ fn remembered() -> Vec<Remembered> {
         {
             return entries;
         }
-        for index in 0..1024 {
+        for index in 0..16_384 {
             let mut name = [0u16; 64];
             let mut len = name.len() as u32;
             if RegEnumKeyExW(
@@ -410,5 +492,21 @@ mod tests {
         assert!(same_tip("Discord\r\n2 unread", "Discord 2 unread "));
         assert!(!same_tip("Discord", "Discord 2 unread"));
         assert!(!same_tip("", " "));
+    }
+
+    #[test]
+    fn dynamic_tooltips_match_by_leading_prefix() {
+        assert!(super::same_tip_prefix(
+            "Windows Security - No actions needed.",
+            "Windows Security - Actions recommended."
+        ));
+        assert!(super::same_tip_prefix(
+            "OneDrive: Up to date",
+            "OneDrive: Syncing 3 files"
+        ));
+        assert!(!super::same_tip_prefix(
+            "Windows Security - No actions needed.",
+            "OneDrive: Up to date"
+        ));
     }
 }

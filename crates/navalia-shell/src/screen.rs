@@ -38,7 +38,14 @@ pub fn capture(rect: RECT) -> Option<IconImage> {
     // while it is alive.
     unsafe {
         let screen = GetDC(None);
+        if screen.is_invalid() {
+            return None;
+        }
         let memory = CreateCompatibleDC(Some(screen));
+        if memory.is_invalid() {
+            ReleaseDC(None, screen);
+            return None;
+        }
         let mut bits: *mut c_void = std::ptr::null_mut();
         let bitmap = CreateDIBSection(Some(screen), &info, DIB_RGB_COLORS, &mut bits, None, 0);
         let image = match bitmap {
@@ -73,7 +80,11 @@ pub fn capture(rect: RECT) -> Option<IconImage> {
                 let _ = DeleteObject(bitmap.into());
                 image
             }
-            _ => None,
+            Ok(bitmap) => {
+                let _ = DeleteObject(bitmap.into());
+                None
+            }
+            Err(_) => None,
         };
         let _ = DeleteDC(memory);
         ReleaseDC(None, screen);

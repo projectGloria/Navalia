@@ -223,7 +223,7 @@ pub fn dispatch(action: Action) -> Result<()> {
     static FAST_LAUNCHES: OnceLock<Result<Queue<Action>, String>> = OnceLock::new();
     static LAUNCHES: OnceLock<Result<Queue<Action>, String>> = OnceLock::new();
     static FILES: OnceLock<Result<Queue<Action>, String>> = OnceLock::new();
-    if matches!(action, Action::Open { .. } | Action::OpenAsAdmin { .. }) {
+    if matches!(action, Action::Open { .. }) {
         submit_to(
             &FAST_LAUNCHES,
             || Queue::new(2, 16, run_fast_launch),
@@ -294,7 +294,19 @@ fn start_helper(action: Action) -> Result<()> {
     }
     if let Some(mut stdin) = child.stdin.take() {
         // Closing the pipe after writing is the helper's end-of-request marker.
-        stdin.write_all(&input)?;
+        // Write on a separate thread when larger than the OS pipe buffer so a
+        // stalled helper cannot block past the WaitForSingleObject deadline.
+        if input.len() > 2048 {
+            let _ = std::thread::Builder::new()
+                .name("navalia-shell-stdin".into())
+                .spawn(move || {
+                    let _ = stdin.write_all(&input);
+                });
+        } else if let Err(error) = stdin.write_all(&input) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error.into());
+        }
     }
     let timed_out = timeout.is_some_and(|milliseconds| {
         // SAFETY: `child` owns this process handle throughout the bounded wait.

@@ -297,11 +297,11 @@ fn set_ghost_preserving(hwnd: HWND, ghost: bool, original_bits: isize) -> bool {
                 return false;
             }
         } else {
+            if style & WS_EX_LAYERED.0 as isize != 0 {
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+            }
             let clear = GHOST_STYLES & !original_bits;
             if style & clear != 0 {
-                if original_bits & WS_EX_LAYERED.0 as isize == 0 {
-                    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
-                }
                 SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style & !clear);
             }
         }
@@ -408,7 +408,10 @@ mod tests {
 
     #[test]
     fn restore_preserves_preexisting_layered_style() -> windows::core::Result<()> {
-        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GetLayeredWindowAttributes,
+            LAYERED_WINDOW_ATTRIBUTES_FLAGS, WS_POPUP,
+        };
         unsafe {
             let window = CreateWindowExW(
                 WS_EX_LAYERED,
@@ -428,9 +431,15 @@ mod tests {
             assert!(set_ghost(window, true));
             assert!(set_ghost_preserving(window, false, original));
             let after = GetWindowLongPtrW(window, GWL_EXSTYLE);
+            let mut alpha = 0u8;
+            let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+            let got_alpha =
+                GetLayeredWindowAttributes(window, None, Some(&mut alpha), Some(&mut flags));
             let _ = DestroyWindow(window);
             assert_eq!(after & WS_EX_LAYERED.0 as isize, WS_EX_LAYERED.0 as isize);
             assert_eq!(after & WS_EX_TRANSPARENT.0 as isize, 0);
+            assert!(got_alpha.is_ok());
+            assert_eq!(alpha, 255);
         }
         Ok(())
     }

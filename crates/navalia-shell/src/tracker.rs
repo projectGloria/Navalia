@@ -5,6 +5,7 @@
 //! and web apps that Windows lists on their own, `shell:AppsFolder\<AppUserModelID>`.
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use windows::{
     Win32::{
@@ -34,8 +35,8 @@ use windows::{
                 IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SM_CXPADDEDBORDER,
                 SM_CXSIZEFRAME, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
                 SWP_NOSIZE, SetWindowPos, WINDOWPLACEMENT, WM_CLOSE, WPF_RESTORETOMAXIMIZED,
-                WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZE,
-                WS_THICKFRAME,
+                WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+                WS_MAXIMIZE, WS_SYSMENU, WS_THICKFRAME,
             },
         },
     },
@@ -63,6 +64,14 @@ pub fn normalize_id(id: &str) -> String {
     }
 }
 
+#[derive(Debug, Clone)]
+struct CachedAppId {
+    pid: u32,
+    id: String,
+    from_aumid: bool,
+    first_seen: Instant,
+}
+
 /// Lists app windows and tracks which app each window belongs to.
 ///
 /// Identifying a window's app requires opening its process or querying shell
@@ -70,11 +79,19 @@ pub fn normalize_id(id: &str) -> String {
 /// per window, when it appears.
 #[derive(Debug, Default)]
 pub struct WindowTracker {
-    app_ids: HashMap<isize, String>,
+    app_ids: HashMap<isize, CachedAppId>,
     scratch: Vec<HWND>,
+    has_pending: bool,
 }
 
 impl WindowTracker {
+    /// Whether the most recent scan saw an eligible window whose app identity
+    /// could not be resolved yet (for example, a UWP frame before its child attaches).
+    #[must_use]
+    pub fn has_pending_identities(&self) -> bool {
+        self.has_pending
+    }
+
     pub fn list(&mut self) -> Vec<TrackedWindow> {
         self.list_with_workspaces(false)
     }
@@ -89,6 +106,7 @@ impl WindowTracker {
             true.into()
         }
 
+        self.has_pending = false;
         self.scratch.clear();
         let all = &mut self.scratch;
         // SAFETY: The Vec pointer remains valid until EnumWindows returns.
@@ -96,19 +114,51 @@ impl WindowTracker {
             let _ = EnumWindows(Some(collect), LPARAM((&raw mut *all) as isize));
         }
 
+        let now = Instant::now();
         let windows: Vec<TrackedWindow> = all
             .iter()
             .copied()
             .filter(|&hwnd| is_app_window(hwnd, show_other_workspaces))
             .filter_map(|hwnd| {
                 let key = hwnd.0 as isize;
-                let app_id = match self.app_ids.get(&key) {
-                    Some(id) => id.clone(),
-                    // The newly created UWP app has not declared an identifier
-                    // yet; do not cache it so the lookup can be retried.
-                    None => {
-                        let id = app_id(hwnd)?;
-                        self.app_ids.insert(key, id.clone());
+                let mut current_pid = 0u32;
+                // SAFETY: Read-only thread/process query for a live window.
+                unsafe { GetWindowThreadProcessId(hwnd, Some(&mut current_pid)) };
+                let app_id = match self.app_ids.get_mut(&key) {
+                    Some(cached) if cached.pid == current_pid => {
+                        // Apps like Edge/Chrome PWAs and LibreOffice can set
+                        // PKEY_AppUserModel_ID shortly after their window appears.
+                        if !cached.from_aumid
+                            && now.duration_since(cached.first_seen) < Duration::from_secs(5)
+                            && !has_class_in(hwnd, &[FRAME_HOST_CLASS])
+                            && let Some(aumid) = window_aumid(hwnd)
+                        {
+                            let candidate = format!("{APPS_FOLDER}{aumid}");
+                            if !is_program(&cached.id)
+                                || crate::pins::is_separate_app(&aumid, &cached.id)
+                            {
+                                cached.id = candidate;
+                                cached.from_aumid = true;
+                            }
+                        }
+                        cached.id.clone()
+                    }
+                    // Either unseen, or the HWND was recycled for a different PID.
+                    _ => {
+                        let Some(id) = app_id(hwnd) else {
+                            self.has_pending = true;
+                            return None;
+                        };
+                        let from_aumid = id.starts_with(APPS_FOLDER);
+                        self.app_ids.insert(
+                            key,
+                            CachedAppId {
+                                pid: current_pid,
+                                id: id.clone(),
+                                from_aumid,
+                                first_seen: now,
+                            },
+                        );
                         id
                     }
                 };
@@ -1037,7 +1087,7 @@ fn covers(window: RECT, screen: RECT) -> bool {
 pub fn could_be_app_window(hwnd: HWND) -> bool {
     // SAFETY: Read-only queries; calls on a destroyed `hwnd` have no effect.
     unsafe {
-        if !IsWindowVisible(hwnd).as_bool() || GetWindowTextLengthW(hwnd) == 0 {
+        if !IsWindowVisible(hwnd).as_bool() || is_desktop(hwnd) {
             return false;
         }
         let style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
@@ -1046,12 +1096,17 @@ pub fn could_be_app_window(hwnd: HWND) -> bool {
         if has(WS_EX_TOOLWINDOW) {
             return false;
         }
-        let visible_owner = GetWindow(hwnd, GW_OWNER)
-            .ok()
-            .filter(|owner| !owner.is_invalid())
-            .is_some_and(|owner| IsWindowVisible(owner).as_bool());
+        let owner = GetWindow(hwnd, GW_OWNER).ok().filter(|o| !o.is_invalid());
+        let visible_owner = owner.is_some_and(|o| IsWindowVisible(o).as_bool());
         if (visible_owner || has(WS_EX_NOACTIVATE)) && !has(WS_EX_APPWINDOW) {
             return false;
+        }
+        if GetWindowTextLengthW(hwnd) == 0 && !has(WS_EX_APPWINDOW) {
+            let regular = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            let framed = regular & (WS_CAPTION.0 | WS_THICKFRAME.0 | WS_SYSMENU.0) != 0;
+            if owner.is_some() || has(WS_EX_NOACTIVATE) || !framed {
+                return false;
+            }
         }
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
@@ -1060,7 +1115,16 @@ pub fn could_be_app_window(hwnd: HWND) -> bool {
 }
 
 fn is_app_window(hwnd: HWND, show_other_workspaces: bool) -> bool {
-    could_be_app_window(hwnd) && workspace_cloak_allowed(cloak_state(hwnd), show_other_workspaces)
+    if !could_be_app_window(hwnd) {
+        return false;
+    }
+    let cloaked = cloak_state(hwnd);
+    // SAFETY: Read-only minimized query on a live window.
+    if unsafe { IsIconic(hwnd).as_bool() } {
+        show_other_workspaces || (cloaked & DWM_CLOAKED_SHELL == 0)
+    } else {
+        workspace_cloak_allowed(cloaked, show_other_workspaces)
+    }
 }
 
 fn app_id(hwnd: HWND) -> Option<String> {
@@ -1082,17 +1146,21 @@ fn app_id(hwnd: HWND) -> Option<String> {
 fn hosted_uwp_app_id(frame: HWND) -> Option<String> {
     struct Search {
         frame_pid: u32,
-        child_pid: Option<u32>,
+        core: Vec<(HWND, u32)>,
+        others: Vec<(HWND, u32)>,
     }
-    unsafe extern "system" fn find_child(hwnd: HWND, state: LPARAM) -> BOOL {
+    unsafe extern "system" fn find_children(hwnd: HWND, state: LPARAM) -> BOOL {
         // SAFETY: `state` points to `Search` on the caller's stack for the
         // duration of `EnumChildWindows`.
         let search = unsafe { &mut *(state.0 as *mut Search) };
         let mut pid = 0u32;
         unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
         if pid != 0 && pid != search.frame_pid {
-            search.child_pid = Some(pid);
-            return false.into();
+            if has_class_in(hwnd, &["Windows.UI.Core.CoreWindow"]) {
+                search.core.push((hwnd, pid));
+            } else {
+                search.others.push((hwnd, pid));
+            }
         }
         true.into()
     }
@@ -1101,24 +1169,33 @@ fn hosted_uwp_app_id(frame: HWND) -> Option<String> {
     unsafe { GetWindowThreadProcessId(frame, Some(&mut frame_pid)) };
     let mut search = Search {
         frame_pid,
-        child_pid: None,
+        core: Vec::new(),
+        others: Vec::new(),
     };
     unsafe {
         let _ = EnumChildWindows(
             Some(frame),
-            Some(find_child),
+            Some(find_children),
             LPARAM(&raw mut search as isize),
         );
     }
-    let child_pid = search.child_pid?;
-    process_app_id(child_pid, None)
+    for (child_hwnd, child_pid) in search.core.into_iter().chain(search.others) {
+        if let Some(id) = process_app_id(child_pid, Some(child_hwnd)) {
+            return Some(id);
+        }
+    }
+    None
 }
 
 fn process_app_id(pid: u32, hwnd: Option<HWND>) -> Option<String> {
     // SAFETY: The process handle is closed before leaving the block.
     unsafe {
         let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            return system_prompt_app_id(pid);
+            return hwnd
+                .and_then(window_aumid)
+                .map(|aumid| format!("{APPS_FOLDER}{aumid}"))
+                .or_else(|| system_prompt_app_id(pid))
+                .or_else(|| snapshot_process_name(pid).map(|name| normalize_id(&name)));
         };
 
         let id = if let Some(aumid) = crate::paths::query_process_aumid(process) {

@@ -434,10 +434,9 @@ impl KnownApps {
             host.into_iter().partition(|icon| icon.callback != 0);
         Self {
             tips: active.iter().map(|icon| icon.tip.clone()).collect(),
-            programs: active
-                .into_iter()
-                .map(|icon| icon.program)
-                .chain(shelf.iter().filter_map(|item| item.program.clone()))
+            programs: shelf
+                .iter()
+                .filter_map(|item| item.program.clone())
                 .chain(["navalia.exe".to_owned(), "explorer.exe".to_owned()])
                 .filter(|program| !program.is_empty())
                 .collect(),
