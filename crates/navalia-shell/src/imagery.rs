@@ -188,30 +188,6 @@ pub fn encode_jpeg(image: &IconImage) -> Option<Vec<u8>> {
     }
 }
 
-/// Center crop and antialias the edge once, before sharing the image with UI.
-#[must_use]
-pub fn circular(image: IconImage) -> IconImage {
-    let side = image.width.min(image.height);
-    let (left, top) = ((image.width - side) / 2, (image.height - side) / 2);
-    let mut bgra = Vec::with_capacity((side * side * 4) as usize);
-    let radius = side as f32 / 2.0;
-    for y in 0..side {
-        for x in 0..side {
-            let offset = (((y + top) * image.width + x + left) * 4) as usize;
-            let distance = (x as f32 + 0.5 - radius).hypot(y as f32 + 0.5 - radius);
-            let coverage = (radius - distance + 0.5).clamp(0.0, 1.0);
-            for channel in &image.bgra[offset..offset + 4] {
-                bgra.push((f32::from(*channel) * coverage).round() as u8);
-            }
-        }
-    }
-    IconImage {
-        width: side,
-        height: side,
-        bgra,
-    }
-}
-
 /// Read the current monitor's wallpaper once on a blocking worker. Only the
 /// small decoded preview leaves this function; its local path is not exposed.
 #[must_use]
@@ -316,32 +292,6 @@ pub fn wallpaper_preview(window: isize) -> Option<IconImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn circular_crop_preserves_the_center_and_premultiplied_alpha() {
-        let image = IconImage {
-            width: 12,
-            height: 8,
-            bgra: (0..96)
-                .flat_map(|i| [(i % 12) as u8, 20, 40, 128])
-                .collect(),
-        };
-        let circle = circular(image);
-        assert_eq!((circle.width, circle.height), (8, 8));
-        assert_eq!(
-            &circle.bgra[(4 * 8 + 4) * 4..(4 * 8 + 4) * 4 + 4],
-            &[6, 20, 40, 128]
-        );
-        assert_eq!(&circle.bgra[..4], &[0, 0, 0, 0]);
-        assert!(
-            circle
-                .bgra
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .all(|pixel| pixel[..3].iter().all(|channel| *channel <= pixel[3]))
-        );
-    }
 
     #[test]
     fn native_decoder_limits_images_and_rejects_corrupt_inputs() -> windows::core::Result<()> {

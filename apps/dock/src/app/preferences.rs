@@ -420,7 +420,6 @@ impl App {
             self.menubar = MenuBar::create(
                 &self.gfx,
                 self.config.ai_usage,
-                self.config.menu_bar_music,
                 self.config.menu_bar_auto_hide,
                 widgets,
             )
@@ -449,7 +448,6 @@ impl App {
                 .and_then(|()| {
                     bar.set_usage_settings(&self.gfx, self.config.ai_usage, usage_settings)
                 })
-                .and_then(|()| bar.set_media_enabled(&self.gfx, self.config.menu_bar_music))
                 .and_then(|()| bar.set_widgets(&self.gfx, widgets))
                 .and_then(|()| bar.set_hidden_items(&self.gfx, &self.config.menu_bar_hidden_items))
                 .and_then(|()| bar.set_tray_order(&self.gfx, &self.config.menu_bar_tray_order))

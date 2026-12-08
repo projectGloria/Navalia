@@ -59,8 +59,6 @@
     "menuBarHidingMode":  "Visibilidade da barra",
     "menuBarHidingVisibleHint":  "Sempre visível. As janelas maximizadas ficam abaixo dela.",
     "menuBarHidingIntelligentHint":  "Visível quando nada a cobre: oculta-se enquanto a janela ativa passa por baixo dela. Mantenha o ponteiro na borda superior para revelá-la.",
-    "menuBarMusic":  "Mostrar o que está tocando",
-    "menuBarMusicHint":  "Música e vídeo, com controles. Com música e IA desativadas, a ilha desaparece.",
     "aiUsage":  "Uso de IA",
     "islandStyle":  "Estilo do indicador",
     "islandStyleHint":  "Escolha o recorte central ou uma bolha compacta junto aos indicadores de estado.",

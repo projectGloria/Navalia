@@ -92,10 +92,10 @@ pub use events::{
     group_view_press, group_view_press_lost, group_view_release, group_view_tick,
     menu_bar_accessories_changed, menu_bar_accessories_reset, menu_bar_audio_changed,
     menu_bar_bluetooth_changed, menu_bar_check_pointer, menu_bar_clicked, menu_bar_dismiss_island,
-    menu_bar_finish_hide, menu_bar_media_changed, menu_bar_monitor_tick, menu_bar_pointer_moved,
-    menu_bar_pressed, menu_bar_progress_tick, menu_bar_registry_changed, menu_bar_right_clicked,
-    menu_bar_scrolled, menu_bar_tick, menu_bar_tray_changed, menu_bar_tray_release,
-    menu_bar_tray_tick, menu_bar_volume_flush, menu_bar_volume_release,
+    menu_bar_finish_hide, menu_bar_monitor_tick, menu_bar_pointer_moved, menu_bar_pressed,
+    menu_bar_registry_changed, menu_bar_right_clicked, menu_bar_scrolled, menu_bar_tick,
+    menu_bar_tray_changed, menu_bar_tray_release, menu_bar_tray_tick, menu_bar_volume_flush,
+    menu_bar_volume_release,
 };
 pub(crate) use input::primary_button_down;
 pub use lifecycle::{request_quit, run};

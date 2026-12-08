@@ -245,6 +245,38 @@ impl Theme {
     }
 }
 
+impl Theme {
+    /// A panel drawn like the dock's right-click menu: what is behind it and
+    /// a flat tint, with no sheen, rim or edge line.
+    pub(crate) fn menu_panel(
+        &self,
+        gfx: &Gfx,
+        size: Vector2,
+        radius: f32,
+    ) -> Result<ContainerVisual> {
+        let c = &gfx.compositor;
+        let root = c.CreateContainerVisual()?;
+        root.SetSize(size)?;
+        let outline = c.CreateRoundedRectangleGeometry()?;
+        outline.SetCornerRadius(v2(radius, radius))?;
+        outline.SetSize(size)?;
+        root.SetClip(&c.CreateGeometricClipWithGeometry(&outline)?)?;
+        let layers = root.Children()?;
+        // An opaque taskbar's menus show nothing behind them either.
+        if self.glass && self.panel_tint.A < u8::MAX {
+            let backdrop = c.CreateSpriteVisual()?;
+            backdrop.SetBrush(&c.CreateHostBackdropBrush()?)?;
+            backdrop.SetSize(size)?;
+            layers.InsertAtTop(&backdrop)?;
+        }
+        let fill = c.CreateSpriteVisual()?;
+        fill.SetBrush(&c.CreateColorBrushWithColor(self.panel_tint)?)?;
+        fill.SetSize(size)?;
+        layers.InsertAtTop(&fill)?;
+        Ok(root)
+    }
+}
+
 /// The material is shared so the dock and its pop-out panels follow the same theme
 /// and opaque fallback when Windows transparency is disabled.
 struct GlassSurface {

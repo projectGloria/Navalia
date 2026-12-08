@@ -337,6 +337,7 @@ impl MenuBar {
 
     pub fn refresh_backdrops(&self, gfx: &Gfx) -> Result<()> {
         gfx.refresh_backdrops(&self.surface)?;
+        gfx.refresh_backdrops(&self.panel_root)?;
         Ok(())
     }
 
@@ -379,10 +380,8 @@ impl MenuBar {
         self.dirty = false;
         self.read_explorers_items();
         let active_providers = self.target_providers();
-        let track = self.media.as_ref().and_then(media::Watch::snapshot);
         self.panel = available_panel(
             self.panel,
-            track.is_some(),
             active_providers.any(),
             self.status.volume.is_some(),
         );
@@ -454,7 +453,6 @@ impl MenuBar {
             active_providers,
             panel: self.panel,
             usage_refreshing: self.usage.as_ref().is_some_and(UsageMonitor::is_refreshing),
-            track,
             tray_items,
             hidden: self.hidden.clone(),
             shelf: self.shelf.clone(),
@@ -594,34 +592,6 @@ impl MenuBar {
         ])
     }
 
-    /// Track changes only need to update the contents of the island.
-    pub fn media_changed(&mut self, gfx: &Gfx) -> Result<()> {
-        let Some(mut look) = self.look.clone() else {
-            return self.refresh(gfx);
-        };
-        let track = self.media.as_ref().and_then(media::Watch::snapshot);
-        let timeline_only = look
-            .track
-            .as_ref()
-            .zip(track.as_ref())
-            .is_some_and(|(old, new)| {
-                old.same_content(new) && old.timeline.is_some() == new.timeline.is_some()
-            });
-        look.track = track;
-        if timeline_only {
-            self.look = Some(look);
-            return self.progress_tick(gfx);
-        }
-        self.panel = available_panel(
-            self.panel,
-            look.track.is_some(),
-            look.usage_enabled,
-            look.status.volume.is_some(),
-        );
-        look.panel = self.panel;
-        self.apply_look(gfx, look)
-    }
-
     pub(super) fn apply_look(&mut self, gfx: &Gfx, mut look: Look) -> Result<()> {
         if self.defer_if_hidden() {
             return Ok(());
@@ -631,12 +601,7 @@ impl MenuBar {
             .usage
             .visible_providers(look.active_providers, look.usage_only_running);
         look.usage_enabled &= look.active_providers.any();
-        self.panel = available_panel(
-            look.panel,
-            look.track.is_some(),
-            look.usage_enabled,
-            look.status.volume.is_some(),
-        );
+        self.panel = available_panel(look.panel, look.usage_enabled, look.status.volume.is_some());
         look.panel = self.panel;
         if look.panel != Some(Island::Usage) {
             self.usage_scroll = 0.0;
@@ -645,7 +610,7 @@ impl MenuBar {
             .look
             .as_ref()
             .is_some_and(|old| old.screen != look.screen || old.scale != look.scale);
-        if !matches!(look.panel, Some(Island::Music | Island::Volume)) || moved {
+        if !matches!(look.panel, Some(Island::Volume)) || moved {
             self.release_volume(None)?;
         }
         if self.look.as_ref() == Some(&look) {
@@ -692,7 +657,6 @@ impl MenuBar {
             self.build(gfx, &look)?;
         }
         self.look = Some(look);
-        self.sync_progress_watch();
         if let Some((provider, act)) = moment
             && let Some(&(_, x)) = self.usage_anchors.iter().find(|(p, _)| *p == provider)
         {
@@ -768,47 +732,5 @@ impl MenuBar {
                 |(left, right, _)| self.bounds.left + ((left + right) / 2.0) as i32,
             );
         self.cue = Some((act, x));
-    }
-
-    pub(super) fn sync_progress_watch(&mut self) {
-        let shown =
-            self.panel == Some(Island::Music) && self.visible && (!self.auto_hide || self.revealed);
-        if let Some(media) = &self.media {
-            media.show_progress(shown);
-        }
-        let ticking = shown
-            && self.progress_controls.is_some()
-            && self
-                .look
-                .as_ref()
-                .and_then(|look| look.track.as_ref())
-                .and_then(|track| track.timeline)
-                .is_some_and(|timeline| timeline.advancing(Instant::now()));
-        if ticking != self.progress_timer {
-            // This timer only advances cached position/time labels while the
-            // player popup is visible. No API calls, artwork reads or polling.
-            unsafe {
-                self.progress_timer = if ticking {
-                    SetTimer(Some(self.hwnd), PROGRESS_TIMER, 1000, None) != 0
-                } else {
-                    let _ = KillTimer(Some(self.hwnd), PROGRESS_TIMER);
-                    false
-                };
-            }
-        }
-    }
-
-    pub fn progress_tick(&mut self, gfx: &Gfx) -> Result<()> {
-        if let Some(timeline) = self
-            .look
-            .as_ref()
-            .and_then(|look| look.track.as_ref())
-            .and_then(|track| track.timeline)
-            && let Some(controls) = &mut self.progress_controls
-        {
-            controls.paint(gfx, timeline, Instant::now())?;
-        }
-        self.sync_progress_watch();
-        Ok(())
     }
 }

@@ -31,8 +31,6 @@ windows = { workspace = true, features = [
     "Foundation",
     "Graphics",
     "Graphics_DirectX",
-    "Media_Control",
-    "Storage_Streams",
     "System",
     "UI",
     "UI_Composition",

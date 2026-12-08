@@ -302,7 +302,10 @@ impl MenuBar {
         if (self.volume_drag.is_some() || self.tray_press.is_some()) && !inside {
             return Ok(());
         }
-        if !inside && !self.auto_hide && self.panel == Some(Island::Volume) {
+        // Volume and AI usage stay open until a click outside, Escape or the
+        // trigger again: reading usage takes longer than a passing pointer.
+        if !inside && !self.auto_hide && matches!(self.panel, Some(Island::Volume | Island::Usage))
+        {
             return Ok(());
         }
         if !inside && self.panel.take().is_some() {
@@ -511,28 +514,10 @@ impl MenuBar {
     }
 
     /// Leaving the island sideways still stays inside the full-width bar window.
-    pub fn pointer_moved(&mut self, gfx: &Gfx, x: f32, y: f32) -> Result<()> {
+    pub fn pointer_moved(&mut self, gfx: &Gfx, _x: f32, y: f32) -> Result<()> {
         if let Some(span) = self.volume_drag {
             self.queue_volume(span, y);
             return self.paint_volume_preview(gfx);
-        }
-        let bar_y = (self.visual_height - (self.bounds.bottom - self.bounds.top)).max(0) as f32;
-        let active_trigger = match self.panel {
-            Some(Island::Music) => self.music_trigger_span,
-            Some(Island::Usage) => self.usage_trigger_span,
-            Some(Island::Volume) => self.sound_trigger_span,
-            None => self.triggers_span,
-        };
-        let span = if y >= bar_y {
-            active_trigger
-        } else {
-            self.panel_span
-        };
-        if self.panel.is_some()
-            && self.panel != Some(Island::Volume)
-            && (x < span.left || x >= span.right)
-        {
-            self.dismiss_island(gfx)?;
         }
         self.hover(gfx, true)
     }
@@ -626,14 +611,6 @@ impl MenuBar {
                 IslandAction::SignIn(provider) => {
                     usage::launch_sign_in(provider);
                     self.dismiss_island(gfx)?;
-                    return Ok(None);
-                }
-                IslandAction::Media(control) => {
-                    if let Some(media) = &self.media
-                        && let Some(track) = self.look.as_ref().and_then(|look| look.track.as_ref())
-                    {
-                        media.send(track, control);
-                    }
                     return Ok(None);
                 }
                 IslandAction::Volume(_) => return Ok(None), // Handled on press/drag.

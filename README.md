@@ -30,7 +30,7 @@ Navalia hides the Windows taskbar and draws its own dock and optional menu bar u
 - **Dock layout.** Place the dock on the bottom, left, or right edge. Adjust icon size, spacing, and hover magnification, or turn on edge auto-hide.
 - **App and file shortcuts.** Pin and reorder apps, group pinned apps, open Windows jump lists, and drag files onto apps, Downloads, or the Recycle Bin. Add a shortcuts folder to browse its contents from the dock.
 - **Window controls.** Switch to a running app or click the active app to minimize it. Use the Genie animation for minimize and restore, and optionally give minimized windows their own live thumbnails.
-- **Menu bar.** Show the clock, network, volume, and battery along the bottom of the primary display. Enable media controls, CPU and memory usage, network speed, or battery levels for compatible mice and headsets.
+- **Menu bar.** Show the clock, network, volume, and battery along the bottom of the primary display. Enable CPU and memory usage, network speed, or battery levels for compatible mice and headsets.
 - **AI Tools widget.** Show available plan usage for Claude Code, Codex, Antigravity, Gemini CLI, OpenCode Go, and Z.ai GLM. Choose providers, the refresh interval, and whether to show only running clients.
 - **Appearance.** Follow Windows or choose a light, dark, or glass theme. Set a separate menu bar theme, browse wallpaper previews, and choose from six pixel-art mascots.
 

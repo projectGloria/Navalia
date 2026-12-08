@@ -46,7 +46,6 @@ export interface Config {
   aiUsageIntervalMinutes?: number;
   aiUsageOnlyRunning?: boolean;
   aiUsageProviders?: AiProvider[];
-  menuBarMusic: boolean;
   menuBarIslandStyle: IslandStyle;
   /** A bell at the right end of the menu bar that opens the notification center. */
   menuBarNotifications: boolean;

@@ -802,17 +802,10 @@ export function App() {
                     onChange={(menuBar) => update({ menuBar })}
                   />
                 </Row>
-                <SubRow label={t.menuBarMusic} hint={t.menuBarMusicHint} open={config.menuBar}>
-                  <Toggle
-                    label={t.menuBarMusic}
-                    checked={config.menuBarMusic}
-                    onChange={(menuBarMusic) => update({ menuBarMusic })}
-                  />
-                </SubRow>
                 <SubRow
                   label={t.islandStyle}
                   stacked
-                  open={config.menuBar && config.menuBarMusic}
+                  open={config.menuBar}
                 >
                   <VisualChoices<IslandStyle>
                     label={t.islandStyle}

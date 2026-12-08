@@ -281,23 +281,9 @@ pub fn menu_bar_volume_flush() {
     });
 }
 
-pub fn menu_bar_progress_tick() {
-    with_app("media progress", |app| match &mut app.menubar {
-        Some(bar) => bar.progress_tick(&app.gfx),
-        None => Ok(()),
-    });
-}
-
 pub fn menu_bar_monitor_tick() {
     with_app("system monitor", |app| match &mut app.menubar {
         Some(bar) => bar.monitor_tick(&app.gfx),
-        None => Ok(()),
-    });
-}
-
-pub fn menu_bar_media_changed() {
-    with_app("playback", |app| match &mut app.menubar {
-        Some(bar) => bar.media_changed(&app.gfx),
         None => Ok(()),
     });
 }

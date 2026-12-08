@@ -81,7 +81,6 @@ use crate::{
     bluetooth, edge_watch,
     gfx::{Gfx, Ink, LabelBrush},
     mascot,
-    media::{self, Control as MediaControl, Track},
     scene::Theme,
     strings,
     usage::{
@@ -96,7 +95,6 @@ const ITEM_GAP: f32 = 16.0;
 /// Extra clickable room around an item.
 const HIT_SLOP: f32 = 7.0;
 
-const MEDIA_CHANGED: u32 = WM_APP + 28;
 const VOLUME_CAPTURE_LOST: u32 = WM_APP + 31;
 const AUDIO_CHANGED: u32 = WM_APP + 32;
 const AUDIO_TICK: u32 = WM_APP + 33;
@@ -105,7 +103,6 @@ const TRAY_ICONS_CHANGED: u32 = WM_APP + 35;
 pub(crate) const HIDDEN_ICONS_KEY: &str = "hidden_icons";
 const TRAY_DRAG_TIMER: usize = 8;
 const VOLUME_TIMER: usize = 4;
-const PROGRESS_TIMER: usize = 5;
 /// The system monitor's samples (issue #64): every 2 s while it shows, and
 /// a first one soon after it appears.
 const MONITOR_TIMER: usize = 6;
@@ -132,27 +129,22 @@ const HIDE_MS: u32 = 130;
 // Recovery only; normal completion comes from the compositor, not this timer.
 const HIDE_FALLBACK_MS: u32 = HIDE_MS + 250;
 const HIDE_ANIMATION_DONE: u32 = WM_APP + 29;
-#[cfg_attr(not(test), allow(dead_code))]
-const ISLAND_SINGLE_WIDTH: f32 = 145.0;
 const ISLAND_EXPANDED_WIDTH: f32 = 440.0;
 const ISLAND_ROW_HEIGHT: f32 = 118.0;
-const BUBBLE_VERTICAL_INSET: f32 = 2.5;
-const BUBBLE_MUSIC_WIDTH: f32 = 164.0;
-const BUBBLE_PROVIDER_WIDTH: f32 = 68.0;
-const BUBBLE_USAGE_PADDING: f32 = 16.0;
 /// The AI tools strip and the shelf share these, so their icons match.
 const STRIP_ICON: f32 = 16.0;
 const STRIP_ICON_MIN: f32 = 12.0;
 const STRIP_ITEM_GAP: f32 = 14.0;
 const STRIP_DIVIDER_HEIGHT: f32 = 11.0;
-/// Room between the shelf and its neighbours (the dock, the music island).
+/// Room between the shelf and its neighbours (the dock, the AI usage island).
 const SHELF_EDGE_GAP: f32 = 12.0;
 /// Shelf icons are read once at this side and scaled to the bar's.
 const SHELF_ICON_LOAD: u32 = 48;
 /// How a shelf item's right-click menu names it: this, then its path.
 pub const SHELF_KEY_PREFIX: &str = "shelf:";
 const PANEL_GAP: f32 = 5.0;
-const PANEL_RADIUS: f32 = 18.0;
+/// The corner of Windows 11 menus, which the panels are drawn like.
+const PANEL_RADIUS: f32 = 8.0;
 const PANEL_SHADOW_MARGIN: f32 = 20.0;
 const WM_POWERBROADCAST: u32 = 0x0218;
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -186,6 +178,13 @@ static DOCK_LEFT: AtomicI32 = AtomicI32::new(0);
 static DOCK_RIGHT: AtomicI32 = AtomicI32::new(0);
 /// The hook exists only while the island is expanded.
 static ISLAND_HOOK_WINDOW: AtomicIsize = AtomicIsize::new(0);
+/// The bar is laid out in one space that has an open panel above the bar
+/// (`MenuBar::visual_height` tall). Each window shows part of it: the bar's
+/// window starts this far down, and the panel's window at `PANEL_WINDOW_X`,
+/// `PANEL_WINDOW_Y`. Their mouse messages are mapped back into that space.
+static BAR_WINDOW_Y: AtomicI32 = AtomicI32::new(0);
+static PANEL_WINDOW_X: AtomicI32 = AtomicI32::new(0);
+static PANEL_WINDOW_Y: AtomicI32 = AtomicI32::new(0);
 /// Segoe Fluent Icons code points.
 pub(crate) mod glyph {
     pub const ETHERNET: char = '\u{E839}';
@@ -536,7 +535,6 @@ struct Look {
     active_providers: ActiveProviders,
     panel: Option<Island>,
     usage_refreshing: bool,
-    track: Option<Track>,
     tray_items: Vec<TrayIcon>,
     /// `Config::menu_bar_hidden_items`.
     hidden: Vec<String>,
@@ -565,7 +563,6 @@ fn accessory_readings(snapshot: &AccessorySnapshot) -> [Option<AccessoryReading>
 impl Look {
     pub(super) fn panel_content_height(&self) -> f32 {
         match self.panel {
-            Some(Island::Music) => 180.0,
             Some(Island::Volume) => 184.0,
             Some(Island::Usage) => {
                 74.0 + Provider::ALL
@@ -594,7 +591,6 @@ impl Look {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Island {
-    Music,
     Usage,
     Volume,
 }
@@ -621,7 +617,6 @@ struct VolumeTrack {
 #[derive(Clone, Copy)]
 enum IslandAction {
     Toggle(Island),
-    Media(MediaControl),
     Volume(VolumeTrack),
     Mute,
     Refresh,
@@ -658,8 +653,7 @@ struct ExitAnimation {
     completed: i64,
 }
 
-/// Only these retained visuals move during a volume gesture. Album artwork,
-/// track labels and the rest of the menu bar keep their existing visual tree.
+/// Only these retained visuals move during a volume gesture. The rest of the menu bar keep their existing visual tree.
 struct VolumeControls {
     fill: CompositionRoundedRectangleGeometry,
     value: SpriteVisual,
@@ -668,69 +662,6 @@ struct VolumeControls {
     height: f32,
     position_percent: Option<u8>,
     label_percent: u8,
-}
-
-/// Only the progress fill and time labels change while the popup is open.
-struct ProgressControls {
-    fill: CompositionRoundedRectangleGeometry,
-    elapsed: SpriteVisual,
-    total: SpriteVisual,
-    geometry: IslandGeometry,
-    width: f32,
-    elapsed_seconds: Option<u64>,
-    total_seconds: Option<u64>,
-}
-
-impl ProgressControls {
-    pub(super) fn paint(
-        &mut self,
-        gfx: &Gfx,
-        timeline: media::Timeline,
-        now: Instant,
-    ) -> Result<()> {
-        let position = timeline.position_at(now);
-        let px = |v| self.geometry.px(v);
-        let filled = self.width * (position.as_secs_f64() / timeline.duration.as_secs_f64()) as f32;
-        self.fill.SetSize(Vector2::new(filled, px(4.0)))?;
-        self.fill
-            .SetCornerRadius(Vector2::new(px(2.0).min(filled / 2.0), px(2.0)))?;
-        for (visual, cached, seconds, right) in [
-            (
-                &self.elapsed,
-                &mut self.elapsed_seconds,
-                position.as_secs(),
-                false,
-            ),
-            (
-                &self.total,
-                &mut self.total_seconds,
-                timeline.duration.as_secs(),
-                true,
-            ),
-        ] {
-            if *cached == Some(seconds) {
-                continue;
-            }
-            let label = gfx.text_brush_sized(
-                &media_time(seconds),
-                self.geometry.scale,
-                10.0,
-                false,
-                self.geometry.ink(),
-            )?;
-            visual.SetBrush(&label.brush.cast::<CompositionBrush>()?)?;
-            visual.SetSize(Vector2::new(label.width, label.height))?;
-            if right {
-                visual.SetOffset(Vector3::new(
-                    px(26.0) + self.width - label.width,
-                    px(148.0),
-                    0.0,
-                ))?;
-            }
-            *cached = Some(seconds);
-        }
-        Ok(())
-    }
 }
 
 impl VolumeControls {
@@ -793,8 +724,16 @@ pub struct MenuBar {
     monitor_widths: (f32, [f32; 2]),
     hwnd: HWND,
     _target: DesktopWindowTarget,
+    /// The bar window's root: moves the layout so the bar row sits at its top.
+    frame: ContainerVisual,
     /// Stable parent: content refreshes must not restart reveal animations.
     surface: ContainerVisual,
+    /// The open panel's own window, its composition root, and where it goes
+    /// on screen (`None` while no panel is open).
+    panel_hwnd: HWND,
+    _panel_target: DesktopWindowTarget,
+    panel_root: ContainerVisual,
+    panel_window: Option<RECT>,
     appbar: Option<AppBar>,
     look: Option<Look>,
     dirty: bool,
@@ -843,19 +782,10 @@ pub struct MenuBar {
     online: Option<bool>,
     offline_since: Option<Instant>,
     offline_told: bool,
-    media: Option<media::Watch>,
-    /// "Show what is playing": off, nothing listens to media sessions.
-    media_enabled: bool,
-    cover: Option<(
-        Option<Arc<navalia_shell::icons::IconImage>>,
-        CompositionSurfaceBrush,
-    )>,
     volume_drag: Option<VolumeTrack>,
     pending_volume: Option<u8>,
     volume_target: Option<u8>,
     volume_controls: Option<VolumeControls>,
-    progress_controls: Option<ProgressControls>,
-    progress_timer: bool,
     clock_timer: bool,
     usage_scroll: f32,
     usage_viewport: Option<UsageViewport>,
@@ -863,7 +793,6 @@ pub struct MenuBar {
     panel: Option<Island>,
     visual_height: i32,
     triggers_span: Span,
-    music_trigger_span: Span,
     usage_trigger_span: Span,
     sound_trigger_span: Span,
     panel_span: Span,
@@ -979,48 +908,15 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             }
             return unsafe { DefWindowProcW(hwnd, msg, w, l) };
         }
-        WM_LBUTTONDOWN => {
-            launcher::note_menu_bar_press();
-            app::menu_bar_pressed((l.0 & 0xFFFF) as i16 as f32, (l.0 >> 16) as i16 as f32);
-        }
-        WM_LBUTTONUP => {
-            let x = (l.0 & 0xFFFF) as i16;
-            let y = (l.0 >> 16) as i16;
-            if !app::menu_bar_tray_release((f32::from(x), f32::from(y)), false)
-                && !app::menu_bar_volume_release(Some(f32::from(y)))
-            {
-                app::menu_bar_clicked(f32::from(x), f32::from(y));
-            }
-        }
-        WM_RBUTTONUP => {
-            let x = (l.0 & 0xFFFF) as i16;
-            let y = (l.0 >> 16) as i16;
-            let shift = w.0 & windows::Win32::System::SystemServices::MK_SHIFT.0 as usize != 0;
-            if !app::menu_bar_right_clicked(f32::from(x), f32::from(y), shift) {
-                return unsafe { DefWindowProcW(hwnd, msg, w, l) };
-            }
-        }
-        WM_MOUSEMOVE => {
-            let x = (l.0 & 0xFFFF) as i16;
-            let y = (l.0 >> 16) as i16;
-            app::menu_bar_pointer_moved(f32::from(x), f32::from(y));
-        }
-        WM_MOUSELEAVE => app::menu_bar_check_pointer(),
-        WM_MOUSEWHEEL => {
-            let delta = (w.0 >> 16) as u16 as i16;
-            let point = POINT {
-                x: (l.0 & 0xFFFF) as i16 as i32,
-                y: (l.0 >> 16) as i16 as i32,
-            };
-            if app::menu_bar_scrolled(point, delta) {
-                return LRESULT(0);
-            }
-            return unsafe { DefWindowProcW(hwnd, msg, w, l) };
+        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP | WM_MOUSEMOVE | WM_MOUSELEAVE
+        | WM_MOUSEWHEEL => {
+            let offset = (0, BAR_WINDOW_Y.load(Ordering::Relaxed));
+            // SAFETY: Forwarded from this window's own procedure.
+            return unsafe { pointer_message(hwnd, msg, w, l, offset) };
         }
         WM_TIMER if w.0 == POINTER_TIMER => app::menu_bar_check_pointer(),
         WM_TIMER if w.0 == TRAY_DRAG_TIMER => app::menu_bar_tray_tick(),
         WM_TIMER if w.0 == VOLUME_TIMER => app::menu_bar_volume_flush(),
-        WM_TIMER if w.0 == PROGRESS_TIMER => app::menu_bar_progress_tick(),
         WM_TIMER if w.0 == MONITOR_TIMER => app::menu_bar_monitor_tick(),
         WM_CAPTURECHANGED => {
             // Avoid reentering the app borrow inside Set/ReleaseCapture.
@@ -1039,7 +935,6 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
         DISMISS_ISLAND => app::menu_bar_dismiss_island(),
         REGISTRY_CHANGED => app::menu_bar_registry_changed(),
         ACCESSORIES_CHANGED => app::menu_bar_accessories_changed(),
-        MEDIA_CHANGED => app::menu_bar_media_changed(),
         BLUETOOTH_CHANGED => app::menu_bar_bluetooth_changed(),
         TRAY_ICONS_CHANGED => app::menu_bar_tray_changed(),
         AUDIO_CHANGED => {
@@ -1124,6 +1019,101 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
     LRESULT(0)
 }
 
+/// Mouse input for the bar and its panel window, with client coordinates
+/// moved by `offset` into the bar's layout space (see `BAR_WINDOW_Y`).
+///
+/// # Safety
+/// Call only from the window procedure of `hwnd`, with its message.
+unsafe fn pointer_message(
+    hwnd: HWND,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+    offset: (i32, i32),
+) -> LRESULT {
+    let x = f32::from((l.0 & 0xFFFF) as i16) + offset.0 as f32;
+    let y = f32::from((l.0 >> 16) as i16) + offset.1 as f32;
+    match msg {
+        WM_LBUTTONDOWN => {
+            launcher::note_menu_bar_press();
+            app::menu_bar_pressed(x, y);
+        }
+        WM_LBUTTONUP => {
+            if !app::menu_bar_tray_release((x, y), false) && !app::menu_bar_volume_release(Some(y))
+            {
+                app::menu_bar_clicked(x, y);
+            }
+        }
+        WM_RBUTTONUP => {
+            let shift = w.0 & windows::Win32::System::SystemServices::MK_SHIFT.0 as usize != 0;
+            if !app::menu_bar_right_clicked(x, y, shift) {
+                // SAFETY: Standard forwarding of an unhandled message.
+                return unsafe { DefWindowProcW(hwnd, msg, w, l) };
+            }
+        }
+        WM_MOUSEMOVE => app::menu_bar_pointer_moved(x, y),
+        WM_MOUSELEAVE => app::menu_bar_check_pointer(),
+        WM_MOUSEWHEEL => {
+            let delta = (w.0 >> 16) as u16 as i16;
+            // Wheel messages carry screen coordinates.
+            let point = POINT {
+                x: (l.0 & 0xFFFF) as i16 as i32,
+                y: (l.0 >> 16) as i16 as i32,
+            };
+            if !app::menu_bar_scrolled(point, delta) {
+                // SAFETY: Standard forwarding of an unhandled message.
+                return unsafe { DefWindowProcW(hwnd, msg, w, l) };
+            }
+        }
+        // SAFETY: Standard forwarding of unhandled messages.
+        _ => return unsafe { DefWindowProcW(hwnd, msg, w, l) },
+    }
+    LRESULT(0)
+}
+
+/// The window an open panel (AI usage, volume) is shown in: just
+/// the panel and its shadow, never the width of the screen.
+unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match msg {
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP | WM_MOUSEMOVE | WM_MOUSELEAVE
+        | WM_MOUSEWHEEL => {
+            let offset = (
+                PANEL_WINDOW_X.load(Ordering::Relaxed),
+                PANEL_WINDOW_Y.load(Ordering::Relaxed),
+            );
+            // SAFETY: Forwarded from this window's own procedure.
+            unsafe { pointer_message(hwnd, msg, w, l, offset) }
+        }
+        WM_SETCURSOR => {
+            // SAFETY: The standard arrow over the panel.
+            if let Ok(cursor) = unsafe { LoadCursorW(None, IDC_ARROW) } {
+                unsafe { SetCursor(Some(cursor)) };
+                return LRESULT(1);
+            }
+            // SAFETY: Standard forwarding of an unhandled message.
+            unsafe { DefWindowProcW(hwnd, msg, w, l) }
+        }
+        WM_NCHITTEST => {
+            // Only the panel takes the pointer; its shadow passes it on to
+            // the bar beneath, on this thread too.
+            let x = (l.0 & 0xFFFF) as i16 as i32;
+            let y = (l.0 >> 16) as i16 as i32;
+            if y < PANEL_TOP.load(Ordering::Relaxed)
+                || y >= PANEL_BOTTOM.load(Ordering::Relaxed)
+                || x < PANEL_LEFT.load(Ordering::Relaxed)
+                || x >= PANEL_RIGHT.load(Ordering::Relaxed)
+            {
+                return LRESULT(-1);
+            }
+            // SAFETY: Standard hit testing inside the panel.
+            unsafe { DefWindowProcW(hwnd, msg, w, l) }
+        }
+        // SAFETY: Standard forwarding of unhandled messages.
+        _ => unsafe { DefWindowProcW(hwnd, msg, w, l) },
+    }
+}
+
 unsafe extern "system" fn outside_click_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if code >= 0
         && matches!(
@@ -1175,7 +1165,6 @@ impl MenuBar {
     pub fn create(
         gfx: &Gfx,
         usage_enabled: bool,
-        media_enabled: bool,
         auto_hide: bool,
         widgets: MenuBarWidgets,
     ) -> Result<Self> {
@@ -1225,8 +1214,54 @@ impl MenuBar {
         // Our compositor owns the transition; do not combine it with DWM's
         // native show/hide effect, which can present a cached opaque frame.
         system::set_window_transitions(hwnd.0 as isize, false);
+        let frame = gfx.compositor.CreateContainerVisual()?;
         let surface = gfx.compositor.CreateContainerVisual()?;
-        target.SetRoot(&surface)?;
+        frame.Children()?.InsertAtTop(&surface)?;
+        target.SetRoot(&frame)?;
+        let panel_class = w!("NavaliaMenuBarPanel");
+        // SAFETY: As for the bar's window above; destroyed in `Drop`.
+        let panel_hwnd = unsafe {
+            let instance = GetModuleHandleW(None)?;
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(panel_proc),
+                hInstance: instance.into(),
+                hCursor: LoadCursorW(None, IDC_ARROW)?,
+                lpszClassName: panel_class,
+                ..Default::default()
+            });
+            let panel_hwnd = CreateWindowExW(
+                WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                panel_class,
+                w!("Navalia"),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(instance.into()),
+                None,
+            )?;
+            // The panel is glass: what is behind it shows through.
+            let enable = BOOL::from(true);
+            let _ = DwmSetWindowAttribute(
+                panel_hwnd,
+                DWMWA_USE_HOSTBACKDROPBRUSH,
+                (&raw const enable).cast(),
+                size_of::<BOOL>() as u32,
+            );
+            panel_hwnd
+        };
+        // SAFETY: `panel_hwnd` is the live window created above.
+        let panel_target = unsafe {
+            gfx.compositor
+                .cast::<ICompositorDesktopInterop>()?
+                .CreateDesktopWindowTarget(panel_hwnd, true)?
+        };
+        system::set_window_transitions(panel_hwnd.0 as isize, false);
+        let panel_root = gfx.compositor.CreateContainerVisual()?;
+        panel_target.SetRoot(&panel_root)?;
         let mut bar = Self {
             accessories: None,
             accessories_enabled: false,
@@ -1236,7 +1271,12 @@ impl MenuBar {
             monitor_widths: (0.0, [0.0; 2]),
             hwnd,
             _target: target,
+            frame,
             surface,
+            panel_hwnd,
+            _panel_target: panel_target,
+            panel_root,
+            panel_window: None,
             appbar: None,
             look: None,
             dirty: false,
@@ -1273,17 +1313,10 @@ impl MenuBar {
             online: None,
             offline_since: None,
             offline_told: false,
-            media: media_enabled
-                .then(|| media::Watch::start(hwnd, MEDIA_CHANGED))
-                .flatten(),
-            media_enabled,
-            cover: None,
             volume_drag: None,
             pending_volume: None,
             volume_target: None,
             volume_controls: None,
-            progress_controls: None,
-            progress_timer: false,
             clock_timer: false,
             usage_scroll: 0.0,
             usage_viewport: None,
@@ -1291,7 +1324,6 @@ impl MenuBar {
             panel: None,
             visual_height: 0,
             triggers_span: Span::default(),
-            music_trigger_span: Span::default(),
             usage_trigger_span: Span::default(),
             sound_trigger_span: Span::default(),
             panel_span: Span::default(),
@@ -1445,19 +1477,6 @@ impl MenuBar {
         } else {
             configured
         }
-    }
-
-    /// Shows or hides what is playing. Off, the media watch stops too, so
-    /// nothing follows playback changes.
-    pub fn set_media_enabled(&mut self, gfx: &Gfx, enabled: bool) -> Result<()> {
-        if self.media_enabled == enabled {
-            return Ok(());
-        }
-        self.media_enabled = enabled;
-        self.media = enabled
-            .then(|| media::Watch::start(self.hwnd, MEDIA_CHANGED))
-            .flatten();
-        self.refresh(gfx)
     }
 
     pub fn set_accessories_enabled(&mut self, gfx: &Gfx, enabled: bool) -> Result<()> {
@@ -1624,7 +1643,6 @@ impl Drop for MenuBar {
         self.bluetooth = None;
         self.accessories = None;
         self.exit_animation = None;
-        self.media = None;
         ISLAND_HOOK_WINDOW.store(0, Ordering::Relaxed);
         edge_watch::set_menu_bar(None);
         if let Some(hook) = self.outside_click_hook.take() {
@@ -1635,8 +1653,9 @@ impl Drop for MenuBar {
         }
         // Give the reserved strip back before the window goes away.
         self.appbar = None;
-        // SAFETY: Our own window, destroyed once.
+        // SAFETY: Our own windows, destroyed once.
         unsafe {
+            let _ = DestroyWindow(self.panel_hwnd);
             let _ = DestroyWindow(self.hwnd);
         }
     }

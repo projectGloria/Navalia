@@ -59,8 +59,6 @@
     "menuBarHidingMode":  "Visibilité de la barre",
     "menuBarHidingVisibleHint":  "Toujours affichée. Les fenêtres agrandies restent en dessous.",
     "menuBarHidingIntelligentHint":  "Affichée tant que rien ne la couvre : elle se masque quand la fenêtre active passe dessous. Laissez le pointeur sur le bord supérieur pour l\u0027afficher.",
-    "menuBarMusic":  "Afficher la lecture en cours",
-    "menuBarMusicHint":  "Musique et vidéo, avec commandes. Sans musique ni IA, l\u0027îlot disparaît.",
     "aiUsage":  "Utilisation de l\u0027IA",
     "islandStyle":  "Style de l\u0027indicateur",
     "islandStyleHint":  "Choisissez entre l\u0027encoche centrée ou une bulle compacte à côté des indicateurs d\u0027état.",

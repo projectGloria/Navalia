@@ -24,7 +24,6 @@ mod gfx;
 mod group_view;
 mod guard;
 mod mascot;
-mod media;
 mod menu;
 mod menubar;
 mod moments;

@@ -79,7 +79,7 @@ mod island_tests {
             })?
         };
         let gfx = Gfx::new()?;
-        let mut bar = MenuBar::create(&gfx, false, false, true, MenuBarWidgets::default())?;
+        let mut bar = MenuBar::create(&gfx, false, true, MenuBarWidgets::default())?;
         bar.set_visible(false)?;
         let mut look = bar.look.clone().context("initial look")?;
         look.screen = RECT {
@@ -131,7 +131,7 @@ mod island_tests {
         assert_eq!(count(Action::Power), 0);
 
         // The native registry handler reads the real Windows values without
-        // replacing the media/provider snapshot or resetting the clock timer.
+        // replacing the provider snapshot or resetting the clock timer.
         bar.registry_changed(&gfx)?;
         let current = bar.look.as_ref().context("updated look")?;
         assert!(current.status.buttons == status::taskbar_buttons());
@@ -158,7 +158,7 @@ mod island_tests {
             })?
         };
         let gfx = Gfx::new()?;
-        let mut bar = MenuBar::create(&gfx, false, false, true, MenuBarWidgets::default())?;
+        let mut bar = MenuBar::create(&gfx, false, true, MenuBarWidgets::default())?;
         bar.set_visible(false)?;
         let mut look = bar.look.clone().context("initial look")?;
         look.screen = RECT {
@@ -211,7 +211,7 @@ mod island_tests {
             })?
         };
         let gfx = Gfx::new()?;
-        let mut bar = MenuBar::create(&gfx, false, false, false, MenuBarWidgets::default())?;
+        let mut bar = MenuBar::create(&gfx, false, false, MenuBarWidgets::default())?;
         bar.set_visible(false)?;
         bar.cue = None;
         bar.online = None;
@@ -262,7 +262,7 @@ mod island_tests {
             })?
         };
         let gfx = Gfx::new()?;
-        let mut bar = MenuBar::create(&gfx, false, false, false, MenuBarWidgets::default())?;
+        let mut bar = MenuBar::create(&gfx, false, false, MenuBarWidgets::default())?;
         bar.set_visible(false)?;
         bar.set_visible(true)?;
         assert!(bar.reserved_strip().is_some());
@@ -310,7 +310,7 @@ mod island_tests {
             system_monitor: true,
             ..MenuBarWidgets::default()
         };
-        let mut bar = MenuBar::create(&gfx, false, false, false, widgets)?;
+        let mut bar = MenuBar::create(&gfx, false, false, widgets)?;
         bar.set_visible(false)?;
         // Hidden, nothing is sampled.
         assert!(bar.monitor.is_none());
@@ -375,7 +375,7 @@ mod island_tests {
             })?
         };
         let gfx = Gfx::new()?;
-        let mut bar = MenuBar::create(&gfx, false, false, true, MenuBarWidgets::default())?;
+        let mut bar = MenuBar::create(&gfx, false, true, MenuBarWidgets::default())?;
         bar.set_visible(false)?;
         bar.bluetooth = None;
         let mut look = bar.look.clone().context("initial look")?;
@@ -427,7 +427,7 @@ mod island_tests {
             })?
         };
         let gfx = Gfx::new()?;
-        let mut bar = MenuBar::create(&gfx, false, false, true, MenuBarWidgets::default())?;
+        let mut bar = MenuBar::create(&gfx, false, true, MenuBarWidgets::default())?;
         bar.set_visible(false)?;
         bar.audio = None;
         let mut look = bar.look.clone().context("initial look")?;
@@ -437,7 +437,6 @@ mod island_tests {
             right: 0,
             bottom: 0,
         };
-        look.track = None;
         look.panel = Some(Island::Usage);
         look.usage_enabled = true;
         look.active_providers.0.fill(true);
@@ -529,8 +528,7 @@ mod island_tests {
         assert_eq!(bar.usage_scroll, 0.0); // A refresh that removes rows clamps the offset.
         assert!(bar.usage_viewport.is_none());
 
-        look.panel = Some(Island::Music);
-        look.track = Some(Track::test_fixture());
+        look.panel = Some(Island::Volume);
         bar.panel = look.panel;
         bar.status.volume = Some(Volume {
             level: 2,
@@ -623,53 +621,6 @@ mod island_tests {
     }
 
     #[test]
-    fn volume_capsule_stays_beside_the_player_and_inside_each_screen_edge() {
-        for scale in [1.0, 1.25, 1.5, 2.0] {
-            for (left, right, width) in [
-                (12.0, 372.0, 800.0),
-                (428.0, 788.0, 800.0),
-                (220.0, 580.0, 800.0),
-                (12.0, 380.0, 392.0),
-            ] {
-                let (music, capsule) = volume_popover_layout(
-                    Span {
-                        left: left * scale,
-                        right: right * scale,
-                    },
-                    width * scale,
-                    scale,
-                );
-                assert!(music.left >= 0.0 && capsule.left >= 0.0);
-                assert!(music.right <= width * scale && capsule.right <= width * scale);
-                assert!(
-                    music.right < capsule.left || capsule.right < music.left,
-                    "never cover playback controls"
-                );
-                assert!(music.width() > capsule.width());
-            }
-        }
-        let panel = Span {
-            left: 428.0,
-            right: 788.0,
-        };
-        let (music, capsule) = volume_popover_layout(panel, 800.0, 1.0);
-        assert!(music == panel && capsule.right < music.left);
-    }
-
-    #[test]
-    fn playback_timestamps_include_hours_without_affecting_short_tracks() {
-        for (seconds, expected) in [
-            (0, "0:00"),
-            (65, "1:05"),
-            (3599, "59:59"),
-            (3600, "1:00:00"),
-            (3661, "1:01:01"),
-        ] {
-            assert_eq!(media_time(seconds), expected);
-        }
-    }
-
-    #[test]
     fn percentage_changes_keep_the_same_indicator_but_mute_and_device_changes_do_not() {
         let volume = Volume {
             level: 2,
@@ -700,7 +651,7 @@ mod island_tests {
 
     #[test]
     #[ignore = "Native compositor coverage; hidden test window, no audio writes"]
-    fn native_music_artwork_and_volume_fit_both_styles_and_release_drag_state() -> Result<()> {
+    fn native_volume_panel_fits_both_styles_and_releases_drag_state() -> Result<()> {
         use anyhow::Context;
         use windows::Win32::System::WinRT::{
             CreateDispatcherQueueController, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT,
@@ -714,7 +665,7 @@ mod island_tests {
             })?
         };
         let gfx = Gfx::new()?;
-        let mut bar = MenuBar::create(&gfx, false, false, true, MenuBarWidgets::default())?;
+        let mut bar = MenuBar::create(&gfx, false, true, MenuBarWidgets::default())?;
         bar.set_visible(false)?;
         bar.audio = None; // This fixture can never change the user's audio.
         bar.status.volume = Some(Volume {
@@ -724,8 +675,7 @@ mod island_tests {
         });
         let mut look = bar.look.clone().context("initial look")?;
         look.status = bar.status;
-        look.panel = Some(Island::Music);
-        look.track = Some(Track::test_fixture());
+        look.panel = Some(Island::Volume);
         for style in [IslandStyle::Notch, IslandStyle::Bubble] {
             look.widgets.island_style = style;
             for scale in [1.0, 1.25, 1.5, 2.0] {
@@ -734,27 +684,6 @@ mod island_tests {
                     look.light = light;
                     look.glass = glass;
                     bar.build(&gfx, &look)?;
-                    assert!(bar.cover.is_some());
-                    assert!(bar.progress_controls.is_some());
-                    let capsule = bar
-                        .volume_controls
-                        .as_ref()
-                        .context("volume capsule should be visible with the player")?
-                        .geometry;
-                    let progress = bar.progress_controls.as_ref().context("progress")?;
-                    assert_eq!(
-                        progress.width,
-                        progress.geometry.width - progress.geometry.px(52.0),
-                        "the progress track keeps only a balanced right inset"
-                    );
-                    assert!(
-                        progress.geometry.left + progress.geometry.width <= capsule.left
-                            || progress.geometry.left >= capsule.left + capsule.width,
-                        "the volume capsule stays beside the player"
-                    );
-                    let brush = bar.cover.as_ref().context("missing cover")?.1.clone();
-                    bar.build(&gfx, &look)?;
-                    assert_eq!(bar.cover.as_ref().context("cached cover")?.1, brush);
                     let volume = bar
                         .island_hits
                         .iter()
@@ -793,22 +722,9 @@ mod island_tests {
                 }
             }
         }
-        // Commit the synthetic player to input/cache state after the layout
+        // Commit the synthetic panel to input/cache state after the layout
         // matrix. build() alone does not update the open panel or cached Look.
         bar.apply_look(&gfx, look.clone())?;
-        let image = Arc::new(navalia_shell::icons::IconImage {
-            width: 8,
-            height: 8,
-            bgra: [20, 40, 80, 255].repeat(64),
-        });
-        look.track.as_mut().context("track")?.artwork = Some(image.clone());
-        bar.build(&gfx, &look)?;
-        assert!(
-            bar.cover
-                .as_ref()
-                .and_then(|(source, _)| source.as_ref())
-                .is_some_and(|source| Arc::ptr_eq(source, &image))
-        );
         // Compare the old full redraw path with retained updates without ever
         // writing the real audio endpoint. Tree identity is the regression
         // assertion; timings are informational, not a flaky speed threshold.
@@ -825,25 +741,6 @@ mod island_tests {
         let full_redraw = started.elapsed();
         bar.look = Some(look.clone());
         let root = bar.surface.Children()?.First()?.Current()?;
-        let mut update = look.track.clone().context("track for progress update")?;
-        update.timeline = Track::test_fixture().timeline;
-        bar.media = Some(media::Watch::test_snapshot(update));
-        bar.media_changed(&gfx)?;
-        assert_eq!(
-            bar.surface.Children()?.First()?.Current()?,
-            root,
-            "position events retain the visual tree"
-        );
-        bar.visible = true; // The native window stays hidden throughout the fixture.
-        bar.revealed = true;
-        bar.sync_progress_watch();
-        assert!(bar.progress_timer);
-        bar.visible = false;
-        bar.sync_progress_watch();
-        assert!(
-            !bar.progress_timer,
-            "hidden popups must have no progress timer"
-        );
         let started = Instant::now();
         for step in 0..64 {
             bar.apply_volume_reading(
@@ -931,8 +828,11 @@ mod island_tests {
         assert!(!bar.release_volume(Some(200.0))?);
         bar.status.volume = None;
         look.status = bar.status;
-        // Wallpaper/DWM changes renew only the host sample. Cached content and
-        // the open music popup remain intact when the theme itself is unchanged.
+        // Without an output device the volume panel has nothing to show.
+        look.panel = None;
+        bar.panel = None;
+        // Wallpaper/DWM changes renew only the host sample. Cached content
+        // remains intact when the theme itself is unchanged.
         bar.look = Some(look.clone());
         let previous_material = bar.surface.Children()?.First()?.Current()?;
         bar.refresh_backdrops(&gfx)?;
@@ -948,9 +848,6 @@ mod island_tests {
                 .iter()
                 .any(|hit| matches!(hit.action, IslandAction::Volume(_) | IslandAction::Mute))
         );
-        look.track.as_mut().context("track")?.timeline = None;
-        bar.apply_look(&gfx, look)?;
-        assert!(bar.progress_controls.is_none() && !bar.progress_timer);
         Ok(())
     }
 
@@ -971,10 +868,9 @@ mod island_tests {
             })?
         };
         let gfx = Gfx::new()?;
-        let mut bar = MenuBar::create(&gfx, false, false, true, MenuBarWidgets::default())?;
+        let mut bar = MenuBar::create(&gfx, false, true, MenuBarWidgets::default())?;
         bar.set_visible(false)?;
         let mut look = bar.look.clone().context("initial look")?;
-        look.track = None;
         look.active_providers = ActiveProviders::default();
         look.active_providers.0[Provider::OpenCode as usize] = true;
         // Yesterday's saved quota is not evidence that Codex is running now.
@@ -1064,7 +960,7 @@ mod island_tests {
             })?
         };
         let gfx = Gfx::new()?;
-        let mut bar = MenuBar::create(&gfx, false, true, true, MenuBarWidgets::default())?;
+        let mut bar = MenuBar::create(&gfx, false, true, MenuBarWidgets::default())?;
         bar.set_visible(false)?;
         assert!(!bar.accessories_enabled && bar.accessories.is_none());
         bar.restart_accessories(&gfx)?;
@@ -1138,11 +1034,10 @@ mod island_tests {
             })?
         };
         let gfx = Gfx::new()?;
-        let mut bar = MenuBar::create(&gfx, false, true, true, MenuBarWidgets::default())?;
+        let mut bar = MenuBar::create(&gfx, false, true, MenuBarWidgets::default())?;
         bar.set_visible(false)?;
         bar.accessories = None;
         let mut look = bar.look.clone().context("missing initial menu bar")?;
-        look.track = None;
         for (scale, material) in [1.0, 1.25, 1.5, 2.0].into_iter().zip(Material::ALL) {
             for light in [true, false] {
                 for glass in [true, false] {
@@ -1203,7 +1098,7 @@ mod island_tests {
         };
         let gfx = Gfx::new()?;
         strings::set_language(Language::Es);
-        let mut bar = MenuBar::create(&gfx, false, true, true, MenuBarWidgets::default())?;
+        let mut bar = MenuBar::create(&gfx, false, true, MenuBarWidgets::default())?;
         assert!(
             bar.look
                 .as_ref()
@@ -1236,7 +1131,6 @@ mod island_tests {
             // including mixed Arabic + Latin text and Hindi/Bengali conjuncts.
             for text in [
                 strings::text().usage_title,
-                strings::text().media_title,
                 strings::text().usage_claude_sign_in,
             ] {
                 let label = gfx.text_brush_fitted(text, 1.0, 13.0, false, Ink::Dark, 160.0)?;
@@ -1266,7 +1160,7 @@ mod island_tests {
             })?
         };
         let gfx = Gfx::new()?;
-        let mut bar = MenuBar::create(&gfx, false, true, true, MenuBarWidgets::default())?;
+        let mut bar = MenuBar::create(&gfx, false, true, MenuBarWidgets::default())?;
         assert!(
             !unsafe { IsWindowVisible(bar.hwnd) }.as_bool(),
             "auto-hide must apply before the first frame"
@@ -1368,7 +1262,7 @@ mod island_tests {
             })?
         };
         let gfx = Gfx::new()?;
-        let mut bar = MenuBar::create(&gfx, false, true, true, MenuBarWidgets::default())?;
+        let mut bar = MenuBar::create(&gfx, false, true, MenuBarWidgets::default())?;
         bar.set_auto_hide(true)?;
         let inside = POINT {
             x: bar.bounds.left + 100,
@@ -1422,99 +1316,42 @@ mod island_tests {
     }
 
     #[test]
-    fn clicking_usage_replaces_music_and_clicking_again_closes_it() {
-        let open = toggle_panel(Some(Island::Music), Island::Usage);
+    fn clicking_usage_replaces_volume_and_clicking_again_closes_it() {
+        let open = toggle_panel(Some(Island::Volume), Island::Usage);
         assert_eq!(open, Some(Island::Usage));
         assert_eq!(toggle_panel(open, Island::Usage), None);
     }
 
     #[test]
-    fn usage_panel_covers_the_last_provider_even_when_the_trigger_is_wide() {
-        let screen = 1920.0;
-        let triggers = trigger_layout(
-            Span {
-                left: 210.0,
-                right: 1540.0,
-            },
-            screen / 2.0,
-            1.25,
-            true,
-            5,
-        );
-        let Some(usage) = triggers[1].1 else {
-            panic!("Usage trigger should fit");
+    fn usage_panel_centres_on_its_icons_and_stays_off_the_edges() {
+        let icons = Span {
+            left: 900.0,
+            right: 1060.0,
         };
-        let panel = panel_span(usage, screen, 550.0);
-        assert!(panel.left <= usage.left && panel.right >= usage.right);
-    }
+        let panel = centered_panel_span(icons, 1920.0, 440.0, 12.0);
+        assert_eq!(panel.left + panel.right, icons.left + icons.right);
+        assert_eq!(panel.width(), 440.0);
 
-    #[test]
-    fn narrow_bar_still_gives_each_trigger_its_own_clickable_span() {
-        let bounds = Span {
-            left: 200.0,
-            right: 390.0,
+        let near_left = Span {
+            left: 60.0,
+            right: 215.0,
         };
-        let [(_, Some(music)), (_, Some(usage))] = trigger_layout(bounds, 300.0, 1.5, true, 3)
-        else {
-            panic!("Both triggers should fit");
+        let panel = centered_panel_span(near_left, 1920.0, 440.0, 12.0);
+        assert_eq!(panel.left, 12.0);
+        let near_right = Span {
+            left: 1800.0,
+            right: 1900.0,
         };
-        assert!(
-            music.left >= bounds.left && music.right < usage.left && usage.right <= bounds.right
-        );
-    }
-
-    #[test]
-    fn bubble_layout_aligns_to_right_status_edge_and_stays_compact() {
-        let bounds = Span {
-            left: 210.0,
-            right: 1420.0,
-        };
-        let [(_, Some(short_music)), (_, Some(short_usage))] =
-            bubble_trigger_layout(bounds, 1.0, Some(92.0), 2)
-        else {
-            panic!("Both bubble segments should fit");
-        };
-        let [(_, Some(long_music)), (_, Some(long_usage))] =
-            bubble_trigger_layout(bounds, 1.0, Some(240.0), 2)
-        else {
-            panic!("Both bubble segments should fit");
-        };
-        assert_eq!(short_usage.right, bounds.right);
-        assert_eq!(long_usage.right, bounds.right);
-        assert!(short_music.width() < long_music.width());
-        assert_eq!(long_music.width(), BUBBLE_MUSIC_WIDTH);
-        assert!(short_music.left >= bounds.left && short_music.right < short_usage.left);
-
-        let short_bubble = Span {
-            left: short_music.left,
-            right: short_usage.right,
-        };
-        let long_bubble = Span {
-            left: long_music.left,
-            right: long_usage.right,
-        };
-        let short_panel = bubble_panel_span(short_bubble, 1920.0, 360.0);
-        let long_panel = bubble_panel_span(long_bubble, 1920.0, 360.0);
-        assert_eq!(short_panel.left, long_panel.left);
-        assert_eq!(short_panel.right, long_panel.right);
+        let panel = centered_panel_span(near_right, 1920.0, 440.0, 12.0);
+        assert_eq!(panel.right, 1908.0);
     }
 
     #[test]
     fn losing_a_session_closes_its_panel_without_opening_the_other() {
+        assert_eq!(available_panel(Some(Island::Usage), false, true), None);
+        assert_eq!(available_panel(Some(Island::Volume), true, false), None);
         assert_eq!(
-            available_panel(Some(Island::Music), false, true, true),
-            None
-        );
-        assert_eq!(
-            available_panel(Some(Island::Usage), true, false, true),
-            None
-        );
-        assert_eq!(
-            available_panel(Some(Island::Volume), true, true, false),
-            None
-        );
-        assert_eq!(
-            available_panel(Some(Island::Volume), false, false, true),
+            available_panel(Some(Island::Volume), false, true),
             Some(Island::Volume)
         );
     }
@@ -1524,7 +1361,7 @@ mod island_tests {
         assert_eq!(toggle_panel(None, Island::Volume), Some(Island::Volume));
         assert_eq!(toggle_panel(Some(Island::Volume), Island::Volume), None);
         assert_eq!(
-            toggle_panel(Some(Island::Music), Island::Volume),
+            toggle_panel(Some(Island::Usage), Island::Volume),
             Some(Island::Volume)
         );
     }

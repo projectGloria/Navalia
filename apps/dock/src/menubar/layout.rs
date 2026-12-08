@@ -1,7 +1,7 @@
 use super::*;
 use windows::Win32::UI::WindowsAndMessaging::{
     HWND_TOPMOST, IsWindow, IsWindowVisible, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos,
 };
 
 pub(super) fn volume_percent(span: VolumeTrack, y: f32) -> u8 {
@@ -10,38 +10,6 @@ pub(super) fn volume_percent(span: VolumeTrack, y: f32) -> u8 {
         return 0;
     }
     (((span.bottom - y) / height).clamp(0.0, 1.0) * 100.0).round() as u8
-}
-
-/// Prefer the player's right edge, then its left. On narrow displays reserve
-/// space for the capsule instead of covering the progress or playback buttons.
-pub(super) fn volume_popover_layout(panel: Span, width: f32, scale: f32) -> (Span, Span) {
-    let px = |value: f32| (value * scale).round();
-    let margin = px(12.0).min(width / 10.0);
-    let available = (width - margin * 2.0).max(0.0);
-    let capsule = px(44.0).min(available / 3.0);
-    let gap = px(8.0).min(available / 10.0);
-    let player_width = panel.width().min((available - capsule - gap).max(0.0));
-    let mut left = panel
-        .left
-        .clamp(margin, (width - margin - player_width).max(margin));
-    let volume_left = if left + player_width + gap + capsule <= width - margin {
-        left + player_width + gap
-    } else if left - gap - capsule >= margin {
-        left - gap - capsule
-    } else {
-        left = (width - margin - player_width - gap - capsule).max(margin);
-        left + player_width + gap
-    };
-    (
-        Span {
-            left,
-            right: left + player_width,
-        },
-        Span {
-            left: volume_left,
-            right: volume_left + capsule,
-        },
-    )
 }
 
 #[derive(Clone, Copy)]
@@ -103,106 +71,6 @@ impl IslandGeometry {
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
-pub(super) fn trigger_layout(
-    bounds: Span,
-    center: f32,
-    scale: f32,
-    music: bool,
-    providers: usize,
-) -> [(Island, Option<Span>); 2] {
-    let px = |v: f32| (v * scale).round();
-    let mut result = [(Island::Music, None), (Island::Usage, None)];
-    let gap = if music && providers > 0 { px(8.0) } else { 0.0 };
-    let music_width = if music { px(214.0) } else { 0.0 };
-    let usage_width = match providers {
-        0 => 0.0,
-        1 => px(ISLAND_SINGLE_WIDTH),
-        count => px(134.0 * count as f32),
-    };
-    let total = music_width + usage_width;
-    let available = (bounds.width() - gap).min(total);
-    if total == 0.0 || available < px(if gap > 0.0 { 85.0 } else { 42.0 }) {
-        return result;
-    }
-    let music_width = if gap > 0.0 {
-        (available * music_width / total)
-            .round()
-            .clamp(px(42.0), available - px(42.0))
-    } else if music {
-        available
-    } else {
-        0.0
-    };
-    let left = (center - (available + gap) / 2.0)
-        .clamp(
-            bounds.left,
-            (bounds.right - available - gap).max(bounds.left),
-        )
-        .round();
-    if music {
-        result[0].1 = Some(Span {
-            left,
-            right: left + music_width,
-        });
-    }
-    if providers > 0 {
-        result[1].1 = Some(Span {
-            left: left + music_width + gap,
-            right: left + available + gap,
-        });
-    }
-    result
-}
-
-pub(super) fn bubble_trigger_layout(
-    bounds: Span,
-    scale: f32,
-    music_width: Option<f32>,
-    providers: usize,
-) -> [(Island, Option<Span>); 2] {
-    let px = |v: f32| (v * scale).round();
-    let mut result = [(Island::Music, None), (Island::Usage, None)];
-    let music = music_width.is_some();
-    let gap = if music && providers > 0 { px(8.0) } else { 0.0 };
-    let music_width = music_width
-        .map(|width| width.clamp(px(36.0), px(BUBBLE_MUSIC_WIDTH)))
-        .unwrap_or(0.0);
-    let usage_width = if providers > 0 {
-        px(BUBBLE_USAGE_PADDING + BUBBLE_PROVIDER_WIDTH * providers as f32)
-    } else {
-        0.0
-    };
-    let total = music_width + usage_width;
-    let available = (bounds.width() - gap).min(total);
-    if total == 0.0 || available < px(if gap > 0.0 { 72.0 } else { 36.0 }) {
-        return result;
-    }
-    let music_width = if gap > 0.0 {
-        (available * music_width / total)
-            .round()
-            .clamp(px(36.0), available - px(36.0))
-    } else if music {
-        available
-    } else {
-        0.0
-    };
-    let left = (bounds.right - available - gap).max(bounds.left).round();
-    if music {
-        result[0].1 = Some(Span {
-            left,
-            right: left + music_width,
-        });
-    }
-    if providers > 0 {
-        result[1].1 = Some(Span {
-            left: left + music_width + gap,
-            right: left + available + gap,
-        });
-    }
-    result
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn panel_span(trigger: Span, screen_width: f32, desired: f32) -> Span {
     let width = desired.max(trigger.width()).min(screen_width);
     let left = ((trigger.left + trigger.right - width) / 2.0)
@@ -214,20 +82,20 @@ pub(super) fn panel_span(trigger: Span, screen_width: f32, desired: f32) -> Span
     }
 }
 
-pub(super) fn bubble_panel_span(anchor: Span, screen_width: f32, desired: f32) -> Span {
-    let width = desired.max(anchor.width()).min(screen_width);
-    let left = (anchor.right - width)
-        .clamp(0.0, screen_width - width)
+/// A panel centred under (or over) its trigger, kept `margin` away from the
+/// screen edges when it would otherwise run off them.
+pub(super) fn centered_panel_span(
+    trigger: Span,
+    screen_width: f32,
+    desired: f32,
+    margin: f32,
+) -> Span {
+    let centered = panel_span(trigger, screen_width, desired);
+    let width = centered.width();
+    let left = centered
+        .left
+        .clamp(margin, (screen_width - margin - width).max(margin))
         .round();
-    Span {
-        left,
-        right: left + width,
-    }
-}
-
-pub(super) fn left_bubble_panel_span(anchor: Span, screen_width: f32, desired: f32) -> Span {
-    let width = desired.max(anchor.width()).min(screen_width);
-    let left = anchor.left.clamp(0.0, screen_width - width).round();
     Span {
         left,
         right: left + width,
@@ -324,7 +192,6 @@ impl MenuBar {
     }
 
     pub(super) fn place(&mut self) -> Result<()> {
-        self.sync_progress_watch();
         let bounds = self.bounds;
         let bar_height = bounds.bottom - bounds.top;
         if bar_height <= 0 {
@@ -361,19 +228,42 @@ impl MenuBar {
         } else {
             SWP_HIDEWINDOW
         };
-        let window_top = bounds.bottom - self.visual_height;
         let z_after = self.dock_z_after();
-        // SAFETY: Our own live window.
+        // SAFETY: Our own live windows.
         unsafe {
             SetWindowPos(
                 self.hwnd,
                 Some(z_after),
                 bounds.left,
-                window_top,
+                bounds.top,
                 bounds.right - bounds.left,
-                self.visual_height,
+                bar_height,
                 SWP_NOACTIVATE | show,
             )?;
+            match self.panel_window.filter(|_| on_screen) {
+                Some(rect) => {
+                    let _ = SetWindowPos(
+                        self.panel_hwnd,
+                        Some(HWND_TOPMOST),
+                        rect.left,
+                        rect.top,
+                        rect.right - rect.left,
+                        rect.bottom - rect.top,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                }
+                None => {
+                    let _ = SetWindowPos(
+                        self.panel_hwnd,
+                        None,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
             if on_screen && (self.auto_hide || self.panel.is_some()) {
                 // TrackMouseEvent may report a leave immediately after showing
                 // a window. Poll at 100 ms during drags or hide countdowns, and

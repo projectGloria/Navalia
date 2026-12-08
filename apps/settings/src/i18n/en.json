@@ -59,8 +59,6 @@
     "menuBarHidingMode":  "Menu bar visibility",
     "menuBarHidingVisibleHint":  "Always shown. Maximized windows open below it.",
     "menuBarHidingIntelligentHint":  "Shows only when nothing covers it: it hides while the active window reaches under it. Rest the pointer at the top edge to reveal it.",
-    "menuBarMusic":  "Show what\u0027s playing",
-    "menuBarMusicHint":  "Music and video, with controls. With music and AI off, the island disappears.",
     "aiUsage":  "AI usage",
     "aiTools":  "AI Tools",
     "aiToolsShow":  "Show AI tools widget",

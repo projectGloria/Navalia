@@ -110,7 +110,7 @@ pub struct Volume {
     pub muted: bool,
     /// 0 (silent) to 3 (loud): the steps the speaker glyph has.
     pub level: u8,
-    /// Precise endpoint reading, retained for the music popup slider.
+    /// Precise endpoint reading for the volume panel slider.
     pub percent: u8,
 }
 

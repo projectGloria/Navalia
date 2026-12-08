@@ -234,7 +234,6 @@ test("retired Windows status-item overrides expose no controls and create no sav
     try {
       const controls = [...elements(view.body())].filter((node) => "checked" in node.props);
       assert.deepEqual(controls.map((node) => node.props.label), [texts[language].menuBarShow,
-        texts[language].menuBarMusic,
         texts[language].accessoryBattery, texts[language].menuBarSystemMonitor,
         texts[language].menuBarNotifications, texts[language].aiToolsShow, texts[language].shelf]);
       view.fire(60);
@@ -493,7 +492,7 @@ test("failed writes remain retryable and prevent closing until saved", async () 
   const view = fixture("menubar", {}, async () => { if (fail) throw new Error("disk busy"); });
   const unmount = await view.mount();
   try {
-    view.change(texts.en.menuBarMusic, false);
+    view.change(texts.en.menuBarSystemMonitor, true);
     view.fire(60);
     await settle();
     assert.equal(await view.close(), true);
@@ -501,7 +500,7 @@ test("failed writes remain retryable and prevent closing until saved", async () 
     assert.ok(renderToStaticMarkup(view.body()).includes(texts.en.saveError));
     fail = false;
     assert.equal(await view.close(), false);
-    assert.deepEqual(view.calls, Array(3).fill({ menuBarMusic: false }));
+    assert.deepEqual(view.calls, Array(3).fill({ menuBarSystemMonitor: true }));
     assert.ok(!renderToStaticMarkup(view.body()).includes(texts.en.saveError));
   } finally { unmount(); }
 });
@@ -510,7 +509,7 @@ test("a second close gets out when writes keep failing", async () => {
   const view = fixture("menubar", {}, async () => { throw new Error("read-only"); });
   const unmount = await view.mount();
   try {
-    view.change(texts.en.menuBarMusic, false);
+    view.change(texts.en.menuBarSystemMonitor, true);
     view.fire(60);
     await settle();
     assert.equal(await view.close(), true, "the first close shows the error");
@@ -524,15 +523,15 @@ test("a queued newer choice wins over an earlier failed write", async () => {
     ? new Promise((_, reject) => { rejectFirst = reject; }) : Promise.resolve());
   const unmount = await view.mount();
   try {
-    view.change(texts.en.menuBarMusic, false);
+    view.change(texts.en.menuBarSystemMonitor, true);
     view.fire(60);
     await settle();
-    view.change(texts.en.menuBarMusic, true);
+    view.change(texts.en.menuBarSystemMonitor, false);
     view.change(texts.en.accessoryBattery, true);
     view.fire(60);
     rejectFirst(new Error("disk busy"));
     await settle();
-    assert.deepEqual(view.calls, [{ menuBarMusic: false }, { menuBarMusic: true, accessoryBattery: true }]);
+    assert.deepEqual(view.calls, [{ menuBarSystemMonitor: true }, { menuBarSystemMonitor: false, accessoryBattery: true }]);
     assert.equal(await view.close(), false);
     assert.equal(view.calls.length, 2, "the obsolete value must not be replayed on close");
   } finally { unmount(); }

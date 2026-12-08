@@ -119,10 +119,7 @@ pub struct Config {
     pub ai_usage_only_running: bool,
     /// Enabled AI tools in display order.
     pub ai_usage_providers: Vec<AiProvider>,
-    /// Show what is playing (title, controls) in the menu bar. With this and
-    /// `ai_usage` off there is no island at all (issue #28).
-    pub menu_bar_music: bool,
-    /// Visual style and placement of the music and AI usage island in the menu bar.
+    /// Visual style and placement of the AI usage island in the menu bar.
     pub menu_bar_island_style: IslandStyle,
     /// A bell at the right end of the menu bar that opens the Windows
     /// notification center (issue #55). Off by default, so the bar looks as
@@ -533,7 +530,6 @@ impl Default for Config {
             ai_usage_interval_minutes: 5,
             ai_usage_only_running: false,
             ai_usage_providers: default_ai_usage_providers(),
-            menu_bar_music: true,
             menu_bar_island_style: IslandStyle::Notch,
             menu_bar_notifications: false,
             menu_bar_system_monitor: false,
@@ -992,7 +988,8 @@ mod tests {
                 ("menuBarSearch".into(), old.clone()),
                 ("menuBarTaskView".into(), old.clone()),
                 ("menuBarWidgets".into(), old.clone()),
-                ("menuBarBatteryPercent".into(), old),
+                ("menuBarBatteryPercent".into(), old.clone()),
+                ("menuBarMusic".into(), old),
                 ("showStart".into(), false.into()),
                 ("accessoryBattery".into(), true.into()),
             ]);
@@ -1013,6 +1010,7 @@ mod tests {
                 "menuBarTaskView",
                 "menuBarWidgets",
                 "menuBarBatteryPercent",
+                "menuBarMusic",
             ] {
                 assert!(json.get(key).is_none(), "retired override {key}");
             }
@@ -1085,7 +1083,6 @@ mod tests {
         // Files from before automatic updates get them, like new installs.
         assert!(config.auto_update);
         assert!(config.ai_usage);
-        assert!(config.menu_bar_music);
         assert!(!config.accessory_battery);
         assert!(!config.show_minimized);
         assert!(config.jump_lists);
