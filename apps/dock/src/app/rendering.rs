@@ -329,6 +329,7 @@ impl App {
                 color: self.config.taskbar_rgb(),
                 height: strip,
                 below_hwnd: self.visual.0 as isize,
+                cleared: self.taskbar_cleared,
             }
         } else {
             crate::menubar::TaskbarBackdrop::default()

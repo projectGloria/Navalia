@@ -531,7 +531,7 @@ pub(super) fn usage_row_height(usage: &ProviderUsage) -> f32 {
 
 pub(super) fn bar_bounds(mut screen: RECT, scale: f32, backdrop: TaskbarBackdrop) -> RECT {
     let height = MenuBar::strip_height(scale);
-    let height = if backdrop.style == navalia_config::TaskbarStyle::Clear {
+    let height = if backdrop.style == navalia_config::TaskbarStyle::Clear && !backdrop.cleared {
         height
     } else {
         height.max(backdrop.height)

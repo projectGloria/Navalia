@@ -499,6 +499,9 @@ pub struct TaskbarBackdrop {
     pub color: Option<(u8, u8, u8)>,
     pub height: i32,
     pub below_hwnd: isize,
+    /// Drawn clear only while the desktop is empty (`taskbar_clear_on_desktop`):
+    /// the bar keeps the height of its chosen style, so its icons stay put.
+    pub cleared: bool,
 }
 
 /// What the bar was last drawn for.
