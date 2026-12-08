@@ -705,6 +705,7 @@ pub(crate) struct App {
     consent_window: Option<(isize, u32)>,
     taskbar_attempts: u8,
     fullscreen: bool,
+    fullscreen_settle: visibility::FullscreenSettle,
     smart_hidden: bool,
     roster: Roster,
     tracker: WindowTracker,

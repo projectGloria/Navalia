@@ -73,6 +73,7 @@ impl Fixture {
             consent_window: None,
             taskbar_attempts: 0,
             fullscreen: false,
+            fullscreen_settle: Default::default(),
             smart_hidden: false,
             roster: Roster::default(),
             tracker: WindowTracker::default(),
@@ -350,4 +351,68 @@ fn fullscreen_timer_uses_unified_visual_hwnd_and_clears_when_idle() -> Result<()
         PeekMessageW(&mut msg, Some(app.visual), WM_TIMER, WM_TIMER, PM_REMOVE).as_bool()
     });
     Ok(())
+}
+
+#[test]
+fn fullscreen_hides_only_after_it_holds_and_ignores_flapping() {
+    use super::{FULLSCREEN_HIDE_SETTLE, FullscreenSettle};
+    use std::time::Duration;
+
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    let mut settle = FullscreenSettle::default();
+
+    // Full screen seen: nothing changes yet, recheck when it would apply.
+    assert_eq!(
+        settle.observe((true, true), at(0)),
+        ((false, false), Some(FULLSCREEN_HIDE_SETTLE))
+    );
+    // Flipping back before then cancels it, and starting over restarts the wait.
+    assert_eq!(
+        settle.observe((false, false), at(50)),
+        ((false, false), None)
+    );
+    assert_eq!(
+        settle.observe((true, true), at(100)),
+        ((false, false), Some(FULLSCREEN_HIDE_SETTLE))
+    );
+    assert_eq!(
+        settle.observe((true, true), at(400)),
+        ((false, false), Some(Duration::from_millis(200)))
+    );
+    // Held long enough: it applies.
+    assert_eq!(settle.observe((true, true), at(600)), ((true, true), None));
+}
+
+#[test]
+fn leaving_fullscreen_applies_after_a_short_settle() {
+    use super::{FULLSCREEN_SHOW_SETTLE, FullscreenSettle};
+    use std::time::Duration;
+
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    let mut settle = FullscreenSettle::default();
+    let _ = settle.observe((true, false), at(0));
+    assert_eq!(
+        settle.observe((true, false), at(500)),
+        ((true, false), None)
+    );
+
+    assert_eq!(
+        settle.observe((false, false), at(1_000)),
+        ((true, false), Some(FULLSCREEN_SHOW_SETTLE))
+    );
+    // A one-off full-screen reading in between does not hide again.
+    assert_eq!(
+        settle.observe((true, false), at(1_050)),
+        ((true, false), None)
+    );
+    assert_eq!(
+        settle.observe((false, false), at(1_100)),
+        ((true, false), Some(FULLSCREEN_SHOW_SETTLE))
+    );
+    assert_eq!(
+        settle.observe((false, false), at(1_250)),
+        ((false, false), None)
+    );
 }

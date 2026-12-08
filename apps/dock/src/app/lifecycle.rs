@@ -254,6 +254,7 @@ pub fn run() -> Result<()> {
             consent_window: None,
             taskbar_attempts: 0,
             fullscreen: false,
+            fullscreen_settle: Default::default(),
             smart_hidden: false,
             roster,
             tracker: WindowTracker::default(),

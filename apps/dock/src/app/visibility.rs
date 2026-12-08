@@ -1,6 +1,6 @@
 //! Monitor edges, intelligent hiding, fullscreen and reveal behavior.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use navalia_config::DockPosition;
@@ -24,6 +24,62 @@ use super::{
     App, EDGE_TIMER, FULLSCREEN_RECHECK_MS, FULLSCREEN_TIMER, HIDE_DELAY_MS, HIDE_TIMER,
     HOVER_OMEGA, millis,
 };
+
+/// How long full screen must hold before the dock and menu bar hide. Brief
+/// full-screen overlays (capture tools, dialogs, a player's controls) come
+/// and go in well under this and must not make them blink.
+const FULLSCREEN_HIDE_SETTLE: Duration = Duration::from_millis(500);
+/// How long leaving full screen must hold before they come back. Short, so
+/// they return promptly, but long enough to ride out back-to-back readings
+/// that disagree while windows rearrange.
+const FULLSCREEN_SHOW_SETTLE: Duration = Duration::from_millis(150);
+
+/// Full-screen state of (dock monitor, menu bar monitor).
+type FullscreenPair = (bool, bool);
+
+/// Applies a full-screen change only once it has held for a while, so a
+/// state that flips back and forth does not hide and show the UI each time.
+#[derive(Default)]
+pub(super) struct FullscreenSettle {
+    applied: FullscreenPair,
+    pending: Option<(FullscreenPair, Instant)>,
+}
+
+impl FullscreenSettle {
+    /// The state to show now, and how long until `observed` would apply if
+    /// it is still what is seen then.
+    fn observe(
+        &mut self,
+        observed: FullscreenPair,
+        now: Instant,
+    ) -> (FullscreenPair, Option<Duration>) {
+        if observed == self.applied {
+            self.pending = None;
+            return (self.applied, None);
+        }
+        let since = match self.pending {
+            Some((state, since)) if state == observed => since,
+            _ => {
+                self.pending = Some((observed, now));
+                now
+            }
+        };
+        let hides = (observed.0 && !self.applied.0) || (observed.1 && !self.applied.1);
+        let settle = if hides {
+            FULLSCREEN_HIDE_SETTLE
+        } else {
+            FULLSCREEN_SHOW_SETTLE
+        };
+        let held = now.saturating_duration_since(since);
+        if held >= settle {
+            self.applied = observed;
+            self.pending = None;
+            (observed, None)
+        } else {
+            (self.applied, Some(settle - held))
+        }
+    }
+}
 
 pub(super) fn rects_overlap(a: RECT, b: RECT) -> bool {
     a.left < a.right
@@ -280,6 +336,9 @@ impl App {
                 tracker::foreground_is_fullscreen(dock.screen)
             }
         });
+        let ((fullscreen, bar_fullscreen), settling) = self
+            .fullscreen_settle
+            .observe((fullscreen, bar_fullscreen), Instant::now());
         if let Some(bar) = &mut self.menubar {
             // An auxiliary bar failure must not strand a hidden dock.
             if let Err(error) = bar.set_visible(!bar_fullscreen) {
@@ -302,7 +361,15 @@ impl App {
         // closes or switches desktops. Poll only while our UI is hidden.
         // SAFETY: `self.visual` (`main_window()`) owns `FULLSCREEN_TIMER`.
         unsafe {
-            if fullscreen || (bar_fullscreen && self.menubar.is_some()) {
+            if let Some(wait) = settling {
+                // Look again once the change has held long enough to apply.
+                SetTimer(
+                    Some(self.visual),
+                    FULLSCREEN_TIMER,
+                    millis(wait).max(1),
+                    None,
+                );
+            } else if fullscreen || (bar_fullscreen && self.menubar.is_some()) {
                 SetTimer(
                     Some(self.visual),
                     FULLSCREEN_TIMER,
@@ -334,7 +401,7 @@ impl App {
                 return Err(error);
             }
         }
-        if !fullscreen && (!bar_fullscreen || self.menubar.is_none()) {
+        if settling.is_none() && !fullscreen && (!bar_fullscreen || self.menubar.is_none()) {
             // SAFETY: This UI thread owns the timer on `self.visual`.
             unsafe {
                 let _ = KillTimer(Some(self.visual), FULLSCREEN_TIMER);

@@ -1,4 +1,6 @@
-//! Read-only plan quota snapshots for locally active AI clients.
+//! Plan quota snapshots for locally active AI clients. Credentials are only
+//! read, except that an expired Claude Code token is refreshed and written
+//! back the way Claude Code itself does.
 
 use std::{
     env, fs,
@@ -940,12 +942,33 @@ fn fetch_claude(client: &Client) -> ProviderUsage {
     else {
         return sign_in();
     };
-    let Ok(contents) = fs::read(root.join(".credentials.json")) else {
+    let path = root.join(".credentials.json");
+    let Ok(contents) = fs::read(&path) else {
         return sign_in();
     };
-    let Ok(credentials) = serde_json::from_slice::<Value>(&contents) else {
+    let Ok(mut credentials) = serde_json::from_slice::<Value>(&contents) else {
         return unavailable();
     };
+    // Claude Code refreshes its token only while it runs, so the stored one
+    // is often expired; sending it as-is would read as signed out.
+    if claude_token_expired(&credentials, now_unix_millis()) {
+        match refresh_claude_token(client, &credentials) {
+            ClaudeRefresh::Refreshed(response) => {
+                if let Some(updated) =
+                    apply_claude_refresh(&credentials, &response, now_unix_millis())
+                {
+                    // Write it back: the refresh rotates the refresh token, so
+                    // keeping it only here would sign Claude Code out.
+                    if write_replacing(&path, &updated).is_err() {
+                        return unavailable();
+                    }
+                    credentials = updated;
+                }
+            }
+            ClaudeRefresh::Rejected => return sign_in(),
+            ClaudeRefresh::Failed => return unavailable(),
+        }
+    }
     let Some(token) = credentials
         .pointer("/claudeAiOauth/accessToken")
         .and_then(Value::as_str)
@@ -976,6 +999,111 @@ fn fetch_claude(client: &Client) -> ProviderUsage {
     } else {
         ready(windows)
     }
+}
+
+/// Claude Code's OAuth client and token endpoint, as its CLI uses them.
+const CLAUDE_TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
+const CLAUDE_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
+/// Refresh a little early so the token cannot expire mid-request.
+const CLAUDE_EXPIRY_MARGIN_MS: i64 = 60_000;
+
+enum ClaudeRefresh {
+    Refreshed(Value),
+    /// The refresh token itself was refused: only signing in again helps.
+    Rejected,
+    Failed,
+}
+
+/// `true` when the stored access token has expired (or is about to). A file
+/// without `expiresAt` is used as-is.
+fn claude_token_expired(credentials: &Value, now_ms: i64) -> bool {
+    credentials
+        .pointer("/claudeAiOauth/expiresAt")
+        .and_then(Value::as_i64)
+        .is_some_and(|expires_at| expires_at <= now_ms + CLAUDE_EXPIRY_MARGIN_MS)
+}
+
+fn refresh_claude_token(client: &Client, credentials: &Value) -> ClaudeRefresh {
+    let Some(refresh_token) = credentials
+        .pointer("/claudeAiOauth/refreshToken")
+        .and_then(Value::as_str)
+        .filter(|token| !token.is_empty())
+    else {
+        return ClaudeRefresh::Rejected;
+    };
+    let mut body = serde_json::json!({
+        "grant_type": "refresh_token",
+        "refresh_token": refresh_token,
+        "client_id": CLAUDE_CLIENT_ID,
+    });
+    if let Some(scopes) = credentials
+        .pointer("/claudeAiOauth/scopes")
+        .and_then(Value::as_array)
+    {
+        let scope = scopes
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !scope.is_empty() {
+            body["scope"] = Value::String(scope);
+        }
+    }
+    let Ok(body) = serde_json::to_vec(&body) else {
+        return ClaudeRefresh::Failed;
+    };
+    let headers = [("Content-Type", "application/json")];
+    let Ok(response) = client.post(CLAUDE_TOKEN_URL, &headers, &body) else {
+        return ClaudeRefresh::Failed;
+    };
+    if matches!(response.status(), 400 | 401 | 403) {
+        return ClaudeRefresh::Rejected;
+    }
+    response
+        .text()
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .map_or(ClaudeRefresh::Failed, ClaudeRefresh::Refreshed)
+}
+
+/// The credentials with the refreshed token in place, every other field kept.
+/// `None` if the response carries no usable access token.
+fn apply_claude_refresh(credentials: &Value, response: &Value, now_ms: i64) -> Option<Value> {
+    let access_token = response
+        .get("access_token")
+        .and_then(Value::as_str)
+        .filter(|token| !token.is_empty())?;
+    let expires_in = response.get("expires_in").and_then(Value::as_i64)?;
+    let mut updated = credentials.clone();
+    let oauth = updated.get_mut("claudeAiOauth")?.as_object_mut()?;
+    oauth.insert("accessToken".into(), access_token.into());
+    // The server may keep the old refresh token; only a new one replaces it.
+    if let Some(refresh_token) = response
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .filter(|token| !token.is_empty())
+    {
+        oauth.insert("refreshToken".into(), refresh_token.into());
+    }
+    oauth.insert(
+        "expiresAt".into(),
+        now_ms
+            .saturating_add(expires_in.saturating_mul(1000))
+            .into(),
+    );
+    Some(updated)
+}
+
+/// Replaces `path` in one step, so a reader never sees half a file.
+fn write_replacing(path: &Path, value: &Value) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(value).map_err(std::io::Error::other)?;
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(".navalia.tmp");
+    let temporary = PathBuf::from(temporary);
+    fs::write(&temporary, bytes)?;
+    fs::rename(&temporary, path).inspect_err(|_| {
+        let _ = fs::remove_file(&temporary);
+    })
 }
 
 fn fetch_codex(client: &Client) -> ProviderUsage {
@@ -1751,6 +1879,63 @@ fn parse_codex(value: &Value) -> Vec<Window> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn claude_token_is_refreshed_only_when_expired_or_nearly_so() {
+        let at = |expires_at: i64| json!({"claudeAiOauth": {"expiresAt": expires_at}});
+        assert!(claude_token_expired(&at(1_000), 2_000));
+        assert!(claude_token_expired(&at(2_000 + 30_000), 2_000));
+        assert!(!claude_token_expired(&at(2_000 + 120_000), 2_000));
+        assert!(!claude_token_expired(&json!({"claudeAiOauth": {}}), 2_000));
+    }
+
+    #[test]
+    fn claude_refresh_replaces_tokens_and_keeps_every_other_field() {
+        let stored = json!({
+            "claudeAiOauth": {
+                "accessToken": "old-access",
+                "refreshToken": "old-refresh",
+                "expiresAt": 1,
+                "scopes": ["user:inference"],
+                "subscriptionType": "pro"
+            },
+            "other": true
+        });
+        let rotated = json!({"access_token": "new-access", "refresh_token": "new-refresh", "expires_in": 3600});
+        let updated = apply_claude_refresh(&stored, &rotated, 10_000);
+        assert_eq!(
+            updated,
+            Some(json!({
+                "claudeAiOauth": {
+                    "accessToken": "new-access",
+                    "refreshToken": "new-refresh",
+                    "expiresAt": 10_000 + 3_600_000,
+                    "scopes": ["user:inference"],
+                    "subscriptionType": "pro"
+                },
+                "other": true
+            }))
+        );
+
+        let kept = json!({"access_token": "new-access", "expires_in": 60});
+        let updated = apply_claude_refresh(&stored, &kept, 0);
+        assert_eq!(
+            updated
+                .as_ref()
+                .and_then(|value| value.pointer("/claudeAiOauth/refreshToken")),
+            Some(&json!("old-refresh"))
+        );
+
+        assert_eq!(
+            apply_claude_refresh(&stored, &json!({"expires_in": 60}), 0),
+            None
+        );
+        assert_eq!(
+            apply_claude_refresh(&json!({}), &kept, 0),
+            None,
+            "nothing to update without the claudeAiOauth object"
+        );
+    }
 
     #[test]
     fn claude_native_console_and_desktop_images_are_distinguished_without_path_guesses()
