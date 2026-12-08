@@ -30,6 +30,27 @@ use super::{
 
 /// Pixels of a shortcut's icon in the dock menu: twice the menu's 16, for
 /// high-DPI screens.
+// Menu symbols from Segoe Fluent Icons, at the same code points in Segoe
+// MDL2 Assets on Windows 10.
+const GLYPH_OPEN: char = '\u{E8A7}';
+const GLYPH_NEW_WINDOW: char = '\u{E78B}';
+const GLYPH_PIN: char = '\u{E718}';
+const GLYPH_UNPIN: char = '\u{E77A}';
+const GLYPH_REMOVE: char = '\u{E738}';
+const GLYPH_ADMIN: char = '\u{E7EF}';
+const GLYPH_REVEAL: char = '\u{E838}';
+const GLYPH_QUIT: char = '\u{E711}';
+const GLYPH_END_TASK: char = '\u{E71A}';
+const GLYPH_UNGROUP: char = '\u{E71D}';
+const GLYPH_CLOSE: char = '\u{E8BB}';
+const GLYPH_CHANGE_FOLDER: char = '\u{E8DA}';
+const GLYPH_EMPTY_BIN: char = '\u{E74D}';
+const GLYPH_SETTINGS: char = '\u{E713}';
+const GLYPH_QUIT_DOCK: char = '\u{E7E8}';
+const GLYPH_APP_MENU: char = '\u{E8FD}';
+const GLYPH_VOLUME: char = '\u{E767}';
+const GLYPH_HIDE: char = '\u{ED1A}';
+
 const SHORTCUT_ICON: u32 = 32;
 
 /// A left click on Navalia's tray icon.
@@ -155,9 +176,9 @@ pub(super) fn run_outside(outside: Outside) {
             const QUIT: u32 = 2;
             let t = strings::text();
             let items = [
-                MenuItem::action(SETTINGS, t.settings),
+                MenuItem::action_with_glyph(SETTINGS, t.settings, GLYPH_SETTINGS),
                 MenuItem::Separator,
-                MenuItem::action(QUIT, t.quit_dock),
+                MenuItem::action_with_glyph(QUIT, t.quit_dock, GLYPH_QUIT_DOCK),
             ];
             with_app("open tray icon menu", |app| {
                 app.menu_open = true;
@@ -266,25 +287,34 @@ pub(super) fn run_outside(outside: Outside) {
             let t = strings::text();
             let mut items = Vec::new();
             if menu.tray.is_some() {
-                items.push(MenuItem::action(APP_MENU, t.app_menu));
+                items.push(MenuItem::action_with_glyph(
+                    APP_MENU,
+                    t.app_menu,
+                    GLYPH_APP_MENU,
+                ));
             }
             if menu.key == "volume" {
-                items.push(MenuItem::action(VOLUME_MIXER, t.volume_mixer));
+                items.push(MenuItem::action_with_glyph(
+                    VOLUME_MIXER,
+                    t.volume_mixer,
+                    GLYPH_VOLUME,
+                ));
             }
             let shelf_item = menu
                 .key
                 .strip_prefix(crate::menubar::SHELF_KEY_PREFIX)
                 .map(str::to_owned);
-            items.push(MenuItem::action(
-                HIDE,
-                if shelf_item.is_some() {
-                    t.remove_from_shelf
-                } else {
-                    t.hide_from_menu_bar
-                },
-            ));
+            items.push(if shelf_item.is_some() {
+                MenuItem::action_with_glyph(HIDE, t.remove_from_shelf, GLYPH_REMOVE)
+            } else {
+                MenuItem::action_with_glyph(HIDE, t.hide_from_menu_bar, GLYPH_HIDE)
+            });
             items.push(MenuItem::Separator);
-            items.push(MenuItem::action(SETTINGS, t.settings));
+            items.push(MenuItem::action_with_glyph(
+                SETTINGS,
+                t.settings,
+                GLYPH_SETTINGS,
+            ));
             let owner = main_window();
             with_app("open menu bar icon menu", |app| {
                 app.menu_open = true;
@@ -684,75 +714,122 @@ impl App {
                 } else {
                     t.new_window
                 };
-                items.push(MenuItem::action(CMD_OPEN, open));
+                items.push(MenuItem::action_with_glyph(
+                    CMD_OPEN,
+                    open,
+                    if windows.is_empty() {
+                        GLYPH_OPEN
+                    } else {
+                        GLYPH_NEW_WINDOW
+                    },
+                ));
                 if id != explorer_id() {
-                    items.push(MenuItem::Action {
-                        command: CMD_TOGGLE_PIN,
-                        label: t.keep_in_dock.into(),
-                        checked: self.roster.is_pinned(id),
-                        enabled: true,
-                        icon: None,
+                    // Named for what a click does: a kept app is taken off.
+                    items.push(if self.roster.is_pinned(id) {
+                        MenuItem::action_with_glyph(CMD_TOGGLE_PIN, t.remove_from_dock, GLYPH_UNPIN)
+                    } else {
+                        MenuItem::action_with_glyph(CMD_TOGGLE_PIN, t.keep_in_dock, GLYPH_PIN)
                     });
                 }
                 // A recent app can be dismissed while recent apps stay on.
                 if windows.is_empty() && self.roster.recent().iter().any(|recent| recent == id) {
-                    items.push(MenuItem::action(CMD_FORGET_RECENT, t.remove_from_dock));
+                    items.push(MenuItem::action_with_glyph(
+                        CMD_FORGET_RECENT,
+                        t.remove_from_dock,
+                        GLYPH_REMOVE,
+                    ));
                 }
                 if is_file {
-                    items.push(MenuItem::action(CMD_RUN_AS_ADMIN, t.run_as_admin));
-                    items.push(MenuItem::action(CMD_REVEAL, t.show_in_explorer));
+                    items.push(MenuItem::action_with_glyph(
+                        CMD_RUN_AS_ADMIN,
+                        t.run_as_admin,
+                        GLYPH_ADMIN,
+                    ));
+                    items.push(MenuItem::action_with_glyph(
+                        CMD_REVEAL,
+                        t.show_in_explorer,
+                        GLYPH_REVEAL,
+                    ));
                 }
                 if !windows.is_empty() {
                     items.push(MenuItem::Separator);
-                    items.push(MenuItem::action(CMD_QUIT_APP, t.quit_app));
+                    items.push(MenuItem::action_with_glyph(
+                        CMD_QUIT_APP,
+                        t.quit_app,
+                        GLYPH_QUIT,
+                    ));
                     if id != explorer_id() {
                         items.push(MenuItem::Action {
                             command: CMD_END_TASK,
                             label: t.end_task.into(),
                             checked: false,
                             enabled: end_task.is_some(),
-                            icon: None,
+                            icon: Some(MenuIcon::Glyph(GLYPH_END_TASK)),
                         });
                     }
                 }
             }
             Role::Group => {
-                items.push(MenuItem::action(CMD_OPEN, t.open));
+                items.push(MenuItem::action_with_glyph(CMD_OPEN, t.open, GLYPH_OPEN));
                 items.push(MenuItem::Separator);
-                items.push(MenuItem::action(CMD_UNGROUP, t.ungroup));
+                items.push(MenuItem::action_with_glyph(
+                    CMD_UNGROUP,
+                    t.ungroup,
+                    GLYPH_UNGROUP,
+                ));
             }
-            Role::Start => items.push(MenuItem::action(CMD_OPEN, t.open)),
+            Role::Start => items.push(MenuItem::action_with_glyph(CMD_OPEN, t.open, GLYPH_OPEN)),
             Role::Window => {
-                items.push(MenuItem::action(CMD_OPEN, t.open));
+                items.push(MenuItem::action_with_glyph(CMD_OPEN, t.open, GLYPH_OPEN));
                 items.push(MenuItem::Separator);
-                items.push(MenuItem::action(CMD_CLOSE_WINDOW, t.close_window));
+                items.push(MenuItem::action_with_glyph(
+                    CMD_CLOSE_WINDOW,
+                    t.close_window,
+                    GLYPH_CLOSE,
+                ));
             }
             Role::Folder => {
-                items.push(MenuItem::action(CMD_OPEN, t.open));
-                items.push(MenuItem::action(CMD_REVEAL, t.show_in_explorer));
+                items.push(MenuItem::action_with_glyph(CMD_OPEN, t.open, GLYPH_OPEN));
+                items.push(MenuItem::action_with_glyph(
+                    CMD_REVEAL,
+                    t.show_in_explorer,
+                    GLYPH_REVEAL,
+                ));
             }
             // The folder is chosen in Settings, so changing it opens them.
             Role::Shortcuts => {
-                items.push(MenuItem::action(CMD_OPEN, t.open));
-                items.push(MenuItem::action(CMD_SETTINGS, t.change_folder));
+                items.push(MenuItem::action_with_glyph(CMD_OPEN, t.open, GLYPH_OPEN));
+                items.push(MenuItem::action_with_glyph(
+                    CMD_SETTINGS,
+                    t.change_folder,
+                    GLYPH_CHANGE_FOLDER,
+                ));
                 items.push(MenuItem::Separator);
-                items.push(MenuItem::action(CMD_REMOVE_FOLDER, t.remove_from_dock));
+                items.push(MenuItem::action_with_glyph(
+                    CMD_REMOVE_FOLDER,
+                    t.remove_from_dock,
+                    GLYPH_REMOVE,
+                ));
             }
             Role::Trash => {
-                items.push(MenuItem::action(CMD_OPEN, t.open));
+                items.push(MenuItem::action_with_glyph(CMD_OPEN, t.open, GLYPH_OPEN));
                 items.push(MenuItem::Separator);
                 items.push(MenuItem::Action {
                     command: CMD_EMPTY_BIN,
                     label: t.empty_bin.into(),
                     checked: false,
                     enabled: self.bin_full,
-                    icon: None,
+                    icon: Some(MenuIcon::Glyph(GLYPH_EMPTY_BIN)),
                 });
             }
         }
         if fixed_item_preference(role).is_some() {
             items.push(MenuItem::Separator);
-            items.push(MenuItem::action(CMD_HIDE_FIXED, t.remove_from_dock));
+            items.push(MenuItem::action_with_glyph(
+                CMD_HIDE_FIXED,
+                t.remove_from_dock,
+                GLYPH_REMOVE,
+            ));
         }
         (items, end_task, jump)
     }
