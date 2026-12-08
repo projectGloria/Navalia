@@ -9,7 +9,7 @@ use windows::Win32::Foundation::{HWND, POINT};
 
 use crate::{
     folder_menu,
-    menu::{self, MenuItem},
+    menu::{self, MenuIcon, MenuItem},
     shell_work::{self, Action as ShellAction},
     strings::{self, text},
 };
@@ -17,9 +17,9 @@ use crate::{
 use super::{
     App, CMD_CLOSE_WINDOW, CMD_EMPTY_BIN, CMD_END_TASK, CMD_FORGET_RECENT, CMD_HIDE_FIXED,
     CMD_JUMP, CMD_OPEN, CMD_QUIT_APP, CMD_QUIT_DOCK, CMD_REMOVE_FOLDER, CMD_REVEAL,
-    CMD_RUN_AS_ADMIN, CMD_SETTINGS, CMD_SHOW_DESKTOP, CMD_TASK_MANAGER, CMD_TASKBAR_SETTINGS,
-    CMD_TOGGLE_HIDING, CMD_TOGGLE_PIN, CMD_UNGROUP, CMD_WINDOW, MAIN_WINDOW, MENU_TITLE_CHARS,
-    MENU_WINDOWS, MenuRequest, MenuTarget, Outside, Role, Stage,
+    CMD_RUN_AS_ADMIN, CMD_SETTINGS, CMD_SHORTCUT, CMD_SHOW_DESKTOP, CMD_TASK_MANAGER,
+    CMD_TASKBAR_SETTINGS, CMD_TOGGLE_HIDING, CMD_TOGGLE_PIN, CMD_UNGROUP, CMD_WINDOW, MAIN_WINDOW,
+    MENU_TITLE_CHARS, MENU_WINDOWS, MenuRequest, MenuTarget, Outside, Role, Stage,
     events::menu_bar_refresh,
     lifecycle::{main_window, request_quit},
     preferences::{
@@ -27,6 +27,10 @@ use super::{
     },
     shorten, tray_menus, window_of, with_app, with_app_then,
 };
+
+/// Pixels of a shortcut's icon in the dock menu: twice the menu's 16, for
+/// high-DPI screens.
+const SHORTCUT_ICON: u32 = 32;
 
 /// A left click on Navalia's tray icon.
 pub fn open_settings() {
@@ -485,22 +489,48 @@ impl App {
         placement: menu::Placement,
         dark: bool,
     ) -> Outside {
-        let hiding = if self.config.hides_automatically() {
-            text().turn_hiding_off
+        // Symbols from Segoe Fluent Icons, which Segoe MDL2 Assets on
+        // Windows 10 shares at the same code points.
+        let (hiding, hiding_glyph) = if self.config.hides_automatically() {
+            (text().turn_hiding_off, '\u{E7B3}') // An open eye.
         } else {
-            text().turn_hiding_on
+            (text().turn_hiding_on, '\u{ED1A}') // A crossed-out eye.
         };
-        let items = vec![
-            MenuItem::action(CMD_TOGGLE_HIDING, hiding),
-            MenuItem::action(CMD_SHOW_DESKTOP, text().show_desktop),
+        let mut items: Vec<MenuItem> = self
+            .config
+            .menu_shortcuts
+            .iter()
+            .zip(CMD_SHORTCUT..CMD_JUMP)
+            .map(|(path, command)| MenuItem::Action {
+                command,
+                label: navalia_shell::names::display_name(path).replace('&', "&&"),
+                checked: false,
+                enabled: true,
+                // A missing icon costs only the icon, not the shortcut.
+                icon: navalia_shell::icons::load_icon(path, SHORTCUT_ICON)
+                    .ok()
+                    .map(MenuIcon::Image),
+            })
+            .collect();
+        if !items.is_empty() {
+            items.push(MenuItem::Separator);
+        }
+        items.extend([
+            MenuItem::action_with_glyph(CMD_TOGGLE_HIDING, hiding, hiding_glyph),
+            // A monitor.
+            MenuItem::action_with_glyph(CMD_SHOW_DESKTOP, text().show_desktop, '\u{E7F4}'),
             MenuItem::Separator,
-            MenuItem::action(CMD_TASK_MANAGER, text().task_manager),
-            MenuItem::action(CMD_TASKBAR_SETTINGS, text().taskbar_settings),
+            // A pulse line, as on Task Manager's own icon.
+            MenuItem::action_with_glyph(CMD_TASK_MANAGER, text().task_manager, '\u{E9D9}'),
+            // A screen with a bar along its bottom.
+            MenuItem::action_with_glyph(CMD_TASKBAR_SETTINGS, text().taskbar_settings, '\u{E90E}'),
             MenuItem::Separator,
-            MenuItem::action(CMD_SETTINGS, text().settings),
+            // A gear.
+            MenuItem::action_with_glyph(CMD_SETTINGS, text().settings, '\u{E713}'),
             MenuItem::Separator,
-            MenuItem::action(CMD_QUIT_DOCK, text().quit_dock),
-        ];
+            // A power button.
+            MenuItem::action_with_glyph(CMD_QUIT_DOCK, text().quit_dock, '\u{E7E8}'),
+        ]);
         Outside::Menu(MenuRequest {
             gfx: self.gfx.clone(),
             target: MenuTarget::Dock,
@@ -625,7 +655,7 @@ impl App {
                                     label: shorten(&label, MENU_TITLE_CHARS).replace('&', "&&"),
                                     checked: false,
                                     enabled: true,
-                                    icon,
+                                    icon: icon.map(MenuIcon::Image),
                                 });
                                 jump.push(target);
                             }
@@ -747,7 +777,10 @@ impl App {
                 CMD_TASK_MANAGER => Ok(Some(Outside::Open("taskmgr.exe".into()))),
                 CMD_TASKBAR_SETTINGS => Ok(Some(Outside::Open("ms-settings:taskbar".into()))),
                 CMD_SETTINGS => Ok(Some(Outside::OpenSettings)),
-                _ => Ok(None),
+                _ => Ok(command
+                    .checked_sub(CMD_SHORTCUT)
+                    .and_then(|index| self.config.menu_shortcuts.get(index as usize))
+                    .map(|path| Outside::Open(path.clone()))),
             };
         };
         Ok(match command {

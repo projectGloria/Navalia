@@ -136,6 +136,16 @@ impl App {
     /// Recalculates sizes, positions, and scene for the current state. Does
     /// nothing if the scene inputs are unchanged, since many Windows notifications
     /// do not affect the dock.
+    /// The taskbar's style as drawn now: clear on an empty desktop when the
+    /// user asked for it.
+    pub(super) fn taskbar_style(&self) -> navalia_config::TaskbarStyle {
+        if self.taskbar_cleared {
+            navalia_config::TaskbarStyle::Clear
+        } else {
+            self.config.taskbar_style
+        }
+    }
+
     pub(super) fn refresh(&mut self) -> Result<()> {
         if self.stage.is_none()
             && let Some(bar) = &mut self.menubar
@@ -157,7 +167,7 @@ impl App {
             bin_full: self.bin_full,
             auto_hide: self.config.auto_hide,
             smart_hide: self.config.smart_hide,
-            taskbar_style: self.config.taskbar_style,
+            taskbar_style: self.taskbar_style(),
             taskbar_color: self.config.taskbar_rgb(),
             has_menubar: self.menubar.is_some(),
             icon_size: self.config.icon_size,
@@ -315,7 +325,7 @@ impl App {
         let docked_bottom = !self.config.hides_automatically() && edge == DockEdge::Bottom;
         let backdrop = if docked_bottom {
             crate::menubar::TaskbarBackdrop {
-                style: self.config.taskbar_style,
+                style: self.taskbar_style(),
                 color: self.config.taskbar_rgb(),
                 height: strip,
                 below_hwnd: self.visual.0 as isize,
@@ -541,12 +551,16 @@ impl App {
             };
             // Overlap the bottom taskbar by 1px so maximized windows' 1px bottom
             // border (e.g. Brave/Chromium) tucks behind the topmost taskbar.
-            let reserved_strip =
-                if docked_bottom && backdrop.style != navalia_config::TaskbarStyle::Clear {
-                    strip.saturating_sub(1)
-                } else {
-                    strip
-                };
+            // The chosen style decides, not the cleared look of an empty
+            // desktop: a work area that changed with it would resize every
+            // window, mid-drag too, each time the taskbar clears or fills.
+            let reserved_strip = if docked_bottom
+                && self.config.taskbar_style != navalia_config::TaskbarStyle::Clear
+            {
+                strip.saturating_sub(1)
+            } else {
+                strip
+            };
             appbar.reserve(side, reservation, reserved_strip);
         }
         Ok(())

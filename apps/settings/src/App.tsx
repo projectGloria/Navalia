@@ -322,6 +322,22 @@ export function App() {
     next.splice(index + by, 0, item);
     update({ menuBarShelf: next });
   };
+  const menuShortcuts = config.menuShortcuts ?? [];
+  const addMenuShortcut = () => {
+    pickShelfItem(false, t.clockTargetApps, t.clockTargetAllFiles)
+      .then((path) => {
+        if (path && !menuShortcuts.some((item) => item.toLowerCase() === path.toLowerCase())) {
+          update({ menuShortcuts: [...menuShortcuts, path] });
+        }
+      })
+      .catch(() => setFailed(true));
+  };
+  const moveMenuShortcut = (index: number, by: number) => {
+    const next = [...menuShortcuts];
+    const [item] = next.splice(index, 1);
+    next.splice(index + by, 0, item);
+    update({ menuShortcuts: next });
+  };
   const ownMenuBarTheme = config.menuBarAppearance != null;
   const autoHideOn = config.autoHide || (config.smartHide ?? false);
   const taskbarStyle: TaskbarStyle = config.taskbarStyle ?? "clear";
@@ -575,6 +591,13 @@ export function App() {
                     </label>
                   </div>
                 </SubRow>
+                <SubRow label={t.taskbarClearOnDesktop} hint={t.taskbarClearOnDesktopHint} open={!autoHideOn && taskbarStyle !== "clear"}>
+                  <Toggle
+                    label={t.taskbarClearOnDesktop}
+                    checked={config.taskbarClearOnDesktop ?? false}
+                    onChange={(taskbarClearOnDesktop) => update({ taskbarClearOnDesktop })}
+                  />
+                </SubRow>
                 <Row icon={<SettingIcon name="bounce" />} label={t.bounceOnOpen}>
                   <Toggle
                     label={t.bounceOnOpen}
@@ -681,6 +704,46 @@ export function App() {
                     </button>
                   </div>
                 </Row>
+              </Card>
+              <Card title={t.menuShortcuts}>
+                <Row icon={<SettingIcon name="menu" />} label={t.menuShortcutsAdd} hint={menuShortcuts.length > 0 ? t.menuShortcutsHint : t.menuShortcutsEmpty}>
+                  <button type="button" className="push" onClick={addMenuShortcut}>
+                    {t.menuShortcutsAddButton}
+                  </button>
+                </Row>
+                {menuShortcuts.map((path, index) => (
+                  <Row key={path} label={shelfItemName(path)} hint={path}>
+                    <div className="push-group">
+                      <button
+                        type="button"
+                        className="push"
+                        aria-label={t.menuShortcutsMoveUp}
+                        title={t.menuShortcutsMoveUp}
+                        disabled={index === 0}
+                        onClick={() => moveMenuShortcut(index, -1)}
+                      >
+                        ↑
+                      </button>
+                      <button
+                        type="button"
+                        className="push"
+                        aria-label={t.menuShortcutsMoveDown}
+                        title={t.menuShortcutsMoveDown}
+                        disabled={index === menuShortcuts.length - 1}
+                        onClick={() => moveMenuShortcut(index, 1)}
+                      >
+                        ↓
+                      </button>
+                      <button
+                        type="button"
+                        className="push"
+                        onClick={() => update({ menuShortcuts: menuShortcuts.filter((item) => item !== path) })}
+                      >
+                        {t.menuShortcutsRemove}
+                      </button>
+                    </div>
+                  </Row>
+                ))}
               </Card>
             </>
           ) : section === "windows" ? (

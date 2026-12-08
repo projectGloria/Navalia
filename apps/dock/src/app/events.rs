@@ -112,6 +112,12 @@ pub(super) unsafe extern "system" fn on_win_event(
         if child != 0 {
             return;
         }
+        // A window maximized, restored or dragged out of maximized: the
+        // taskbar clears or fills at once. The full-screen timer below
+        // restarts with every move of a drag and fires only once it stops.
+        if is_tracked_window(hwnd.0 as isize) {
+            with_app("taskbar clearing", App::update_taskbar_clearing);
+        }
         if hwnd.0 as isize == tracker::foreground_window() {
             unsafe { SetTimer(Some(main_window()), FULLSCREEN_TIMER, SYNC_DELAY_MS, None) };
         }

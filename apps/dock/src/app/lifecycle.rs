@@ -257,6 +257,7 @@ pub fn run() -> Result<()> {
             fullscreen: false,
             fullscreen_settle: Default::default(),
             smart_hidden: false,
+            taskbar_cleared: false,
             roster,
             tracker: WindowTracker::default(),
             windows: Vec::new(),

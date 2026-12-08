@@ -414,7 +414,32 @@ impl App {
         {
             self.request_taskbar(rebuild)?;
         }
+        self.update_taskbar_clearing()?;
         self.update_smart_hiding()
+    }
+
+    /// Clears the taskbar while nothing fills its screen, and gives it back
+    /// its style once a window is maximized or full screen there.
+    pub(super) fn update_taskbar_clearing(&mut self) -> Result<()> {
+        if !self.config.taskbar_clear_on_desktop && !self.taskbar_cleared {
+            return Ok(());
+        }
+        let cleared = self.config.taskbar_clear_on_desktop
+            && !self.config.hides_automatically()
+            && !self.fullscreen
+            && !self.dock_monitor().is_some_and(|monitor| {
+                self.windows.iter().any(|window| {
+                    tracker::screen_rect(window.hwnd).is_some_and(|(rect, maximized)| {
+                        maximized && centered_in(rect, monitor.screen)
+                    })
+                })
+            });
+        if cleared != self.taskbar_cleared {
+            self.taskbar_cleared = cleared;
+            self.refresh()?;
+            self.render()?;
+        }
+        Ok(())
     }
 
     pub(super) fn set_session_locked(&mut self, locked: bool) -> Result<()> {
@@ -455,3 +480,10 @@ impl App {
 
 #[cfg(test)]
 mod tests;
+
+/// Whether `rect`'s center lies on `screen`: a maximized window reaches a few
+/// pixels past its own screen's edges, never to the middle of another.
+fn centered_in(rect: RECT, screen: RECT) -> bool {
+    let (x, y) = ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
+    x >= screen.left && x < screen.right && y >= screen.top && y < screen.bottom
+}

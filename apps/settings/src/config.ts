@@ -27,6 +27,7 @@ export interface Config {
   dockDensity: DockDensity;
   dockAutoHideSpeed: DockAutoHideSpeed;
   taskbarStyle?: TaskbarStyle;
+  taskbarClearOnDesktop?: boolean;
   taskbarColor?: string | null;
   showStart: boolean;
   showTrash: boolean;
@@ -58,6 +59,7 @@ export interface Config {
   /** Files, folders and apps on the menu bar shelf, in order. */
   menuBarShelf?: string[];
   menuBarShelfEnabled?: boolean;
+  menuShortcuts?: string[];
   showIndicators: boolean;
   showHoverLabels?: boolean;
   hoverLabelDelayMs?: number;

@@ -88,6 +88,7 @@ function fixture(section = "menubar", config = {}, save = async () => {}, galler
         case "wallpaper_selection": return typeof galleryNative.selection === "function" ? galleryNative.selection() : galleryNative.selection ?? null;
         case "apply_wallpaper": wallpaperCalls.push({ ...args }); return galleryNative.apply?.(args.id);
         case "pick_clock_target": clockPicks.push({ ...args }); return galleryNative.clockTarget ?? null;
+        case "pick_shelf_item": return galleryNative.shelfItem ?? null;
         case "default_config": return { ...base, autoHide: false, smartHide: true };
         case "set_config": calls.push({ ...args.patch }); return save(args.patch);
         default: throw new Error(`Unexpected native call: ${command}`);
@@ -302,6 +303,38 @@ test("the notifications button is opt-in and the clock target can be chosen and 
     await settle();
     assert.deepEqual(view.calls.at(-1), { menuBarClockTarget: null });
     assert.match(markup(), new RegExp(texts.en.clockTargetDefault));
+  } finally { unmount(); }
+});
+
+test("programs can be added to the top of the dock menu, reordered and removed", async () => {
+  const native = { shelfItem: "C:\\Apps\\Notes.lnk" };
+  const view = fixture("dock", { menuShortcuts: ["C:\\Apps\\Code.exe"] }, async () => {}, native);
+  const markup = () => renderToStaticMarkup(view.body());
+  const unmount = await view.mount();
+  try {
+    assert.match(markup(), /Code/);
+    view.button(texts.en.menuShortcutsAddButton);
+    await settle();
+    view.fire(60);
+    await settle();
+    assert.deepEqual(view.calls.at(-1), { menuShortcuts: ["C:\\Apps\\Code.exe", "C:\\Apps\\Notes.lnk"] });
+    assert.match(markup(), /Notes/);
+
+    // The same program twice is one shortcut.
+    native.shelfItem = "c:\\apps\\code.EXE";
+    view.button(texts.en.menuShortcutsAddButton);
+    await settle();
+    assert.equal(view.calls.length, 1);
+
+    view.button("↓");
+    view.fire(60);
+    await settle();
+    assert.deepEqual(view.calls.at(-1), { menuShortcuts: ["C:\\Apps\\Notes.lnk", "C:\\Apps\\Code.exe"] });
+
+    view.button(texts.en.menuShortcutsRemove);
+    view.fire(60);
+    await settle();
+    assert.deepEqual(view.calls.at(-1), { menuShortcuts: ["C:\\Apps\\Code.exe"] });
   } finally { unmount(); }
 });
 

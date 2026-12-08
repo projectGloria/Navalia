@@ -28,7 +28,7 @@ use windows::Win32::{
 
 use crate::{
     gfx::Gfx,
-    menu::{self, MenuItem, Pick, Placement},
+    menu::{self, MenuIcon, MenuItem, Pick, Placement},
     menubar::KnownApps,
     strings::text,
 };
@@ -376,7 +376,7 @@ fn pick_from_list(
                 label: label.replace('&', "&&"),
                 checked: false,
                 enabled: true,
-                icon,
+                icon: icon.map(MenuIcon::Image),
             }
         })
         .collect();

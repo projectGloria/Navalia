@@ -298,6 +298,8 @@ const CMD_FORGET_RECENT: u32 = 17;
 const CMD_END_TASK: u32 = 18;
 const CMD_HIDE_FIXED: u32 = 19;
 const CMD_WINDOW: u32 = 100;
+/// The user's shortcuts atop the dock menu (`Config::menu_shortcuts`).
+const CMD_SHORTCUT: u32 = 500;
 /// Jump list entries start here, after any window command.
 const CMD_JUMP: u32 = 1000;
 const MENU_WINDOWS: usize = 12;
@@ -711,6 +713,9 @@ pub(crate) struct App {
     fullscreen: bool,
     fullscreen_settle: visibility::FullscreenSettle,
     smart_hidden: bool,
+    /// The taskbar is drawn clear for now: `taskbar_clear_on_desktop` is on
+    /// and no window is maximized or full screen on its screen.
+    taskbar_cleared: bool,
     roster: Roster,
     tracker: WindowTracker,
     windows: Vec<TrackedWindow>,

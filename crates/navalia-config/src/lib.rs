@@ -78,6 +78,9 @@ pub struct Config {
     pub taskbar_style: TaskbarStyle,
     /// Optional `#rrggbb` tint/fill color for `Frosted` and `Opaque` taskbar styles.
     pub taskbar_color: Option<String>,
+    /// Draw the taskbar clear while no window is maximized or full screen on
+    /// its screen, and in `taskbar_style` once one is, so it joins that window.
+    pub taskbar_clear_on_desktop: bool,
     pub show_start: bool,
     pub show_trash: bool,
     pub show_downloads: bool,
@@ -146,6 +149,9 @@ pub struct Config {
     pub menu_bar_shelf: Vec<String>,
     /// Whether to display the shelf while retaining its saved items.
     pub menu_bar_shelf_enabled: bool,
+    /// Programs, shortcuts, files or folders the user added to the top of
+    /// the dock's right-click menu, in order, each shown with its icon.
+    pub menu_shortcuts: Vec<String>,
     /// Opt-in peripheral monitoring. Off means no accessory reader or queries.
     pub accessory_battery: bool,
     /// The dot under apps that have windows open.
@@ -460,6 +466,13 @@ impl Config {
             .map(|item| item.trim().to_owned())
             .filter(|item| !item.is_empty() && seen_shelf.insert(item.to_lowercase()))
             .collect();
+        let mut seen_shortcuts = std::collections::HashSet::new();
+        self.menu_shortcuts = self
+            .menu_shortcuts
+            .iter()
+            .map(|item| item.trim().to_owned())
+            .filter(|item| !item.is_empty() && seen_shortcuts.insert(item.to_lowercase()))
+            .collect();
         self.ai_usage_interval_minutes = self
             .ai_usage_interval_minutes
             .clamp(AI_USAGE_INTERVAL_RANGE.0, AI_USAGE_INTERVAL_RANGE.1);
@@ -501,6 +514,7 @@ impl Default for Config {
             dock_auto_hide_speed: DockAutoHideSpeed::Normal,
             taskbar_style: TaskbarStyle::Clear,
             taskbar_color: None,
+            taskbar_clear_on_desktop: false,
             show_start: true,
             show_trash: true,
             show_downloads: true,
@@ -527,6 +541,7 @@ impl Default for Config {
             menu_bar_tray_order: Vec::new(),
             menu_bar_shelf: Vec::new(),
             menu_bar_shelf_enabled: true,
+            menu_shortcuts: Vec::new(),
             menu_bar_clock_target: None,
             accessory_battery: false,
             show_indicators: true,
@@ -1274,6 +1289,25 @@ mod tests {
     }
 
     #[test]
+    fn menu_shortcuts_are_empty_unless_chosen_and_repeats_are_dropped()
+    -> Result<(), serde_json::Error> {
+        let older: Config = serde_json::from_str("{}")?;
+        assert!(older.menu_shortcuts.is_empty());
+        let chosen: Config = serde_json::from_str(
+            r#"{"menuShortcuts":["C:\\Apps\\Code.exe"," ","c:\\apps\\code.EXE","C:\\Apps\\Notes.lnk"]}"#,
+        )?;
+        let shortcuts = chosen.sanitized().menu_shortcuts;
+        assert_eq!(shortcuts, [r"C:\Apps\Code.exe", r"C:\Apps\Notes.lnk"]);
+        let saved = serde_json::to_string(&Config {
+            menu_shortcuts: shortcuts.clone(),
+            ..Config::default()
+        })?;
+        let back: Config = serde_json::from_str(&saved)?;
+        assert_eq!(back.menu_shortcuts, shortcuts);
+        Ok(())
+    }
+
+    #[test]
     fn the_clock_opens_notifications_and_the_bell_is_off_unless_chosen()
     -> Result<(), serde_json::Error> {
         let older: Config = serde_json::from_str(r#"{"iconSize":56}"#)?;
@@ -1538,6 +1572,15 @@ mod tests {
         })?)?;
         assert_eq!(round_trip.taskbar_style, TaskbarStyle::Opaque);
         assert_eq!(round_trip.taskbar_color.as_deref(), Some("#1e293b"));
+        Ok(())
+    }
+
+    #[test]
+    fn the_taskbar_keeps_its_style_on_the_desktop_unless_chosen() -> Result<(), serde_json::Error> {
+        let older: Config = serde_json::from_str("{}")?;
+        assert!(!older.taskbar_clear_on_desktop);
+        let chosen: Config = serde_json::from_str(r#"{"taskbarClearOnDesktop":true}"#)?;
+        assert!(chosen.taskbar_clear_on_desktop);
         Ok(())
     }
 

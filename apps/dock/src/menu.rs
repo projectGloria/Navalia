@@ -81,11 +81,20 @@ pub enum MenuItem {
         checked: bool,
         enabled: bool,
         /// Shown before the label in the drawn menu, as jump list entries.
-        icon: Option<IconImage>,
+        icon: Option<MenuIcon>,
     },
     /// The title of a section, such as a jump list's "Recent". Not selectable.
     Header(String),
     Separator,
+}
+
+/// The picture before a menu item's label.
+#[derive(Clone)]
+pub enum MenuIcon {
+    /// An app's own image, such as a jump list entry's.
+    Image(IconImage),
+    /// A symbol from the system icon font, drawn in the label's ink.
+    Glyph(char),
 }
 
 impl MenuItem {
@@ -96,6 +105,17 @@ impl MenuItem {
             checked: false,
             enabled: true,
             icon: None,
+        }
+    }
+
+    /// An action with a system icon font symbol before its label.
+    pub fn action_with_glyph(command: u32, label: impl Into<String>, glyph: char) -> Self {
+        Self::Action {
+            command,
+            label: label.into(),
+            checked: false,
+            enabled: true,
+            icon: Some(MenuIcon::Glyph(glyph)),
         }
     }
 }
@@ -747,7 +767,24 @@ impl Popup {
                     if let Some(selected) = &selected {
                         selected.SetIsVisible(false)?;
                     }
-                    if let Some(icon) = icon {
+                    if let Some(MenuIcon::Glyph(symbol)) = icon {
+                        for (visual, glyph_ink) in std::iter::once((&normal, ink))
+                            .chain(selected.iter().map(|s| (s, Ink::Light)))
+                        {
+                            let glyph =
+                                gfx.glyph_brush(&[(*symbol, 1.0)], scale * ICON / 18.0, glyph_ink)?;
+                            let group: ContainerVisual = visual.cast()?;
+                            add_sprite(
+                                &group.Children()?,
+                                glyph.brush.cast()?,
+                                px(INSET) + px(ICON_LEFT),
+                                top + ((row_height - glyph.height) / 2.0).round(),
+                                glyph.width,
+                                glyph.height,
+                            )?;
+                        }
+                    }
+                    if let Some(MenuIcon::Image(icon)) = icon {
                         let side = px(ICON);
                         // A white glyph made for a dark taskbar (Edge's tasks)
                         // takes the text's ink on a light menu; over the

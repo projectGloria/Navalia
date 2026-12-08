@@ -76,6 +76,7 @@ impl Fixture {
             fullscreen: false,
             fullscreen_settle: Default::default(),
             smart_hidden: false,
+            taskbar_cleared: false,
             roster: Roster::default(),
             tracker: WindowTracker::default(),
             windows: Vec::new(),
