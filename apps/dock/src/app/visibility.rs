@@ -407,6 +407,13 @@ impl App {
                 let _ = KillTimer(Some(self.visual), FULLSCREEN_TIMER);
             }
         }
+        if settling.is_none()
+            && !fullscreen
+            && !bar_fullscreen
+            && let Some(rebuild) = self.taskbar_deferred.take()
+        {
+            self.request_taskbar(rebuild)?;
+        }
         self.update_smart_hiding()
     }
 

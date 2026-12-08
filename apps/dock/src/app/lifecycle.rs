@@ -9,7 +9,7 @@ use navalia_shell::{
     power,
     recycle_bin::BinWatch,
     status,
-    system::downloads_folder,
+    system::{downloads_folder, primary_monitor},
     taskbar,
     tracker::{self, WindowTracker},
 };
@@ -251,6 +251,7 @@ pub fn run() -> Result<()> {
             appbar: AppBar::register(visual, APPBAR_CALLBACK),
             taskbar_worker: None,
             taskbar_retry: false,
+            taskbar_deferred: None,
             consent_window: None,
             taskbar_attempts: 0,
             fullscreen: false,
@@ -615,6 +616,11 @@ impl App {
             self.taskbar_retry |= rebuild;
             return Ok(());
         }
+        if self.fullscreen_in_front() {
+            // Wait for the game to leave; `update_fullscreen` resumes this.
+            *self.taskbar_deferred.get_or_insert(false) |= rebuild;
+            return Ok(());
+        }
         let window = self.visual.0 as isize;
         self.taskbar_attempts = self.taskbar_attempts.saturating_add(1);
         self.taskbar_worker = Some(
@@ -679,6 +685,13 @@ impl App {
             return Ok(());
         }
         self.taskbar_attempts = 0;
+        if rebuild && self.fullscreen_in_front() {
+            // A game went full screen while Explorer answered. Re-registering
+            // the appbar and recreating the topmost menu bar now would knock
+            // it out of exclusive full screen, so finish once it has left.
+            *self.taskbar_deferred.get_or_insert(false) = true;
+            return self.refresh();
+        }
         navalia_shell::tray::nudge_in_front();
         if rebuild {
             self.appbar = None;
@@ -689,6 +702,14 @@ impl App {
         }
         self.stage = None;
         self.refresh()
+    }
+
+    /// Whether a full-screen app covers the primary display or the dock's,
+    /// now or as last settled.
+    pub(super) fn fullscreen_in_front(&self) -> bool {
+        self.fullscreen
+            || primary_monitor()
+                .is_some_and(|monitor| tracker::foreground_is_fullscreen(monitor.screen))
     }
 
     pub(super) fn is_animating(&self) -> bool {

@@ -25,7 +25,8 @@ use windows::{
                 SMTO_ABORTIFHUNG, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, SWP_ASYNCWINDOWPOS,
                 SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
                 SWP_SHOWWINDOW, SendMessageTimeoutW, SetForegroundWindow, SetWindowPos,
-                ShowWindowAsync, SwitchToThisWindow, WM_CLOSE, WM_NULL, WS_EX_TOPMOST,
+                ShowWindowAsync, SwitchToThisWindow, WM_CLOSE, WM_NULL, WM_SYSCOMMAND,
+                WS_EX_TOPMOST,
             },
         },
     },
@@ -216,8 +217,27 @@ fn tap(keys: &[VIRTUAL_KEY]) {
     }
 }
 
+/// `SC_TASKLIST`: the system command Explorer's taskbar answers by toggling
+/// Start, as its own Start button does.
+const SC_TASKLIST: usize = 0xF130;
+
 /// Opens the Windows Start menu, exactly as the Windows key does.
+///
+/// A simulated Windows key is ignored on some systems (Start then never
+/// opened from the dock), so this asks Explorer's taskbar directly and only
+/// falls back to the key when that taskbar cannot be reached.
 pub fn open_start_menu() {
+    if let Some(tray) = crate::taskbar::explorer_tray() {
+        // Start takes the focus; let Explorer hand it over.
+        // SAFETY: Posts a scalar system command to Explorer's taskbar.
+        let posted = unsafe {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            PostMessageW(Some(tray), WM_SYSCOMMAND, WPARAM(SC_TASKLIST), LPARAM(0))
+        };
+        if posted.is_ok() {
+            return;
+        }
+    }
     tap(&[VK_LWIN]);
 }
 

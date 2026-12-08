@@ -702,6 +702,10 @@ pub(crate) struct App {
     appbar: Option<AppBar>,
     taskbar_worker: Option<thread::JoinHandle<()>>,
     taskbar_retry: bool,
+    /// A taskbar takeover held back while a full-screen app was in front, and
+    /// whether it owes a rebuild. Games in exclusive full screen lose it (and
+    /// with it their mouse input) when a topmost window or appbar changes.
+    taskbar_deferred: Option<bool>,
     consent_window: Option<(isize, u32)>,
     taskbar_attempts: u8,
     fullscreen: bool,
