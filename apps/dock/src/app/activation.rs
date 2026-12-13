@@ -551,8 +551,10 @@ impl App {
         let mut windowless = Vec::with_capacity(pairs.len());
         let mut pids = Vec::with_capacity(pairs.len());
         for (id, pid) in pairs {
-            running.push(id.clone());
-            windowless.push(id);
+            if !running.contains(&id) {
+                running.push(id.clone());
+                windowless.push(id);
+            }
             pids.push(pid);
         }
         (running, windowless, pids)
@@ -722,9 +724,17 @@ impl App {
             && last == foreground
             && at.elapsed() < std::time::Duration::from_millis(30)
         {
+            if !self.fullscreen {
+                self.update_fullscreen()?;
+            }
             return Ok(());
         }
         self.last_foreground_handled = Some((foreground, Instant::now()));
+        if let Some(bar) = &mut self.menubar
+            && let Err(error) = bar.refresh_input(&self.gfx)
+        {
+            navalia_shell::log::line(&format!("menu bar input language: {error:#}"));
+        }
         self.flights.retain(|flight| flight.is_current(foreground));
         if foreground != 0 && !already_tracked {
             return self.sync();

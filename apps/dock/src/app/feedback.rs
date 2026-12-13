@@ -495,7 +495,8 @@ impl App {
             return;
         }
         let until = until.or_else(|| {
-            (self.roster.is_running(&id) || tracker::is_running(&id))
+            self.roster
+                .is_running(&id)
                 .then_some(RUNNING_LAUNCH_HOPS * bounce::HOP_SECONDS)
         });
         self.bounces.entry(id).or_insert(Bounce {

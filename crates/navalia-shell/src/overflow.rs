@@ -7,8 +7,9 @@
 //! Every call here waits on Explorer: never use them on the UI thread.
 
 use std::{
+    collections::HashMap,
     hash::{DefaultHasher, Hash, Hasher},
-    sync::Arc,
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -16,7 +17,10 @@ use windows::{
     Win32::{
         Foundation::HWND,
         System::{
-            Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx},
+            Com::{
+                CLSCTX_INPROC_SERVER, CLSIDFromString, COINIT_MULTITHREADED, CoCreateInstance,
+                CoInitializeEx, CoTaskMemFree,
+            },
             Registry::{
                 HKEY, HKEY_CURRENT_USER, KEY_READ, REG_ROUTINE_FLAGS, RRF_RT_REG_BINARY,
                 RRF_RT_REG_SZ, RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
@@ -29,6 +33,7 @@ use windows::{
                 IUIAutomationInvokePattern, TreeScope_Descendants, UIA_AutomationIdPropertyId,
                 UIA_ButtonControlTypeId, UIA_ControlTypePropertyId, UIA_InvokePatternId,
             },
+            Shell::{KF_FLAG_DEFAULT, SHGetKnownFolderPath},
             WindowsAndMessaging::{FindWindowExW, FindWindowW, IsWindowVisible},
         },
     },
@@ -37,8 +42,8 @@ use windows::{
 
 use crate::{
     chevron::{self, ComGuard, XAML_HOST},
-    icons::IconImage,
-    imagery,
+    icons::{self, IconImage},
+    imagery, names,
     tray::{IconKey, TrayIcon},
 };
 
@@ -129,10 +134,12 @@ pub fn list() -> Vec<OverflowIcon> {
         return Vec::new();
     }
     let remembered = remembered();
+    let mut folder_cache: HashMap<String, Option<String>> = HashMap::new();
+    let mut desc_cache: HashMap<String, Option<String>> = HashMap::new();
     names
         .into_iter()
         .map(|name| {
-            let mut known: Vec<_> = remembered
+            let mut known: Vec<&Remembered> = remembered
                 .iter()
                 .filter(|entry| same_tip(&entry.tip, &name))
                 .collect();
@@ -142,11 +149,16 @@ pub fn list() -> Vec<OverflowIcon> {
                     .filter(|entry| same_tip_prefix(&entry.tip, &name))
                     .collect();
             }
+            if known.is_empty() {
+                known = match_without_tip(&remembered, &name, &mut folder_cache, &mut desc_cache);
+            }
             OverflowIcon {
-                programs: known.iter().map(|entry| entry.program.clone()).collect(),
+                programs: known.iter().map(|entry| entry.program_key()).collect(),
                 paths: known.iter().map(|entry| entry.path.clone()).collect(),
                 pid: 0,
-                image: known.iter().find_map(|entry| entry.picture()),
+                image: known
+                    .iter()
+                    .find_map(|entry| entry.picture(&mut folder_cache)),
                 name,
             }
         })
@@ -178,32 +190,36 @@ pub fn show_menu(name: &str) -> bool {
 fn click(name: &str, action: impl Fn(&IUIAutomationElement) -> Result<()>) -> bool {
     // The app may come to the front, as it does when the taskbar is clicked.
     crate::launcher::allow_foreground();
-    with_buttons(|button| {
+    let mut prefix_match: Option<IUIAutomationElement> = None;
+    let exact = with_buttons(|button| {
         // SAFETY: A live element; COM is initialized by `with_buttons`.
-        if same_tip(&unsafe { button.CurrentName()? }.to_string(), name) {
+        let button_name = unsafe { button.CurrentName()? }.to_string();
+        if same_tip(&button_name, name) {
             action(button)?;
             return Ok(true);
         }
-        Ok(false)
-    })
-    .and_then(|found| {
-        if found {
-            Ok(true)
-        } else {
-            with_buttons(|button| {
-                // SAFETY: A live element; COM is initialized by `with_buttons`.
-                if same_tip_prefix(&unsafe { button.CurrentName()? }.to_string(), name) {
-                    action(button)?;
-                    return Ok(true);
-                }
-                Ok(false)
-            })
+        if prefix_match.is_none() && same_tip_prefix(&button_name, name) {
+            prefix_match = Some(button.clone());
         }
-    })
-    .unwrap_or_else(|error| {
-        crate::log::line(&format!("hidden icon click: {error}"));
-        false
-    })
+        Ok(false)
+    });
+    match exact {
+        Ok(true) => true,
+        Ok(false) => {
+            if let Some(button) = prefix_match {
+                action(&button).map(|()| true).unwrap_or_else(|error| {
+                    crate::log::line(&format!("hidden icon click: {error}"));
+                    false
+                })
+            } else {
+                false
+            }
+        }
+        Err(error) => {
+            crate::log::line(&format!("hidden icon click: {error}"));
+            false
+        }
+    }
 }
 
 /// Runs `visit` on each icon until it returns `true`.
@@ -322,14 +338,27 @@ pub fn same_tip(a: &str, b: &str) -> bool {
     a.split_whitespace().eq(b.split_whitespace()) && !a.trim().is_empty()
 }
 
-/// Leading app-name segment of a tooltip before `" - "`, `": "`, or a line break.
+/// Leading app-name segment of a tooltip before `" - "`, `" — "`, `" – "`,
+/// `": "`, a version suffix (`" v1..."`), or a line break.
 fn tip_prefix(tip: &str) -> &str {
     let first_line = tip.lines().next().unwrap_or("").trim();
-    let end = [first_line.find(" - "), first_line.find(": ")]
-        .into_iter()
-        .flatten()
-        .min()
-        .unwrap_or(first_line.len());
+    let version = first_line.find(" v").filter(|&i| {
+        first_line[i + 2..]
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_digit())
+    });
+    let end = [
+        first_line.find(" - "),
+        first_line.find(" \u{2014} "),
+        first_line.find(" \u{2013} "),
+        first_line.find(": "),
+        version,
+    ]
+    .into_iter()
+    .flatten()
+    .min()
+    .unwrap_or(first_line.len());
     first_line[..end].trim()
 }
 
@@ -337,20 +366,174 @@ fn tip_prefix(tip: &str) -> &str {
 fn same_tip_prefix(a: &str, b: &str) -> bool {
     let pa = tip_prefix(a);
     let pb = tip_prefix(b);
-    !pa.is_empty() && pa == pb
+    !pa.is_empty() && pa.eq_ignore_ascii_case(pb)
+}
+
+/// Well-known Windows shell tray icon GUIDs that register with an empty
+/// `InitialTooltip` in `NotifyIconSettings`.
+const WINDOWS_SECURITY_GUID: &str = "{BA82E2DC-F405-47AD-B032-CF0FAA0E3933}";
+const WINDOWS_UPDATE_GUID: &str = "{7820AE78-23E3-4229-82C1-E41CB67D5B9C}";
+
+fn snapshot_cache() -> &'static Mutex<HashMap<String, (u64, IconImage)>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, (u64, IconImage)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn resolve_known_folder_path(
+    raw: &str,
+    cache: &mut HashMap<String, Option<String>>,
+) -> Option<String> {
+    if !raw.starts_with('{') {
+        return Some(raw.to_owned());
+    }
+    let close = raw.find('}')?;
+    let guid_str = &raw[..=close];
+    let rest = raw[close + 1..].trim_start_matches('\\');
+    let base = cache
+        .entry(guid_str.to_ascii_uppercase())
+        .or_insert_with(|| {
+            // SAFETY: CLSIDFromString parses a `{GUID}` string; SHGetKnownFolderPath
+            // returns a CoTaskMem-allocated UTF-16 path freed below.
+            unsafe {
+                let guid = CLSIDFromString(&HSTRING::from(guid_str)).ok()?;
+                let ptr = SHGetKnownFolderPath(&guid, KF_FLAG_DEFAULT, None).ok()?;
+                let text = ptr.to_string().ok();
+                CoTaskMemFree(Some(ptr.as_ptr().cast()));
+                text
+            }
+        })
+        .clone()?;
+    if rest.is_empty() {
+        Some(base)
+    } else {
+        Some(format!("{}\\{rest}", base.trim_end_matches('\\')))
+    }
+}
+
+fn match_without_tip<'a>(
+    remembered: &'a [Remembered],
+    name: &str,
+    folder_cache: &mut HashMap<String, Option<String>>,
+    desc_cache: &mut HashMap<String, Option<String>>,
+) -> Vec<&'a Remembered> {
+    let lower_name = name.to_lowercase();
+    let prefix = tip_prefix(name).to_lowercase();
+
+    // 1. Match well-known Explorer/Windows system icons by IconGuid when tooltip
+    // clearly refers to them (e.g. Windows Update, Windows Security).
+    if lower_name.contains("windows update") || lower_name.contains("restart required") {
+        let hits: Vec<_> = remembered
+            .iter()
+            .filter(|entry| entry.guid.eq_ignore_ascii_case(WINDOWS_UPDATE_GUID))
+            .collect();
+        if !hits.is_empty() {
+            return hits;
+        }
+    }
+    if lower_name.contains("windows security") {
+        let hits: Vec<_> = remembered
+            .iter()
+            .filter(|entry| {
+                entry.guid.eq_ignore_ascii_case(WINDOWS_SECURITY_GUID)
+                    || entry.program == "securityhealthsystray.exe"
+            })
+            .collect();
+        if !hits.is_empty() {
+            return hits;
+        }
+    }
+
+    if prefix.is_empty() {
+        return Vec::new();
+    }
+
+    // 2. Match executable file stem (fast, no disk I/O): covers apps that
+    // register with an empty `InitialTooltip` (Discord, Ollama, Claude, etc.).
+    let stem_hits: Vec<_> = remembered
+        .iter()
+        .filter(|entry| {
+            let stem = entry.program.strip_suffix(".exe").unwrap_or(&entry.program);
+            stem.len() >= 3
+                && entry.program != "explorer.exe"
+                && (prefix == stem || prefix.starts_with(stem) || stem.starts_with(&prefix))
+        })
+        .collect();
+    if !stem_hits.is_empty() {
+        return stem_hits;
+    }
+
+    // 3. Match executable FileDescription (e.g. localized Windows Security,
+    // third-party apps whose exe name differs from their tooltip).
+    let mut desc_hits = Vec::new();
+    for entry in remembered {
+        if entry.program == "explorer.exe" {
+            continue;
+        }
+        let Some(resolved) = resolve_known_folder_path(&entry.path, folder_cache) else {
+            continue;
+        };
+        let desc = desc_cache
+            .entry(resolved.clone())
+            .or_insert_with(|| names::file_description(&resolved).map(|d| d.to_lowercase()));
+        let Some(desc) = desc.as_deref() else {
+            continue;
+        };
+        if !desc.is_empty() && (desc.starts_with(&prefix) || prefix.starts_with(desc)) {
+            desc_hits.push(entry);
+        }
+    }
+    desc_hits
 }
 
 struct Remembered {
+    id: String,
     key: String,
     tip: String,
+    guid: String,
     program: String,
     path: String,
 }
 
 impl Remembered {
-    fn picture(&self) -> Option<IconImage> {
-        let bytes = read_value(&self.key, w!("IconSnapshot"), RRF_RT_REG_BINARY)?;
-        imagery::decode(&bytes, PICTURE_SIDE, PICTURE_PIXELS)
+    /// Explorer-hosted system tray icons (like Windows Update) share
+    /// `explorer.exe`. Give them a distinct key so `KnownApps` (which excludes
+    /// `explorer.exe`) never hides them and `for_bar` can identify them.
+    fn program_key(&self) -> String {
+        if self.program == "explorer.exe" {
+            if !self.guid.is_empty() {
+                format!("explorer:{}", self.guid.to_lowercase())
+            } else {
+                format!("explorer:{}", self.id)
+            }
+        } else {
+            self.program.clone()
+        }
+    }
+
+    fn picture(&self, folder_cache: &mut HashMap<String, Option<String>>) -> Option<IconImage> {
+        if let Some(bytes) = read_value(&self.key, w!("IconSnapshot"), RRF_RT_REG_BINARY) {
+            let mut hasher = DefaultHasher::new();
+            bytes.hash(&mut hasher);
+            let digest = hasher.finish();
+            if let Ok(cache) = snapshot_cache().lock()
+                && let Some((cached_digest, image)) = cache.get(&self.id)
+                && *cached_digest == digest
+            {
+                return Some(image.clone());
+            }
+            if let Some(image) = imagery::decode(&bytes, PICTURE_SIDE, PICTURE_PIXELS) {
+                if let Ok(mut cache) = snapshot_cache().lock() {
+                    if cache.len() >= 128 {
+                        cache.clear();
+                    }
+                    cache.insert(self.id.clone(), (digest, image.clone()));
+                }
+                return Some(image);
+            }
+        }
+        // Fallback: extract the icon directly from the resolved executable path.
+        let resolved = resolve_known_folder_path(&self.path, folder_cache)?;
+        icons::load_icon(&resolved, PICTURE_SIDE).ok()
     }
 }
 
@@ -389,10 +572,15 @@ fn remembered() -> Vec<Remembered> {
                 break;
             }
             let id = String::from_utf16_lossy(&name[..len as usize]);
-            let key = format!(r"{REMEMBERED}\{id}");
-            if let Some(path) = read_text(&key, w!("ExecutablePath")) {
+            let subkey = HSTRING::from(&id);
+            if let Some(path) = read_text_from(root, &subkey, w!("ExecutablePath")) {
+                let tip = read_text_from(root, &subkey, w!("InitialTooltip")).unwrap_or_default();
+                let guid = read_text_from(root, &subkey, w!("IconGuid")).unwrap_or_default();
+                let key = format!(r"{REMEMBERED}\{id}");
                 entries.push(Remembered {
-                    tip: read_text(&key, w!("InitialTooltip")).unwrap_or_default(),
+                    id,
+                    tip,
+                    guid,
                     key,
                     // The folder may be a known-folder GUID; the name is enough.
                     program: path.rsplit('\\').next().unwrap_or_default().to_lowercase(),
@@ -414,8 +602,8 @@ pub(crate) fn programs_without_tip() -> Vec<String> {
         .collect()
 }
 
-fn read_text(key: &str, value: PCWSTR) -> Option<String> {
-    let bytes = read_value(key, value, RRF_RT_REG_SZ)?;
+fn read_text_from(root: HKEY, subkey: &HSTRING, value: PCWSTR) -> Option<String> {
+    let bytes = read_value_from(root, subkey, value, RRF_RT_REG_SZ)?;
     let wide: Vec<u16> = bytes
         .as_chunks::<2>()
         .0
@@ -427,26 +615,26 @@ fn read_text(key: &str, value: PCWSTR) -> Option<String> {
 }
 
 fn read_value(key: &str, value: PCWSTR, kind: REG_ROUTINE_FLAGS) -> Option<Vec<u8>> {
-    let key = HSTRING::from(key);
+    read_value_from(HKEY_CURRENT_USER, &HSTRING::from(key), value, kind)
+}
+
+fn read_value_from(
+    root: HKEY,
+    subkey: &HSTRING,
+    value: PCWSTR,
+    kind: REG_ROUTINE_FLAGS,
+) -> Option<Vec<u8>> {
     let mut size = 0u32;
     // SAFETY: The first call only asks for the size; the second writes at
     // most that many bytes into a buffer of that size.
     unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            &key,
-            value,
-            kind,
-            None,
-            None,
-            Some(&mut size),
-        )
-        .ok()
-        .ok()?;
+        RegGetValueW(root, subkey, value, kind, None, None, Some(&mut size))
+            .ok()
+            .ok()?;
         let mut bytes = vec![0u8; size as usize];
         RegGetValueW(
-            HKEY_CURRENT_USER,
-            &key,
+            root,
+            subkey,
             value,
             kind,
             None,

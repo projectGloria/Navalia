@@ -129,7 +129,17 @@ pub(super) fn run_outside(outside: Outside) {
                     .and_then(|hwnd| app.activating(vec![*hwnd])))
             });
         }
-        Outside::Open(id) => submit(ShellAction::Open { id }),
+        Outside::Open(id) => {
+            // Grant foreground activation rights on the UI thread immediately
+            // on click so the launched app comes straight to the front.
+            // SAFETY: Process-wide Win32 flag; failure is harmless.
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
+                    windows::Win32::UI::WindowsAndMessaging::ASFW_ANY,
+                );
+            }
+            submit(ShellAction::Open { id });
+        }
         Outside::MenuBar(launch) => {
             let _ = std::thread::Builder::new()
                 .name("navalia-menubar-launch".into())
@@ -254,10 +264,18 @@ pub(super) fn run_outside(outside: Outside) {
                 chosen
                     .and_then(|command| command.checked_sub(1))
                     .and_then(|index| layouts.get(index as usize)),
-            ) && let Err(error) = context.request(layout.handle)
-            {
-                navalia_shell::log::line(&format!("cambiar teclado: {error}"));
-                shell_work::notify_not_started();
+            ) {
+                if let Err(error) = context.request(layout.handle) {
+                    navalia_shell::log::line(&format!("cambiar teclado: {error}"));
+                    shell_work::notify_not_started();
+                } else {
+                    with_app("input language recheck", |app| {
+                        if let Some(bar) = &mut app.menubar {
+                            bar.schedule_input_recheck();
+                        }
+                        Ok(())
+                    });
+                }
             }
             menu_bar_refresh();
         }

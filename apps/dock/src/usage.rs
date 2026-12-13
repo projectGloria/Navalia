@@ -809,36 +809,41 @@ fn merge(previous: &mut ProviderUsage, fetched: ProviderUsage) {
 }
 
 fn fetch_all(active: ActiveProviders) -> Snapshot {
-    let client = std::cell::OnceCell::new();
-    let get_client = || {
-        client
-            .get_or_init(|| {
-                Client::new(concat!("Navalia/", env!("CARGO_PKG_VERSION"), " (usage)"))
-                    .ok()
-                    .map(|client| {
-                        client
-                            .with_https_only(true)
-                            .with_timeout(Duration::from_secs(6))
-                    })
-            })
-            .as_ref()
+    let fetch_one = |provider: Provider| -> ProviderUsage {
+        let make_client = || {
+            Client::new(concat!("Navalia/", env!("CARGO_PKG_VERSION"), " (usage)"))
+                .ok()
+                .map(|client| {
+                    client
+                        .with_https_only(true)
+                        .with_timeout(Duration::from_secs(6))
+                })
+        };
+        match provider {
+            Provider::Claude => make_client().map_or_else(unavailable, |c| fetch_claude(&c)),
+            Provider::Codex => make_client().map_or_else(unavailable, |c| fetch_codex(&c)),
+            Provider::Antigravity => fetch_antigravity().unwrap_or_else(unavailable),
+            Provider::Gemini => make_client().map_or_else(unavailable, |c| fetch_gemini(&c)),
+            Provider::OpenCode => make_client().map_or_else(unavailable, |c| fetch_opencode(&c)),
+            Provider::Zai => make_client().map_or_else(unavailable, |c| fetch_zai(&c)),
+        }
     };
-    Snapshot {
-        providers: std::array::from_fn(|index| {
-            let provider = Provider::ALL[index];
-            if !active.has(provider) {
-                return ProviderUsage::default();
+    let mut results: [ProviderUsage; Provider::ALL.len()] =
+        std::array::from_fn(|_| ProviderUsage::default());
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = Provider::ALL
+            .into_iter()
+            .enumerate()
+            .filter(|(_, provider)| active.has(*provider))
+            .map(|(index, provider)| (index, scope.spawn(move || fetch_one(provider))))
+            .collect();
+        for (index, handle) in handles {
+            if let Ok(usage) = handle.join() {
+                results[index] = usage;
             }
-            match provider {
-                Provider::Claude => get_client().map_or_else(unavailable, fetch_claude),
-                Provider::Codex => get_client().map_or_else(unavailable, fetch_codex),
-                Provider::Antigravity => fetch_antigravity().unwrap_or_else(unavailable),
-                Provider::Gemini => get_client().map_or_else(unavailable, fetch_gemini),
-                Provider::OpenCode => get_client().map_or_else(unavailable, fetch_opencode),
-                Provider::Zai => get_client().map_or_else(unavailable, fetch_zai),
-            }
-        }),
-    }
+        }
+    });
+    Snapshot { providers: results }
 }
 
 fn has_any_local_source(targets: ActiveProviders) -> bool {

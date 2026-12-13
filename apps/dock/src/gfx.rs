@@ -113,6 +113,13 @@ struct TextFormatKey {
     rtl: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct CountBrushKey {
+    count: usize,
+    scale_bits: u32,
+    color: [u8; 4],
+}
+
 #[derive(Clone)]
 pub struct Gfx {
     pub compositor: Compositor,
@@ -124,6 +131,8 @@ pub struct Gfx {
     formats: Rc<RefCell<HashMap<TextFormatKey, IDWriteTextFormat>>>,
     /// The bundled digits (see `count_font`), loaded for the first count.
     count_font: Rc<OnceCell<Option<IDWriteFontCollection>>>,
+    count_formats: Rc<RefCell<HashMap<u32, IDWriteTextFormat>>>,
+    count_brushes: Rc<RefCell<HashMap<CountBrushKey, LabelBrush>>>,
     device_replaced: Arc<AtomicBool>,
     on_error: Option<fn(&anyhow::Error)>,
 }
@@ -171,6 +180,8 @@ impl Gfx {
             dwrite: unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? },
             formats: Rc::new(RefCell::new(HashMap::new())),
             count_font: Rc::new(OnceCell::new()),
+            count_formats: Rc::new(RefCell::new(HashMap::new())),
+            count_brushes: Rc::new(RefCell::new(HashMap::new())),
             device_replaced,
             on_error: None,
         })
@@ -766,25 +777,47 @@ impl Gfx {
         scale: f32,
         color: windows::UI::Color,
     ) -> Result<LabelBrush> {
-        let fonts = self.count_font.get_or_init(|| {
-            load_count_font(&self.dwrite)
-                .inspect_err(|error| {
-                    navalia_shell::log::line(&format!("window count font: {error}"));
-                })
-                .ok()
-        });
+        let scale_bits = (scale * 100.0).round() as u32;
+        let key = CountBrushKey {
+            count,
+            scale_bits,
+            color: [color.A, color.R, color.G, color.B],
+        };
+        if let Some(cached) = self.count_brushes.borrow().get(&key) {
+            return Ok(cached.clone());
+        }
+        let format = if let Some(cached) = self.count_formats.borrow().get(&scale_bits) {
+            cached.clone()
+        } else {
+            let fonts = self.count_font.get_or_init(|| {
+                load_count_font(&self.dwrite)
+                    .inspect_err(|error| {
+                        navalia_shell::log::line(&format!("window count font: {error}"));
+                    })
+                    .ok()
+            });
+            // SAFETY: Strings and font collection stay alive for the call.
+            let created = unsafe {
+                self.dwrite.CreateTextFormat(
+                    COUNT_FONT,
+                    fonts.as_ref(),
+                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    16.0 * scale,
+                    w!(""),
+                )?
+            };
+            let mut formats = self.count_formats.borrow_mut();
+            if formats.len() >= 16 {
+                formats.clear();
+            }
+            formats.insert(scale_bits, created.clone());
+            created
+        };
         let utf16: Vec<u16> = count.to_string().encode_utf16().collect();
         // SAFETY: Strings and structures passed to each call remain alive for its duration.
         let (layout, metrics) = unsafe {
-            let format = self.dwrite.CreateTextFormat(
-                COUNT_FONT,
-                fonts.as_ref(),
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                16.0 * scale,
-                w!(""),
-            )?;
             let layout = self
                 .dwrite
                 .CreateTextLayout(&utf16, &format, 4096.0, 256.0)?;
@@ -824,11 +857,17 @@ impl Gfx {
             }
             Ok(())
         })?;
-        Ok(LabelBrush {
+        let label = LabelBrush {
             brush,
             width,
             height,
-        })
+        };
+        let mut cache = self.count_brushes.borrow_mut();
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        cache.insert(key, label.clone());
+        Ok(label)
     }
 
     /// Shared temporary app tile while a shell icon is loading or unavailable.

@@ -102,6 +102,9 @@ const BLUETOOTH_CHANGED: u32 = WM_APP + 34;
 const TRAY_ICONS_CHANGED: u32 = WM_APP + 35;
 pub(crate) const HIDDEN_ICONS_KEY: &str = "hidden_icons";
 const TRAY_DRAG_TIMER: usize = 8;
+const INPUT_LANG_TIMER: usize = 9;
+const INPUT_LANG_CHECK_MS: u32 = 400;
+const INPUT_LANG_RECHECK_MS: u32 = 60;
 const VOLUME_TIMER: usize = 4;
 /// The system monitor's samples (issue #64): every 2 s while it shows, and
 /// a first one soon after it appears.
@@ -801,7 +804,7 @@ pub struct MenuBar {
     /// Held for their callbacks; dropping them unsubscribes.
     _network: Option<NetworkWatch>,
     /// Hears when apps start or stop using the microphone or camera.
-    privacy_watch: Option<RegistryWatch>,
+    privacy_watch: Option<status::PrivacyWatch>,
     /// Windows' taskbar preferences, including the battery percentage.
     settings_watch: Option<RegistryWatch>,
     /// Search uses its own Windows preference key.
@@ -918,6 +921,7 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
         WM_TIMER if w.0 == TRAY_DRAG_TIMER => app::menu_bar_tray_tick(),
         WM_TIMER if w.0 == VOLUME_TIMER => app::menu_bar_volume_flush(),
         WM_TIMER if w.0 == MONITOR_TIMER => app::menu_bar_monitor_tick(),
+        WM_TIMER if w.0 == INPUT_LANG_TIMER => app::menu_bar_refresh_input(),
         WM_CAPTURECHANGED => {
             // Avoid reentering the app borrow inside Set/ReleaseCapture.
             unsafe {

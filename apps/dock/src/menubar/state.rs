@@ -290,6 +290,45 @@ impl MenuBar {
         self.apply_look(gfx, look)
     }
 
+    pub fn refresh_input(&mut self, gfx: &Gfx) -> Result<()> {
+        if self.defer_if_hidden() {
+            return Ok(());
+        }
+        let input = system::input_language();
+        self.sync_input_timer(input.is_some());
+        let Some(mut look) = self.look.clone() else {
+            return self.refresh(gfx);
+        };
+        if look.input == input {
+            return Ok(());
+        }
+        look.input = input;
+        self.apply_look(gfx, look)
+    }
+
+    pub fn schedule_input_recheck(&self) {
+        // SAFETY: Timer belongs to this live window on the UI thread.
+        unsafe {
+            let _ = SetTimer(
+                Some(self.hwnd),
+                INPUT_LANG_TIMER,
+                INPUT_LANG_RECHECK_MS,
+                None,
+            );
+        }
+    }
+
+    pub(super) fn sync_input_timer(&self, has_input: bool) {
+        // SAFETY: Timer belongs to this live window on the UI thread.
+        unsafe {
+            if has_input && self.shown() && !self.session_locked {
+                let _ = SetTimer(Some(self.hwnd), INPUT_LANG_TIMER, INPUT_LANG_CHECK_MS, None);
+            } else {
+                let _ = KillTimer(Some(self.hwnd), INPUT_LANG_TIMER);
+            }
+        }
+    }
+
     pub(super) fn update_status(&mut self) {
         self.status = Status {
             bluetooth_on: self
@@ -332,6 +371,10 @@ impl MenuBar {
                 let _ = KillTimer(Some(self.hwnd), CLOCK_TIMER);
             }
             self.clock_timer = false;
+        }
+        // SAFETY: Timer belongs to this live window on the UI thread.
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), INPUT_LANG_TIMER);
         }
     }
 
@@ -462,6 +505,7 @@ impl MenuBar {
                 .map(|item| self.shelf_tray_icon(item).cloned())
                 .collect(),
         };
+        self.sync_input_timer(look.input.is_some());
         self.apply_look(gfx, look)
     }
 
@@ -511,27 +555,37 @@ impl MenuBar {
             && !self.batch_updates
             && let (Some(slot), Some(lines)) = (&mut self.monitor_slot, &next)
         {
+            let prev = self.look.as_ref().and_then(|look| look.monitor.as_ref());
             let ink = if slot.dark_ink { Ink::Dark } else { Ink::Light };
             let px = |logical: f32| (logical * slot.scale).round();
-            let brushes = [
-                gfx.text_brush_sized(&lines[0], slot.scale, MONITOR_FONT, false, ink)?,
-                gfx.text_brush_sized(&lines[1], slot.scale, MONITOR_FONT, false, ink)?,
-                gfx.text_brush_sized(&lines[2], slot.scale, MONITOR_FONT, false, ink)?,
-                gfx.text_brush_sized(&lines[3], slot.scale, MONITOR_FONT, false, ink)?,
-            ];
-            let w0 = brushes[0].width.max(brushes[1].width);
-            let w1 = brushes[2].width.max(brushes[3].width);
-            if w0 <= slot.max_widths[0] && w1 <= slot.max_widths[1] {
+            let mut updated: [Option<LabelBrush>; 4] = [None, None, None, None];
+            let mut fits = true;
+            for (index, line) in lines.iter().enumerate() {
+                if prev.is_some_and(|old| old[index] == *line) {
+                    continue;
+                }
+                let brush = gfx.text_brush_sized(line, slot.scale, MONITOR_FONT, false, ink)?;
+                if brush.width > slot.max_widths[index / 2] {
+                    fits = false;
+                    break;
+                }
+                updated[index] = Some(brush);
+            }
+            if fits {
                 let mut left = slot.right;
                 for column in [1, 0] {
                     left -= slot.max_widths[column];
-                    for (row, brush) in brushes[column * 2..column * 2 + 2].iter().enumerate() {
+                    for row in 0..2 {
+                        let idx = column * 2 + row;
+                        let Some(brush) = &updated[idx] else {
+                            continue;
+                        };
                         let top = if row == 0 {
                             slot.bar_y + slot.height / 2.0 - brush.height + px(MONITOR_TUCK)
                         } else {
                             slot.bar_y + slot.height / 2.0 - px(MONITOR_TUCK)
                         };
-                        let visual = &slot.visuals[column * 2 + row];
+                        let visual = &slot.visuals[idx];
                         visual.SetSize(Vector2 {
                             X: brush.width,
                             Y: brush.height,

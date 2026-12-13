@@ -110,11 +110,13 @@ impl App {
         // Only arm leave tracking once per hover/capture cycle instead of on
         // every pixel move.
         self.track_leave()?;
-        if self.defer_render {
-            self.render_dirty = true;
+        if static_dock && hovering_already && next_hovered == self.hovered {
             return Ok(());
         }
-        if static_dock && hovering_already && next_hovered == self.hovered {
+        // Coalesce high-rate WM_MOUSEMOVE bursts to one VSync-paced frame in
+        // `message_loop` instead of running `Scene::apply` on every mouse tick.
+        if self.defer_render || (hovering_already && !static_dock) {
+            self.render_dirty = true;
             return Ok(());
         }
         self.render()
@@ -221,7 +223,9 @@ impl App {
             unsafe {
                 let _ = KillTimer(Some(self.input), super::WINDOW_PREVIEW_TIMER);
                 SetCapture(self.input);
-                SetTimer(Some(self.input), DRAG_TIMER, DRAG_POLL_MS, None);
+                if draggable {
+                    SetTimer(Some(self.input), DRAG_TIMER, DRAG_POLL_MS, None);
+                }
             }
         }
         Ok(false)
@@ -332,7 +336,7 @@ impl App {
         {
             return Some(previews);
         }
-        if windows.is_empty() && !app_exists(&id) {
+        if windows.is_empty() && !id.starts_with("shell:") && !app_exists(&id) {
             // Uninstalled while the dock was running: it leaves the dock
             // instead of failing to open.
             if self.prune_missing_apps() {

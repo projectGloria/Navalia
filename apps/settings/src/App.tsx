@@ -292,10 +292,21 @@ export function App() {
     return () => { alive = false; };
   }, [activeLanguage]);
 
+  const localeTag = config?.language === "auto" || !config ? navigator.language : config.language;
+  const durationFormatRef = useRef<{ locale: string; fmt: Intl.NumberFormat } | null>(null);
+  if (durationFormatRef.current?.locale !== localeTag) {
+    durationFormatRef.current = { locale: localeTag, fmt: new Intl.NumberFormat(localeTag) };
+  }
+  const durationFormat = durationFormatRef.current.fmt;
+  const appWindowRef = useRef<ReturnType<typeof getCurrentWindow> | null>(null);
+  if (!appWindowRef.current) {
+    appWindowRef.current = getCurrentWindow();
+  }
+  const appWindow = appWindowRef.current;
+
   if (!config) return <div className="window" />;
   const language = activeLanguage;
   const t = textsFor(language);
-  const durationFormat = new Intl.NumberFormat(config.language === "auto" ? navigator.language : config.language);
   const chooseFolder = () => {
     pickFolder(config.shortcutsFolder)
       .then((folder) => folder && update({ shortcutsFolder: folder }))
@@ -347,7 +358,6 @@ export function App() {
     detail: theme === "auto" || theme === "frosted" || theme === "liquidGlass" ? t.themeAutoDetail : undefined,
     preview: <ThemePreview appearance={theme} wallpaper={wallpaper} />,
   })) : [];
-  const appWindow = getCurrentWindow();
   const waiting = pendingUpdate(updateState);
   // An update the user asked for keeps its banner even after "Later".
   const showBanner =
@@ -967,11 +977,12 @@ export function App() {
                   />
                 </SubRow>
               </Card>
-              {config.aiUsage ? (
+              {config.aiUsage ? (() => {
+                const enabledProviders = new Set(config.aiUsageProviders ?? DEFAULT_AI_PROVIDERS);
+                return (
                 <Card title={t.aiToolsList}>
                   {AI_PROVIDERS.map((provider) => {
-                    const enabled = new Set(config.aiUsageProviders ?? DEFAULT_AI_PROVIDERS);
-                    const checked = enabled.has(provider);
+                    const checked = enabledProviders.has(provider);
                     const name = aiProviderName(t, provider);
                     return (
                       <Row key={provider} icon={<AiProviderBadge provider={provider} />} label={name}>
@@ -979,10 +990,11 @@ export function App() {
                           label={name}
                           checked={checked}
                           onChange={(on) => {
-                            if (on) enabled.add(provider);
-                            else enabled.delete(provider);
+                            const next = new Set(enabledProviders);
+                            if (on) next.add(provider);
+                            else next.delete(provider);
                             update({
-                              aiUsageProviders: AI_PROVIDERS.filter((item) => enabled.has(item)),
+                              aiUsageProviders: AI_PROVIDERS.filter((item) => next.has(item)),
                             });
                           }}
                         />
@@ -990,7 +1002,8 @@ export function App() {
                     );
                   })}
                 </Card>
-              ) : null}
+                );
+              })() : null}
             </>
           ) : (
             <>

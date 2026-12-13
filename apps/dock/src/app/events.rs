@@ -106,24 +106,20 @@ pub(super) unsafe extern "system" fn on_win_event(
             with_app("active window", App::on_foreground_changed);
         }
     } else if event == EVENT_OBJECT_LOCATIONCHANGE {
-        // Only the foreground top-level window matters. Ignore child controls,
-        // carets and background animations, and coalesce resize bursts using
-        // the existing full-screen timer, without enumerating apps or polling.
+        // Ignore child controls, carets and background animations, and coalesce
+        // move/resize bursts through `FULLSCREEN_TIMER` (which also updates
+        // taskbar clearing and smart hiding) instead of scanning all windows on
+        // every drag pixel.
         if child != 0 {
             return;
         }
-        // A window maximized, restored or dragged out of maximized: the
-        // taskbar clears or fills at once. The full-screen timer below
-        // restarts with every move of a drag and fires only once it stops.
-        if is_tracked_window(hwnd.0 as isize) {
-            with_app("taskbar clearing", App::update_taskbar_clearing);
-        }
-        if hwnd.0 as isize == tracker::foreground_window() {
+        let raw = hwnd.0 as isize;
+        let tracked = is_tracked_window(raw);
+        if tracked || raw == tracker::foreground_window() {
             unsafe { SetTimer(Some(main_window()), FULLSCREEN_TIMER, SYNC_DELAY_MS, None) };
-        }
-        // Opening a shell flyout slides Explorer's auto-hidden taskbar in and
-        // lifts it over every topmost window, the dock and menu bar included.
-        if taskbar::has_taskbar_class(hwnd) {
+        } else if taskbar::has_taskbar_class(hwnd) {
+            // Opening a shell flyout slides Explorer's auto-hidden taskbar in and
+            // lifts it over every topmost window, the dock and menu bar included.
             // SAFETY: A timer on our own window.
             unsafe { SetTimer(Some(main_window()), RAISE_TIMER, RAISE_DELAY_MS, None) };
         }
@@ -143,7 +139,13 @@ pub(super) unsafe extern "system" fn on_win_event(
         }
     } else if matches!(event, EVENT_OBJECT_DESTROY | EVENT_OBJECT_HIDE) && child == 0 {
         let raw = hwnd.0 as isize;
-        if is_tracked_window(raw) {
+        let tracked = super::APP.with(|cell| {
+            cell.try_borrow().map_or(true, |app| {
+                app.as_ref()
+                    .is_some_and(|app| app.windows.iter().any(|window| window.hwnd == raw))
+            })
+        });
+        if tracked {
             with_app("window closed", move |app| app.forget_attention(raw));
             queue_sync_now(main_window());
         }
@@ -298,6 +300,13 @@ pub fn menu_bar_audio_changed() {
 pub fn menu_bar_bluetooth_changed() {
     with_app("Bluetooth", |app| match &mut app.menubar {
         Some(bar) => bar.bluetooth_changed(&app.gfx),
+        None => Ok(()),
+    });
+}
+
+pub fn menu_bar_refresh_input() {
+    with_app("input language", |app| match &mut app.menubar {
+        Some(bar) => bar.refresh_input(&app.gfx),
         None => Ok(()),
     });
 }

@@ -208,8 +208,12 @@ impl App {
         self.config.menu_bar_hidden_items = saved.menu_bar_hidden_items;
         self.config.menu_bar_tray_order = saved.menu_bar_tray_order;
         if let Some(bar) = &mut self.menubar {
-            bar.set_tray_order(&self.gfx, &self.config.menu_bar_tray_order)?;
-            bar.set_hidden_items(&self.gfx, &self.config.menu_bar_hidden_items)?;
+            bar.begin_batch();
+            let applied = bar
+                .set_tray_order(&self.gfx, &self.config.menu_bar_tray_order)
+                .and_then(|()| bar.set_hidden_items(&self.gfx, &self.config.menu_bar_hidden_items));
+            let flushed = bar.end_batch(&self.gfx);
+            applied.and(flushed)?;
         }
         Ok(())
     }
@@ -233,8 +237,12 @@ impl App {
         self.config.menu_bar_hidden_items = saved.menu_bar_hidden_items;
         self.config.menu_bar_tray_order = saved.menu_bar_tray_order;
         if let Some(bar) = &mut self.menubar {
-            bar.set_tray_order(&self.gfx, &self.config.menu_bar_tray_order)?;
-            bar.set_hidden_items(&self.gfx, &self.config.menu_bar_hidden_items)?;
+            bar.begin_batch();
+            let applied = bar
+                .set_tray_order(&self.gfx, &self.config.menu_bar_tray_order)
+                .and_then(|()| bar.set_hidden_items(&self.gfx, &self.config.menu_bar_hidden_items));
+            let flushed = bar.end_batch(&self.gfx);
+            applied.and(flushed)?;
         }
         Ok(())
     }
@@ -271,8 +279,10 @@ impl App {
         self.stop_mascot();
         if config.language != self.config.language {
             strings::set_language(config.language);
-            // Labels are drawn text: redraw them in the new language.
+            // Labels are drawn text: redraw them in the new language and force
+            // a stage rebuild since `StageKey` does not carry `language`.
             self.assets_for = (0.0, false, 0, DockEdge::Bottom, false);
+            self.stage = None;
         }
         // The dock and the menu bar key their looks on it: `refresh` redraws both.
         crate::appearance::set(config.appearance);

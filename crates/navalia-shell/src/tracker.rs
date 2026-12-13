@@ -382,17 +382,12 @@ pub fn running_processes_with_pids(ids: &[String]) -> Vec<(String, u32)> {
                 && let Some(image) = process_image(entry.th32ProcessID)
             {
                 let norm = normalize_id(&image);
-                let remove_key = if let Some(candidates) = by_name.get_mut(&key) {
-                    if let Some(pos) = candidates.iter().position(|candidate| *candidate == norm) {
-                        candidates.swap_remove(pos);
-                        found.push((norm, entry.th32ProcessID));
-                    }
-                    candidates.is_empty()
-                } else {
-                    false
-                };
-                if remove_key {
-                    by_name.remove(&key);
+                if by_name
+                    .get(&key)
+                    .is_some_and(|candidates| candidates.contains(&norm))
+                    && found.len() < 32
+                {
+                    found.push((norm, entry.th32ProcessID));
                 }
             }
             more = Process32NextW(snapshot, &mut entry).is_ok();
@@ -543,15 +538,6 @@ fn snapshot_process_name(pid: u32) -> Option<String> {
 
 fn is_elevation_prompt_process(name: &str) -> bool {
     name.eq_ignore_ascii_case("consent.exe") || name.eq_ignore_ascii_case("credentialuibroker.exe")
-}
-
-fn system_prompt_app_id(pid: u32) -> Option<String> {
-    let name = snapshot_process_name(pid)?;
-    if !is_elevation_prompt_process(&name) {
-        return None;
-    }
-    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
-    Some(normalize_id(&format!(r"{root}\System32\{name}")))
 }
 
 /// Returns the owner PID of a Windows elevation/consent prompt window. The
@@ -1194,8 +1180,16 @@ fn process_app_id(pid: u32, hwnd: Option<HWND>) -> Option<String> {
             return hwnd
                 .and_then(window_aumid)
                 .map(|aumid| format!("{APPS_FOLDER}{aumid}"))
-                .or_else(|| system_prompt_app_id(pid))
-                .or_else(|| snapshot_process_name(pid).map(|name| normalize_id(&name)));
+                .or_else(|| {
+                    let name = snapshot_process_name(pid)?;
+                    if is_elevation_prompt_process(&name) {
+                        let root = std::env::var("SystemRoot")
+                            .unwrap_or_else(|_| r"C:\Windows".to_owned());
+                        Some(normalize_id(&format!(r"{root}\System32\{name}")))
+                    } else {
+                        Some(normalize_id(&name))
+                    }
+                });
         };
 
         let id = if let Some(aumid) = crate::paths::query_process_aumid(process) {

@@ -376,7 +376,7 @@ fn pick_from_list(
                 label: label.replace('&', "&&"),
                 checked: false,
                 enabled: true,
-                icon: icon.map(MenuIcon::Image),
+                icon: Some(icon.map_or(MenuIcon::Glyph('\u{E73A}'), MenuIcon::Image)),
             }
         })
         .collect();

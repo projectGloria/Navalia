@@ -468,11 +468,41 @@ pub fn privacy() -> Privacy {
     }
 }
 
+const CONSENT_MICROPHONE: windows::core::PCWSTR = windows::core::w!(
+    r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone"
+);
+const CONSENT_WEBCAM: windows::core::PCWSTR = windows::core::w!(
+    r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\webcam"
+);
+
+/// Watches only the microphone and webcam subtrees of `ConsentStore` so
+/// unrelated writes (such as Widgets polling `location`) do not wake the UI.
+pub struct PrivacyWatch {
+    microphone: Option<crate::watch::RegistryWatch>,
+    webcam: Option<crate::watch::RegistryWatch>,
+}
+
+impl PrivacyWatch {
+    pub fn arm(&mut self) {
+        if let Some(watch) = &mut self.microphone {
+            watch.arm();
+        }
+        if let Some(watch) = &mut self.webcam {
+            watch.arm();
+        }
+    }
+}
+
 /// Tells a window, by posting it `message`, when an app starts or stops
 /// using the microphone or camera.
 #[must_use]
-pub fn watch_privacy(hwnd: isize, message: u32) -> Option<crate::watch::RegistryWatch> {
-    crate::watch::RegistryWatch::new(CONSENT_STORE, true, hwnd, message)
+pub fn watch_privacy(hwnd: isize, message: u32) -> Option<PrivacyWatch> {
+    let microphone = crate::watch::RegistryWatch::new(CONSENT_MICROPHONE, true, hwnd, message);
+    let webcam = crate::watch::RegistryWatch::new(CONSENT_WEBCAM, true, hwnd, message);
+    if microphone.is_none() && webcam.is_none() {
+        return None;
+    }
+    Some(PrivacyWatch { microphone, webcam })
 }
 
 /// An app is using `capability` while its key has a start time and no stop

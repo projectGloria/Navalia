@@ -25,14 +25,13 @@ use super::{
     HOVER_OMEGA, millis,
 };
 
-/// How long full screen must hold before the dock and menu bar hide. Brief
-/// full-screen overlays (capture tools, dialogs, a player's controls) come
-/// and go in well under this and must not make them blink.
-const FULLSCREEN_HIDE_SETTLE: Duration = Duration::from_millis(500);
+/// Hide immediately when a full-screen app takes the foreground, matching the
+/// native Windows taskbar (including Alt+Tab back into a full-screen movie/game).
+const FULLSCREEN_HIDE_SETTLE: Duration = Duration::ZERO;
 /// How long leaving full screen must hold before they come back. Short, so
 /// they return promptly, but long enough to ride out back-to-back readings
 /// that disagree while windows rearrange.
-const FULLSCREEN_SHOW_SETTLE: Duration = Duration::from_millis(150);
+const FULLSCREEN_SHOW_SETTLE: Duration = Duration::from_millis(80);
 
 /// Full-screen state of (dock monitor, menu bar monitor).
 type FullscreenPair = (bool, bool);

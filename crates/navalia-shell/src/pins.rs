@@ -409,38 +409,48 @@ pub fn shortcut_target(link: &Path) -> Option<String> {
 /// Requires COM to be initialized on the calling thread.
 #[must_use]
 pub fn is_separate_app(app_id: &str, program: &str) -> bool {
-    static TARGETS: std::sync::Mutex<Option<std::collections::HashMap<String, Option<String>>>> =
-        std::sync::Mutex::new(None);
+    // `None` = shell item does not exist (cached negative result);
+    // `Some(target)` = shell item exists with optional link target path.
+    static TARGETS: std::sync::Mutex<
+        Option<std::collections::HashMap<String, Option<Option<String>>>>,
+    > = std::sync::Mutex::new(None);
     if let Ok(guard) = TARGETS.lock()
         && let Some(map) = guard.as_ref()
         && let Some(cached) = map.get(app_id)
     {
-        return cached
-            .as_deref()
-            .is_none_or(|target| target != normalize_id(program));
+        return match cached {
+            None => false,
+            Some(target) => target
+                .as_deref()
+                .is_none_or(|target| target != normalize_id(program)),
+        };
     }
     // SAFETY: Only resolves the app's shell item and reads one property.
-    let target = unsafe {
-        let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem2>(
+    let resolved = unsafe {
+        SHCreateItemFromParsingName::<_, _, IShellItem2>(
             &HSTRING::from(format!("{APPS_FOLDER}{app_id}")),
             None,
-        ) else {
-            return false;
-        };
-        item.GetString(&PKEY_Link_TargetParsingPath)
-            .ok()
-            .and_then(|target| take_string(target))
-            .map(|target| normalize_id(&target))
+        )
+        .ok()
+        .map(|item| {
+            item.GetString(&PKEY_Link_TargetParsingPath)
+                .ok()
+                .and_then(|target| take_string(target))
+                .map(|target| normalize_id(&target))
+        })
     };
-    let result = target
-        .as_deref()
-        .is_none_or(|target| target != normalize_id(program));
+    let result = match &resolved {
+        None => false,
+        Some(target) => target
+            .as_deref()
+            .is_none_or(|target| target != normalize_id(program)),
+    };
     if let Ok(mut guard) = TARGETS.lock() {
         let map = guard.get_or_insert_with(std::collections::HashMap::new);
         if map.len() >= 256 {
             map.clear();
         }
-        map.insert(app_id.to_owned(), target);
+        map.insert(app_id.to_owned(), resolved);
     }
     result
 }
@@ -508,10 +518,13 @@ struct IndexedShortcut {
 }
 
 struct ShortcutIndex {
+    checked: std::time::Instant,
     kept_stamp: Option<FolderStamp>,
     taskbar_stamp: Option<FolderStamp>,
     items: Vec<IndexedShortcut>,
 }
+
+const SHORTCUT_INDEX_TTL: std::time::Duration = std::time::Duration::from_secs(2);
 
 static SHORTCUT_INDEX: std::sync::Mutex<Option<ShortcutIndex>> = std::sync::Mutex::new(None);
 
@@ -567,16 +580,25 @@ fn index_folder(folder: Option<&Path>, from_taskbar: bool, out: &mut Vec<Indexed
 }
 
 fn with_shortcut_index<R>(f: impl FnOnce(&[IndexedShortcut]) -> R) -> R {
+    let now = std::time::Instant::now();
+    if let Ok(guard) = SHORTCUT_INDEX.lock()
+        && let Some(cached) = guard.as_ref()
+        && now.saturating_duration_since(cached.checked) < SHORTCUT_INDEX_TTL
+    {
+        return f(&cached.items);
+    }
+
     let kept = kept_folder();
     let taskbar = taskbar_folder();
     let kept_stamp = folder_stamp(&kept);
     let taskbar_stamp = folder_stamp(&taskbar);
 
-    if let Ok(guard) = SHORTCUT_INDEX.lock()
-        && let Some(cached) = guard.as_ref()
+    if let Ok(mut guard) = SHORTCUT_INDEX.lock()
+        && let Some(cached) = guard.as_mut()
         && cached.kept_stamp == kept_stamp
         && cached.taskbar_stamp == taskbar_stamp
     {
+        cached.checked = now;
         return f(&cached.items);
     }
 
@@ -586,6 +608,7 @@ fn with_shortcut_index<R>(f: impl FnOnce(&[IndexedShortcut]) -> R) -> R {
     let result = f(&items);
     if let Ok(mut guard) = SHORTCUT_INDEX.lock() {
         *guard = Some(ShortcutIndex {
+            checked: now,
             kept_stamp,
             taskbar_stamp,
             items,

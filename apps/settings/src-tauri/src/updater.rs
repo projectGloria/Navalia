@@ -194,6 +194,7 @@ fn download_and_verify(
         .map_err(|error| error.to_string())?;
     let mut digest = Sha256::new();
     let mut downloaded = 0u64;
+    let mut last_report = std::time::Instant::now();
     let mut buf = [0u8; 32 * 1024];
     loop {
         if should_abort() {
@@ -210,8 +211,12 @@ fn download_and_verify(
         file.write_all(&buf[..read])
             .map_err(|error| error.to_string())?;
         digest.update(&buf[..read]);
-        on_progress(downloaded, total);
+        if last_report.elapsed() >= Duration::from_millis(50) {
+            on_progress(downloaded, total);
+            last_report = std::time::Instant::now();
+        }
     }
+    on_progress(downloaded, total);
     file.flush()
         .and_then(|()| file.sync_all())
         .map_err(|error| error.to_string())?;

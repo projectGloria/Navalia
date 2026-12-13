@@ -231,6 +231,24 @@ impl App {
         for id in &groups {
             self.assets.remove(id);
         }
+        // When hover labels are off and a stage is already built, swap the
+        // updated icon brushes in place instead of rebuilding the entire scene.
+        let (scale, light, wanted, edge, show_labels) = self.assets_for;
+        if self.stage.is_some() && !show_labels && wanted > 0 {
+            self.prepare_assets(wanted, scale, light, edge);
+            if let Some(stage) = &mut self.stage {
+                for (index, entry) in self.entries.iter().enumerate() {
+                    let Some(id) = entry.id.as_ref() else {
+                        continue;
+                    };
+                    if loaded.contains(id) || groups.contains(id) {
+                        let brush = self.assets.get(id).and_then(|asset| asset.icon.as_ref());
+                        stage.scene.set_slot_icon(index, brush)?;
+                    }
+                }
+            }
+            return Ok(());
+        }
         self.stage = None;
         self.refresh()
     }

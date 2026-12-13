@@ -372,7 +372,7 @@ pub fn battery() -> Option<Battery> {
     let mut status = SYSTEM_POWER_STATUS::default();
     // SAFETY: `status` is a valid structure the call fills in.
     unsafe { GetSystemPowerStatus(&mut status) }.ok()?;
-    let saver = energy_saver_on();
+    let saver = crate::power::notified_saver_state().unwrap_or(status.SystemStatusFlag != 0);
     (status.BatteryFlag & NO_BATTERY == 0
         && status.BatteryFlag != UNKNOWN
         && status.BatteryLifePercent <= 100)

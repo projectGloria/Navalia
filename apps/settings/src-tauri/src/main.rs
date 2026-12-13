@@ -82,13 +82,17 @@ async fn windows_preferences() -> WindowsPreferences {
 /// The page of Windows Settings with that switch: "Animation effects" on
 /// Windows 11, "Show animations in Windows" on Windows 10.
 #[tauri::command]
-fn open_animation_settings() -> Result<(), String> {
-    let page = if navalia_shell::system::is_windows_11() {
-        "ms-settings:easeofaccess-visualeffects"
-    } else {
-        "ms-settings:easeofaccess-display"
-    };
-    launcher::open(page).map_err(|error| error.to_string())
+async fn open_animation_settings() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let page = if navalia_shell::system::is_windows_11() {
+            "ms-settings:easeofaccess-visualeffects"
+        } else {
+            "ms-settings:easeofaccess-display"
+        };
+        launcher::open(page).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// Asks for the folder the dock shows as a menu, opened at `current`;
@@ -244,11 +248,15 @@ struct Progress {
 }
 
 #[tauri::command]
-fn open_release_notes(url: String) -> Result<(), String> {
+async fn open_release_notes(url: String) -> Result<(), String> {
     if !updater::is_release_page(&url) {
         return Err("disallowed release notes URL".into());
     }
-    launcher::open(&url).map_err(|error| error.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        launcher::open(&url).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// A fixed destination: this command cannot launch arbitrary frontend input.

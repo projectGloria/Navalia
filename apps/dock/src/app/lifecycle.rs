@@ -115,6 +115,13 @@ pub(super) fn is_animating() -> bool {
     APP.with_borrow(|app| app.as_ref().is_some_and(App::is_animating))
 }
 
+fn is_active() -> bool {
+    APP.with_borrow(|app| {
+        app.as_ref()
+            .is_some_and(|app| app.is_animating() || app.hovering || app.drag.is_some())
+    })
+}
+
 fn set_defer_render(defer: bool) {
     APP.with_borrow_mut(|app| {
         if let Some(app) = app.as_mut() {
@@ -124,25 +131,26 @@ fn set_defer_render(defer: bool) {
 }
 
 /// Main loop. Sleeps while idle (0% CPU) and advances one frame per display
-/// refresh while an animation is running.
+/// refresh while an animation or hovered magnification frame is pending.
 ///
-/// Outside animations, the thread uses EcoQoS because remaining work (window
-/// tracking and recomposition) is not time-sensitive.
+/// Outside active interaction/animations, the thread uses EcoQoS because
+/// remaining work (window tracking and recomposition) is not time-sensitive.
 pub(super) fn message_loop() {
     let mut msg = MSG::default();
-    let mut was_animating = None;
+    let mut was_active = None;
     unsafe {
         loop {
             let animating = is_animating();
-            if was_animating != Some(animating) {
-                power::set_thread_efficiency(!animating);
-                if was_animating == Some(true) {
+            let active = animating || is_active();
+            if was_active != Some(active) {
+                power::set_thread_efficiency(!active);
+                if was_active == Some(true) {
                     with_app("memory trim", |app| {
                         app.schedule_trim();
                         Ok(())
                     });
                 }
-                was_animating = Some(animating);
+                was_active = Some(active);
             }
             if animating {
                 if PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
@@ -560,42 +568,54 @@ impl App {
     pub(super) fn tick(&mut self) -> Result<Option<Outside>> {
         let now = Instant::now();
         let flying = self.flights.len();
-        let gfx = &self.gfx;
-        let snapshots = &mut self.snapshots;
         let mut restore = None;
-        let foreground = tracker::foreground_window();
-        // The Alt+Tab switcher can briefly have no foreground HWND. Cancel
-        // before a deferred restore gets a chance to fight the keyboard.
-        let switching = unsafe {
-            GetAsyncKeyState(i32::from(VK_MENU.0)) < 0 && GetAsyncKeyState(i32::from(VK_TAB.0)) < 0
-        };
-        self.flights.retain_mut(|flight| {
-            if switching || !flight.is_current(foreground) {
-                return false;
-            }
-            let going = flight.step(gfx, now);
-            if flight.take_restore(!going) {
-                restore = Some(flight.hwnd);
-            }
-            if !going && let Some(snapshot) = flight.take_snapshot_for_restore() {
-                const MAX_SNAPSHOT_BYTES: usize = 12 * 1024 * 1024;
-                snapshots.push((flight.hwnd, snapshot));
-                let mut total_bytes: usize =
-                    snapshots.iter().map(|(_, shot)| shot.byte_len()).sum();
-                while snapshots.len() > MAX_SNAPSHOTS
-                    || (snapshots.len() > 1 && total_bytes > MAX_SNAPSHOT_BYTES)
-                {
-                    let removed = snapshots.remove(0);
-                    total_bytes = total_bytes.saturating_sub(removed.1.byte_len());
+        if flying > 0 {
+            let gfx = &self.gfx;
+            let snapshots = &mut self.snapshots;
+            let foreground = tracker::foreground_window();
+            // The Alt+Tab switcher can briefly have no foreground HWND. Cancel
+            // before a deferred restore gets a chance to fight the keyboard.
+            let switching = unsafe {
+                GetAsyncKeyState(i32::from(VK_MENU.0)) < 0
+                    && GetAsyncKeyState(i32::from(VK_TAB.0)) < 0
+            };
+            self.flights.retain_mut(|flight| {
+                if switching || !flight.is_current(foreground) {
+                    return false;
                 }
+                let going = flight.step(gfx, now);
+                if flight.take_restore(!going) {
+                    restore = Some(flight.hwnd);
+                }
+                if !going && let Some(snapshot) = flight.take_snapshot_for_restore() {
+                    const MAX_SNAPSHOT_BYTES: usize = 12 * 1024 * 1024;
+                    snapshots.push((flight.hwnd, snapshot));
+                    let mut total_bytes: usize =
+                        snapshots.iter().map(|(_, shot)| shot.byte_len()).sum();
+                    while snapshots.len() > MAX_SNAPSHOTS
+                        || (snapshots.len() > 1 && total_bytes > MAX_SNAPSHOT_BYTES)
+                    {
+                        let removed = snapshots.remove(0);
+                        total_bytes = total_bytes.saturating_sub(removed.1.byte_len());
+                    }
+                }
+                going
+            });
+            if self.flights.len() != flying {
+                // Confirm the windows really are minimized, or restored.
+                // SAFETY: Timer on our own main UI window.
+                unsafe { SetTimer(Some(main_window()), SYNC_TIMER, SYNC_DELAY_MS, None) };
             }
-            going
-        });
-        if self.flights.len() != flying {
-            // Confirm the windows really are minimized, or restored.
-            // SAFETY: Timer on our own main UI window.
-            unsafe { SetTimer(Some(main_window()), SYNC_TIMER, SYNC_DELAY_MS, None) };
         }
+        let dock_needs_render = self.render_dirty
+            || !self.amount.is_settled()
+            || !self.slide.is_settled()
+            || self
+                .stage
+                .as_ref()
+                .is_some_and(|stage| stage.reorder.is_some())
+            || !self.bounces.is_empty()
+            || (flying > 0 && self.config.show_minimized);
         let dt = now.duration_since(self.last_frame).as_secs_f32();
         self.amount.step(dt);
         self.slide.step(dt);
@@ -606,7 +626,9 @@ impl App {
             let until = bounce.until.unwrap_or(LAUNCH_BOUNCE_LIMIT);
             elapsed < until
         });
-        self.render()?;
+        if dock_needs_render {
+            self.render()?;
+        }
         Ok(restore.map(|hwnd| Outside::Activate(vec![hwnd])))
     }
 
@@ -714,7 +736,8 @@ impl App {
     }
 
     pub(super) fn is_animating(&self) -> bool {
-        !self.amount.is_settled()
+        self.render_dirty
+            || !self.amount.is_settled()
             || !self.slide.is_settled()
             || self
                 .stage

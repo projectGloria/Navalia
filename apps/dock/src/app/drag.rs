@@ -3,7 +3,11 @@
 use std::time::Instant;
 
 use anyhow::Result;
-use navalia_core::{bounce, layout::Rect, magnify::magnify};
+use navalia_core::{
+    bounce,
+    layout::Rect,
+    magnify::{magnify, magnify_into},
+};
 use navalia_shell::{
     files, pins,
     tracker::{self, normalize_id},
@@ -82,12 +86,14 @@ impl App {
             return self.render();
         }
 
-        let state = magnify(
+        magnify_into(
             &stage.layout,
             self.cursor,
             self.amount.value,
             &stage.magnifier,
+            &mut self.magnified_scratch,
         );
+        let state = &self.magnified_scratch;
         let explorer = explorer_id();
         let rise = stage.icon * (stage.magnifier.max_scale - 1.0);
         let in_dock = across >= -rise;

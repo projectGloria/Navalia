@@ -170,7 +170,11 @@ fn cached_static_brush(
         return Ok(brush.clone());
     }
     let brush = build()?;
-    if cache.len() >= 128 {
+    // Keep at most one battery brush so 0..=100% battery changes never fill
+    // the 128-entry cap and evict all cached glyphs and Wi-Fi icons.
+    if matches!(key, StaticBrushKey::Battery { .. }) {
+        cache.retain(|existing, _| !matches!(existing, StaticBrushKey::Battery { .. }));
+    } else if cache.len() >= 128 {
         cache.clear();
     }
     cache.insert(key, brush.clone());
