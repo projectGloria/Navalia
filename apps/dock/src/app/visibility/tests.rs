@@ -332,26 +332,26 @@ fn native_hiding_clears_overlap_when_automatic_hiding_takes_precedence() -> Resu
 #[ignore = "Native timer regression; only hidden test-owned windows, no user settings writes"]
 fn fullscreen_timer_uses_unified_visual_hwnd_and_clears_when_idle() -> Result<()> {
     use windows::Win32::UI::WindowsAndMessaging::{
-        KillTimer, MSG, PM_REMOVE, PeekMessageW, SetTimer, WM_TIMER,
+        MSG, PM_REMOVE, PeekMessageW, SetTimer, WM_TIMER,
     };
 
     let _queue = queue()?;
     let mut fixture = Fixture::new()?;
     let app = &mut fixture.app;
     unsafe {
-        SetTimer(
-            Some(app.visual),
-            super::super::FULLSCREEN_TIMER,
-            super::super::SYNC_DELAY_MS,
-            None,
+        assert_ne!(
+            SetTimer(Some(app.visual), super::super::FULLSCREEN_TIMER, 10, None),
+            0
         );
     }
     app.update_fullscreen()?;
-    assert!(unsafe { KillTimer(Some(app.visual), super::super::FULLSCREEN_TIMER).is_ok() });
+    std::thread::sleep(std::time::Duration::from_millis(50));
     let mut msg = MSG::default();
-    assert!(!unsafe {
+    while unsafe {
         PeekMessageW(&mut msg, Some(app.visual), WM_TIMER, WM_TIMER, PM_REMOVE).as_bool()
-    });
+    } {
+        assert_ne!(msg.wParam.0, super::super::FULLSCREEN_TIMER);
+    }
     Ok(())
 }
 

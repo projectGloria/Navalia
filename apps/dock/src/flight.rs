@@ -1254,8 +1254,8 @@ mod native_tests {
         let stand = flight.stand;
         let unrelated = if flight.foreground != 123 { 123 } else { 124 };
         assert!(
-            !flight.is_current(unrelated),
-            "switching apps invalidates the animation"
+            flight.is_current(unrelated),
+            "minimization hands focus to the next application"
         );
         // Replace the graphics worker with one that never delivers a result.
         let (_sender, stalled) = channel();

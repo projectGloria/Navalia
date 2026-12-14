@@ -731,7 +731,7 @@ impl MenuBar {
                     .as_ref()
                     .and_then(|look| look.tray_items.get(idx))
                     .cloned()
-                    && !self.click_tray_icon(&item)
+                    && !self.click_tray_icon(&item, None)
                 {
                     self.tray_changed(gfx)?;
                 }
@@ -750,7 +750,7 @@ impl MenuBar {
                 // An app that is running with a tray icon answers as that icon
                 // would; anything else is opened asynchronously via the shell worker.
                 match tray {
-                    Some(icon) if self.click_tray_icon(&icon) => None,
+                    Some(icon) if self.click_tray_icon(&icon, Some(&path)) => None,
                     Some(_) => {
                         self.tray_changed(gfx)?;
                         Some(Outside::Open(path))
@@ -764,7 +764,7 @@ impl MenuBar {
 
     /// Clicks a tray icon as Explorer would, telling a double-click from two
     /// clicks. `false` when its app closed without removing the icon.
-    fn click_tray_icon(&mut self, item: &TrayIcon) -> bool {
+    fn click_tray_icon(&mut self, item: &TrayIcon, shelf_path: Option<&str>) -> bool {
         let now = Instant::now();
         // SAFETY: Reads a system setting.
         let window = Duration::from_millis(u64::from(unsafe { GetDoubleClickTime() }));
@@ -783,7 +783,7 @@ impl MenuBar {
             x: pointer.0,
             y: self.bounds.top - 6,
         };
-        if crate::app::click_tray_icon(item, kind, pointer, anchor) {
+        if crate::app::click_tray_icon(item, kind, pointer, anchor, shelf_path) {
             return true;
         }
         if let Some(host) = &self.tray_host {

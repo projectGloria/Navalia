@@ -81,7 +81,7 @@ function fixture(section = "menubar", config = {}, save = async () => {}, galler
     "@tauri-apps/api/window": { getCurrentWindow: () => nativeWindow },
     "@tauri-apps/api/core": { invoke: async (command, args) => {
       switch (command) {
-        case "get_config": return { ...loaded };
+        case "get_config": return galleryNative.readConfig?.({ ...loaded }) ?? { ...loaded };
         case "get_autostart": return false;
         case "windows_preferences": return { animations: true };
         case "wallpaper_preview": return null;
@@ -573,6 +573,28 @@ test("dock choices save only the selected preferences and preserve icon size", a
     const html = renderToStaticMarkup(view.body());
     assert.ok(html.includes('checked="" value="compact"'));
     assert.ok(html.includes('checked="" value="fast"'));
+  } finally { unmount(); }
+});
+
+test("a late startup read cannot replace a focus snapshot or a subsequent edit", async () => {
+  let finish;
+  const view = fixture("dock", {}, undefined, {
+    readConfig(snapshot) {
+      if (finish) return snapshot;
+      return new Promise((resolve) => { finish = () => resolve(snapshot); });
+    },
+  });
+  const unmount = await view.mount();
+  try {
+    view.external({ showDownloads: false });
+    await view.focus();
+    view.change(texts.en.showTrash, false);
+    finish();
+    await settle();
+    const controls = [...elements(view.body())];
+    for (const label of [texts.en.showDownloads, texts.en.showTrash]) {
+      assert.equal(controls.find((node) => node.props.label === label && "checked" in node.props).props.checked, false);
+    }
   } finally { unmount(); }
 });
 

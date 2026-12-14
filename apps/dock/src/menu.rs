@@ -42,9 +42,9 @@ use windows::{
             Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
             HiDpi::GetDpiForWindow,
             Input::KeyboardAndMouse::{
-                GetAsyncKeyState, MAPVK_VK_TO_CHAR, MapVirtualKeyW, TME_LEAVE, TRACKMOUSEEVENT,
-                TrackMouseEvent, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LBUTTON, VK_RETURN,
-                VK_SPACE, VK_UP,
+                GetAsyncKeyState, GetDoubleClickTime, MAPVK_VK_TO_CHAR, MapVirtualKeyW, TME_LEAVE,
+                TRACKMOUSEEVENT, TrackMouseEvent, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LBUTTON,
+                VK_RETURN, VK_SPACE, VK_UP,
             },
             WindowsAndMessaging::{
                 AppendMenuW, CS_DROPSHADOW, CallNextHookEx, CreatePopupMenu, CreateWindowExW,
@@ -149,6 +149,7 @@ pub fn show(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pick {
     Left,
+    Double,
     Right,
     /// Pulled out of the menu, with the left button still down.
     Drag,
@@ -166,6 +167,7 @@ pub fn show_picking(
     dark: bool,
     placement: Placement,
     draggable: Vec<u32>,
+    double_clickable: Vec<u32>,
     quittable: &[u32],
     on_quit: &mut dyn FnMut(u32) -> Vec<u32>,
 ) -> Option<(u32, Pick)> {
@@ -189,6 +191,7 @@ pub fn show_picking(
         Some(mut popup) => {
             popup.tells_right = true;
             popup.draggable = draggable;
+            popup.double_clickable = double_clickable;
             popup.run_quitting(None, on_quit)
         }
         None => show_native(owner, items, anchor, dark, placement),
@@ -196,12 +199,14 @@ pub fn show_picking(
     chosen.map(|command| {
         let pick = if command & DRAGGED != 0 {
             Pick::Drag
+        } else if command & DOUBLE_CLICK != 0 {
+            Pick::Double
         } else if command & RIGHT_BUTTON != 0 {
             Pick::Right
         } else {
             Pick::Left
         };
-        (command & !(RIGHT_BUTTON | DRAGGED), pick)
+        (command & !(RIGHT_BUTTON | DRAGGED | DOUBLE_CLICK), pick)
     })
 }
 
@@ -441,6 +446,8 @@ const CLOSE_GLYPH: char = '\u{E8BB}';
 const CLOSE_PREVIEW: u32 = 1 << 30;
 /// Marks an answer given with the right button (see [`show_with_button`]).
 const RIGHT_BUTTON: u32 = 1 << 29;
+const DOUBLE_CLICK: u32 = 1 << 27;
+const PICK_TIMER: usize = 2;
 /// Marks an answer given by dragging the item out.
 const DRAGGED: u32 = 1 << 28;
 /// Space kept between the menu and the screen's edges.
@@ -531,6 +538,7 @@ struct Popup {
     /// The commands that can be dragged out, and the one the left button went
     /// down on, with where it did.
     draggable: Vec<u32>,
+    double_clickable: Vec<u32>,
     pressed_row: Option<(u32, POINT)>,
     /// The X under the pointer, and the one the button went down on.
     hot_close: Option<usize>,
@@ -998,6 +1006,7 @@ impl Popup {
             closed_one: false,
             tells_right: false,
             draggable: Vec::new(),
+            double_clickable: Vec::new(),
             pressed_row: None,
             hot_close: None,
             pressed_close: None,
@@ -1036,6 +1045,7 @@ impl Popup {
     ) -> Option<u32> {
         let mut chosen = None;
         let mut followed = None;
+        let mut pending_pick = None;
         let mut msg = MSG::default();
         loop {
             if DISMISSED.load(Ordering::Relaxed) {
@@ -1049,6 +1059,14 @@ impl Popup {
                     // SAFETY: Re-posts the quit request on this thread.
                     unsafe { PostQuitMessage(msg.wParam.0 as i32) };
                 }
+                break;
+            }
+            if pending_pick.is_some()
+                && msg.hwnd == self.hwnd
+                && msg.message == WM_TIMER
+                && msg.wParam.0 == PICK_TIMER
+            {
+                chosen = pending_pick;
                 break;
             }
             if let Some(poll) = poll
@@ -1076,11 +1094,39 @@ impl Popup {
                 }
                 Handled::Yes => {}
                 Handled::Quit(command) => {
+                    if pending_pick.take().is_some() {
+                        // SAFETY: This popup owns the selection timer.
+                        unsafe {
+                            let _ = KillTimer(Some(self.hwnd), PICK_TIMER);
+                        }
+                    }
                     let gone = on_quit(command);
                     self.remove_rows(&gone);
                     if self.rows.is_empty() {
                         break;
                     }
+                }
+                Handled::Close(Some(command))
+                    if msg.message == WM_LBUTTONUP && self.double_clickable.contains(&command) =>
+                {
+                    // Keep the row under the pointer until Windows' double-click
+                    // interval expires. The modal loop continues pumping messages.
+                    if let Some(first) = pending_pick {
+                        chosen = Some(if first == command {
+                            first | DOUBLE_CLICK
+                        } else {
+                            first
+                        });
+                        break;
+                    }
+                    // SAFETY: The popup owns this timer until its window is destroyed.
+                    if unsafe { SetTimer(Some(self.hwnd), PICK_TIMER, GetDoubleClickTime(), None) }
+                        == 0
+                    {
+                        chosen = Some(command);
+                        break;
+                    }
+                    pending_pick = Some(command);
                 }
                 Handled::Close(command) => {
                     chosen = command;
@@ -2006,11 +2052,16 @@ mod tests {
             )?;
             popup.tells_right = true;
             popup.draggable = vec![1, 2];
+            popup.double_clickable = vec![2];
             anyhow::Ok(popup)
         };
         let plain = open(&[])?.width;
         // What was picked, and what was quit.
-        let click = |down: u32, up: u32, from_right: f32| -> Result<(Option<u32>, Vec<u32>)> {
+        let click = |down: u32,
+                     up: u32,
+                     from_right: f32,
+                     count: usize|
+         -> Result<(Option<u32>, Vec<u32>)> {
             let popup = open(&[2])?;
             assert_eq!(popup.width, plain);
             let row = &popup.rows[1];
@@ -2023,8 +2074,10 @@ mod tests {
             std::thread::sleep(ARM_DELAY * 2);
             let position = LPARAM(((y as isize) << 16) | x as isize);
             unsafe {
-                PostMessageW(Some(popup.hwnd), down, WPARAM(0), position)?;
-                PostMessageW(Some(popup.hwnd), up, WPARAM(0), position)?;
+                for _ in 0..count {
+                    PostMessageW(Some(popup.hwnd), down, WPARAM(0), position)?;
+                    PostMessageW(Some(popup.hwnd), up, WPARAM(0), position)?;
+                }
             }
             let hwnd = popup.hwnd.0 as isize;
             let mut quit = Vec::new();
@@ -2049,13 +2102,20 @@ mod tests {
             Ok((picked, quit))
         };
         let on_x = QUIT_RIGHT + QUIT_SIDE / 2.0;
-        assert_eq!(click(WM_LBUTTONDOWN, WM_LBUTTONUP, on_x)?, (None, vec![2]));
         assert_eq!(
-            click(WM_LBUTTONDOWN, WM_LBUTTONUP, 80.0)?,
+            click(WM_LBUTTONDOWN, WM_LBUTTONUP, on_x, 1)?,
+            (None, vec![2])
+        );
+        assert_eq!(
+            click(WM_LBUTTONDOWN, WM_LBUTTONUP, 80.0, 1)?,
             (Some(2), vec![])
         );
         assert_eq!(
-            click(WM_RBUTTONDOWN, WM_RBUTTONUP, on_x)?,
+            click(WM_LBUTTONDOWN, WM_LBUTTONUP, 80.0, 2)?,
+            (Some(2 | DOUBLE_CLICK), vec![])
+        );
+        assert_eq!(
+            click(WM_RBUTTONDOWN, WM_RBUTTONUP, on_x, 1)?,
             (Some(2 | RIGHT_BUTTON), vec![])
         );
         Ok(())

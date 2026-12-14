@@ -265,7 +265,7 @@ mod island_tests {
         let mut bar = MenuBar::create(&gfx, false, false, MenuBarWidgets::default())?;
         bar.set_visible(false)?;
         bar.set_visible(true)?;
-        assert!(bar.reserved_strip().is_some());
+        assert!(bar.shown() && bar.reserved_strip().is_none());
         bar.set_smart_hide(true)?;
         // Intelligent: shown, but maximized windows get the whole screen.
         assert!(!bar.auto_hide && bar.reserved_strip().is_none());
@@ -283,9 +283,9 @@ mod island_tests {
         bar.set_covered(&gfx, true)?;
         bar.set_auto_hide(false)?;
         assert!(bar.auto_hide);
-        // Always visible: reserves its strip again and shows.
+        // The bottom bar shares the dock edge even when always visible.
         bar.set_smart_hide(false)?;
-        assert!(!bar.auto_hide && bar.reserved_strip().is_some());
+        assert!(bar.shown() && !bar.auto_hide && bar.reserved_strip().is_none());
         bar.set_visible(false)?;
         Ok(())
     }
@@ -471,7 +471,7 @@ mod island_tests {
                     bar.usage_scroll = 0.0;
                     bar.build(&gfx, &look)?;
                     assert!(bar.visual_height <= 769, "popup must fit a 768 px display");
-                    if scale == 1.0 {
+                    if look.panel_content_height() <= look.panel_height() {
                         assert!(bar.usage_viewport.is_none());
                         continue;
                     }
@@ -581,9 +581,9 @@ mod island_tests {
             .context("new slider")?;
         bar.volume_drag = Some(span);
         bar.queue_volume(span, span.bottom);
-        // Move the capsule by changing its anchor style, without changing the
-        // monitor/DPI. A provider count can now leave the capsule in place.
-        look.widgets.island_style = IslandStyle::Notch;
+        // The volume slider follows the sound icon. Toggling its neighbour
+        // moves that anchor without changing the monitor or DPI.
+        look.widgets.notifications = !look.widgets.notifications;
         bar.apply_look(&gfx, look.clone())?;
         assert!(bar.volume_drag.is_none() && bar.pending_volume.is_none());
 
@@ -871,6 +871,7 @@ mod island_tests {
         let mut bar = MenuBar::create(&gfx, false, true, MenuBarWidgets::default())?;
         bar.set_visible(false)?;
         let mut look = bar.look.clone().context("initial look")?;
+        look.usage_only_running = true;
         look.active_providers = ActiveProviders::default();
         look.active_providers.0[Provider::OpenCode as usize] = true;
         // Yesterday's saved quota is not evidence that Codex is running now.
@@ -1065,7 +1066,15 @@ mod island_tests {
                     let root: ContainerVisual =
                         bar.surface.Children()?.First()?.Current()?.cast()?;
                     assert_eq!(root.Children()?.Count()?, empty_visuals + 4);
-                    assert_eq!(bar.zones.len(), controls);
+                    // The two indicators have context-menu zones, but no primary action.
+                    assert_eq!(bar.zones.len(), controls + 2);
+                    assert_eq!(
+                        bar.zones
+                            .iter()
+                            .filter(|(_, _, action)| matches!(action, Action::AccessoryIndicator))
+                            .count(),
+                        2
+                    );
                     assert!(bar.island_hits.is_empty());
                     assert!(bar.outside_click_hook.is_none());
                     assert_eq!(bar.panel, None);
@@ -1523,6 +1532,20 @@ mod mascot_tests {
             image: None,
             serial: 0,
         }
+    }
+
+    #[test]
+    fn distinct_guid_icons_keep_independent_click_targets_after_tooltip_changes() {
+        let mut first = icon("multi.exe");
+        first.key = IconKey::Guid(1);
+        let mut second = first.clone();
+        second.key = IconKey::Guid(2);
+        let mut targets = state::tray_apps(vec![first, second.clone()]);
+        assert_eq!(targets.len(), 2);
+        second.tip = "Updated".into();
+        state::update_tray_tips(targets.iter_mut(), &[second]);
+        assert!(targets[0].tip.is_empty());
+        assert_eq!(targets[1].tip, "Updated");
     }
 
     #[test]

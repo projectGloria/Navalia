@@ -15,7 +15,8 @@ pub(super) fn tray_apps(icons: Vec<TrayIcon>) -> Vec<TrayIcon> {
     candidates
         .into_iter()
         .filter(|icon| {
-            icon.program.is_empty()
+            matches!(icon.key, IconKey::Guid(_))
+                || icon.program.is_empty()
                 || seen_program_tips.insert((icon.program.clone(), icon.tip.trim().to_owned()))
         })
         .collect()
@@ -25,6 +26,21 @@ pub(super) fn tray_apps(icons: Vec<TrayIcon>) -> Vec<TrayIcon> {
 /// user placed on the bar is missing (its app may be starting).
 const EXPLORERS_INTERVAL: Duration = Duration::from_secs(30);
 const EXPLORERS_RETRY: Duration = Duration::from_secs(5);
+
+// Rendering can be skipped on tooltip-only changes, but the click target
+// must reflect the latest name that Explorer exposes through UI Automation.
+pub(super) fn update_tray_tips<'a>(
+    targets: impl Iterator<Item = &'a mut TrayIcon>,
+    items: &[TrayIcon],
+) {
+    for target in targets {
+        if let Some(current) = items.iter().find(|item| item.key == target.key)
+            && target.tip != current.tip
+        {
+            target.tip.clone_from(&current.tip);
+        }
+    }
+}
 
 impl MenuBar {
     /// Has the icons only Explorer knows read again when some belong on the
@@ -74,6 +90,9 @@ impl MenuBar {
                 .iter()
                 .zip(&items)
                 .all(|(old, new)| old.same_visual(new));
+        if same && let Some(look) = &mut self.look {
+            update_tray_tips(look.tray_items.iter_mut(), &items);
+        }
         self.explorers_items = items;
         if same { Ok(()) } else { self.refresh(gfx) }
     }
@@ -97,6 +116,14 @@ impl MenuBar {
                 .zip(&items)
                 .all(|(old, new)| old.same_visual(new))
         {
+            if let Some(look) = &mut self.look {
+                update_tray_tips(
+                    look.tray_items
+                        .iter_mut()
+                        .chain(look.shelf_tray.iter_mut().flatten()),
+                    &items,
+                );
+            }
             self.tray_items = items;
             return Ok(());
         }

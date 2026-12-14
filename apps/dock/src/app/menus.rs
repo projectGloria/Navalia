@@ -292,6 +292,7 @@ pub(super) fn run_outside(outside: Outside) {
                         navalia_shell::tray::TrayClick::Right,
                         menu.pointer,
                         menu.anchor,
+                        None,
                     )
                 })
             };

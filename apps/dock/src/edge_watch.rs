@@ -414,13 +414,14 @@ mod tests {
                 None,
             )?;
             let result = (|| -> Result<()> {
+                set_paused(false);
                 let mut point = POINT::default();
                 GetCursorPos(&mut point)?;
                 set_menu_bar(Some(RECT {
                     left: point.x - 200,
                     right: point.x + 200,
-                    top: point.y,
-                    bottom: point.y + 30,
+                    top: point.y - 29,
+                    bottom: point.y + 1,
                 }));
                 let watch = EdgeWatch::start(window)?;
                 let deadline = Instant::now() + Duration::from_secs(2);

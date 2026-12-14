@@ -165,61 +165,87 @@ pub fn list() -> Vec<OverflowIcon> {
         .collect()
 }
 
-/// Left-clicks the icon whose tooltip is `name`. `false` if it is gone.
-#[must_use]
-pub fn invoke(name: &str) -> bool {
-    click(name, |button| {
-        // SAFETY: A live element that supports the pattern, or an error.
-        unsafe {
-            button
-                .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)?
-                .Invoke()
-        }
-    })
+#[derive(Debug, PartialEq, Eq)]
+pub enum ClickResult {
+    Invoked,
+    Missing,
+    Ambiguous,
+    Failed,
 }
 
-/// Opens that icon's own menu, as a right click does.
-#[must_use]
-pub fn show_menu(name: &str) -> bool {
-    click(name, |button| {
-        // SAFETY: A live element; the cast fails on systems without it.
-        unsafe { button.cast::<IUIAutomationElement3>()?.ShowContextMenu() }
-    })
-}
-
-fn click(name: &str, action: impl Fn(&IUIAutomationElement) -> Result<()>) -> bool {
-    // The app may come to the front, as it does when the taskbar is clicked.
-    crate::launcher::allow_foreground();
-    let mut prefix_match: Option<IUIAutomationElement> = None;
-    let exact = with_buttons(|button| {
-        // SAFETY: A live element; COM is initialized by `with_buttons`.
-        let button_name = unsafe { button.CurrentName()? }.to_string();
-        if same_tip(&button_name, name) {
-            action(button)?;
-            return Ok(true);
-        }
-        if prefix_match.is_none() && same_tip_prefix(&button_name, name) {
-            prefix_match = Some(button.clone());
-        }
-        Ok(false)
-    });
-    match exact {
-        Ok(true) => true,
-        Ok(false) => {
-            if let Some(button) = prefix_match {
-                action(&button).map(|()| true).unwrap_or_else(|error| {
-                    crate::log::line(&format!("hidden icon click: {error}"));
-                    false
-                })
+fn unique_button(names: &[String], name: &str) -> std::result::Result<usize, ClickResult> {
+    // Exact matches outrank prefixes. Never let enumeration order choose an account.
+    for compare in [same_tip, same_tip_prefix] {
+        let mut matches = names
+            .iter()
+            .enumerate()
+            .filter(|(_, candidate)| compare(candidate, name));
+        if let Some((index, _)) = matches.next() {
+            return if matches.next().is_none() {
+                Ok(index)
             } else {
-                false
-            }
-        }
-        Err(error) => {
-            crate::log::line(&format!("hidden icon click: {error}"));
-            false
+                Err(ClickResult::Ambiguous)
+            };
         }
     }
+    Err(ClickResult::Missing)
+}
+
+/// Resolve and invoke on the same worker, retaining COM until all elements drop.
+/// UI Automation exposes a default action and a context menu, no mouse gestures.
+pub fn activate(name: &str, right: bool) -> ClickResult {
+    crate::launcher::allow_foreground();
+    // SAFETY: Balance successful initialization after the last element drops.
+    let _com = ComGuard(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok());
+    for attempt in 0..2 {
+        let mut names = Vec::new();
+        let mut buttons = Vec::new();
+        let lookup = with_buttons(|button| {
+            // SAFETY: The element belongs to this apartment.
+            names.push(unsafe { button.CurrentName()? }.to_string());
+            buttons.push(button.clone());
+            Ok(false)
+        });
+        if let Err(error) = lookup {
+            crate::log::line(&format!("hidden icon lookup: {error}"));
+            return ClickResult::Failed;
+        }
+        let button = match unique_button(&names, name) {
+            Ok(index) => &buttons[index],
+            Err(ClickResult::Missing) if attempt == 0 => continue,
+            Err(reason) => return reason,
+        };
+        // SAFETY: COM and the selected element are live for the entire call.
+        let result = unsafe {
+            if right {
+                button
+                    .cast::<IUIAutomationElement3>()
+                    .and_then(|item| item.ShowContextMenu())
+            } else {
+                button
+                    .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                    .and_then(|pattern| pattern.Invoke())
+            }
+        };
+        return match result {
+            Ok(()) => ClickResult::Invoked,
+            Err(error) => {
+                crate::log::line(&format!("hidden icon invocation: {error}"));
+                ClickResult::Failed
+            }
+        };
+    }
+    ClickResult::Missing
+}
+
+#[must_use]
+pub fn invoke(name: &str) -> bool {
+    activate(name, false) == ClickResult::Invoked
+}
+
+#[must_use]
+pub fn show_menu(name: &str) -> bool {
+    activate(name, true) == ClickResult::Invoked
 }
 
 /// Runs `visit` on each icon until it returns `true`.
@@ -680,6 +706,23 @@ mod tests {
         assert!(same_tip("Discord\r\n2 unread", "Discord 2 unread "));
         assert!(!same_tip("Discord", "Discord 2 unread"));
         assert!(!same_tip("", " "));
+    }
+
+    #[test]
+    fn ambiguous_buttons_never_use_enumeration_order() {
+        use super::{ClickResult, unique_button};
+        let names = ["Mail - A".to_owned(), "Mail - B".to_owned()];
+        assert_eq!(
+            unique_button(&names, "Mail - C"),
+            Err(ClickResult::Ambiguous)
+        );
+        assert_eq!(unique_button(&names, "Mail - B"), Ok(1));
+        assert_eq!(
+            unique_button(&["Mail".into(), "Mail".into()], "Mail"),
+            Err(ClickResult::Ambiguous)
+        );
+        assert_eq!(unique_button(&names, "Other"), Err(ClickResult::Missing));
+        assert_eq!(unique_button(&names[..1], "Mail - New"), Ok(0));
     }
 
     #[test]

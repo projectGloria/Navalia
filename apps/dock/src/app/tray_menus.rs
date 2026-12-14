@@ -222,10 +222,18 @@ pub(crate) fn click_tray_icon(
     click: TrayClick,
     pointer: (i32, i32),
     anchor: POINT,
+    shelf_path: Option<&str>,
 ) -> bool {
     let right = matches!(click, TrayClick::Right);
+    if !right && icon.program.eq_ignore_ascii_case("taskmgr.exe") {
+        // The first press already restored the window. Avoid a second launch.
+        if click != TrayClick::Double {
+            open_task_manager();
+        }
+        return true;
+    }
     if matches!(icon.key, IconKey::Explorers(_)) {
-        click_explorers_icon(icon.tip.clone(), right, anchor);
+        click_explorers_icon(icon.tip.clone(), right, anchor, shelf_path);
         return true;
     }
     let wait = wait_for(right);
@@ -240,7 +248,7 @@ pub(crate) fn click_tray_icon(
         tray::ClickOutcome::Blocked => {
             drop(watch);
             if !icon.tip.is_empty() {
-                click_explorers_icon(icon.tip.clone(), right, anchor);
+                click_explorers_icon(icon.tip.clone(), right, anchor, shelf_path);
                 true
             } else {
                 false
@@ -250,17 +258,71 @@ pub(crate) fn click_tray_icon(
     }
 }
 
-fn click_explorers_icon(name: String, right: bool, anchor: POINT) {
+fn open_task_manager() {
+    // Task Manager accepts callback messages without restoring its window.
+    // Use the same single-instance activation as the dock's Task Manager command.
+    super::run_outside(Outside::Open("taskmgr.exe".into()));
+}
+
+#[test]
+#[ignore = "Requires a running Task Manager in the background and brings it forward"]
+fn task_manager_tray_click_activates_existing_process() -> anyhow::Result<()> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    let active = || {
+        let mut pid = 0;
+        // SAFETY: Read only the current foreground process ID.
+        unsafe {
+            GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid));
+        }
+        pid
+    };
+    let host = tray::TrayHost::start(0, 0).ok_or_else(|| anyhow::anyhow!("no tray host"))?;
+    let icon = (0..50)
+        .find_map(|_| {
+            thread::sleep(Duration::from_millis(100));
+            host.icons()
+                .into_iter()
+                .find(|icon| icon.shown() && icon.program == "taskmgr.exe")
+        })
+        .ok_or_else(|| anyhow::anyhow!("no visible Task Manager icon"))?;
+    assert_ne!(
+        active(),
+        icon.owner_pid,
+        "Task Manager must start in the background"
+    );
+    assert!(click_tray_icon(
+        &icon,
+        TrayClick::Left,
+        (0, 0),
+        POINT::default(),
+        None
+    ));
+    for _ in 0..50 {
+        thread::sleep(Duration::from_millis(100));
+        if active() == icon.owner_pid {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("the original Task Manager process did not become foreground")
+}
+
+fn click_explorers_icon(name: String, right: bool, anchor: POINT, shelf_path: Option<&str>) {
+    let fallback = shelf_path.map(str::to_owned);
     let watch = adopts_menus().then(|| Watch::start(None));
     spawn("navalia-tray-click", move || {
-        let clicked = if right {
-            overflow::show_menu(&name)
-        } else {
-            overflow::invoke(&name)
-        };
-        if !clicked {
-            navalia_shell::log::line("hidden icon click: the icon is gone");
+        let result = overflow::activate(&name, right);
+        if result == overflow::ClickResult::Invoked {
+            return;
         }
+        navalia_shell::log::line(&format!("hidden icon click: {result:?}"));
+        if !right
+            && result == overflow::ClickResult::Missing
+            && let Some(id) = fallback
+            && crate::shell_work::dispatch(crate::shell_work::Action::Open { id }).is_ok()
+        {
+            return;
+        }
+        crate::shell_work::notify_not_started();
     });
     if let Some(watch) = watch {
         adopt(watch, wait_for(right), anchor);
@@ -393,6 +455,14 @@ fn pick_from_list(
         .zip(icons)
         .filter_map(|(command, entry)| entry.for_bar().map(|_| command))
         .collect();
+    // Only wait for a second press when the owner can receive mouse messages.
+    let double_clickable = (1..)
+        .zip(icons)
+        .filter_map(|(command, entry)| match entry {
+            Entry::Own(icon) if !icon.program.eq_ignore_ascii_case("taskmgr.exe") => Some(command),
+            _ => None,
+        })
+        .collect();
     let quittable: Vec<u32> = (1..)
         .zip(quits.iter())
         .filter_map(|(command, quit)| quit.as_ref().map(|_| command))
@@ -406,6 +476,7 @@ fn pick_from_list(
             dark,
             Placement::Above,
             draggable,
+            double_clickable,
             &quittable,
             &mut |command| quit_from_list(quits, command),
         )
@@ -429,7 +500,7 @@ fn act_on_entry(gfx: &Gfx, entry: &Entry, pick: Pick, anchor: POINT, dark: bool)
     // SAFETY: The output points to a writable POINT.
     let _ = unsafe { GetCursorPos(&mut point) };
     let clicked = |icon: &TrayIcon, click| {
-        if !click_tray_icon(icon, click, (point.x, point.y), anchor) {
+        if !click_tray_icon(icon, click, (point.x, point.y), anchor, None) {
             navalia_shell::log::line("tray icon click: its app is gone");
         }
     };
@@ -452,8 +523,18 @@ fn act_on_entry(gfx: &Gfx, entry: &Entry, pick: Pick, anchor: POINT, dark: bool)
             }
         }
         Entry::Own(icon) if right => clicked(icon, TrayClick::Right),
+        Entry::Own(icon) if pick == Pick::Double => clicked(icon, TrayClick::FullDouble),
         Entry::Own(icon) => clicked(icon, TrayClick::Left),
-        Entry::Explorers(_, icon) => click_explorers_icon(icon.name.clone(), right, anchor),
+        Entry::Explorers(_, icon)
+            if !right
+                && icon
+                    .programs
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case("taskmgr.exe")) =>
+        {
+            open_task_manager()
+        }
+        Entry::Explorers(_, icon) => click_explorers_icon(icon.name.clone(), right, anchor, None),
     }
 }
 

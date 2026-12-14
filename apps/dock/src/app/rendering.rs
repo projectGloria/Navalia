@@ -31,6 +31,17 @@ use super::{
     window_id, window_of,
 };
 
+/// Let the bottom backdrop cover the maximized frame and the adjacent
+/// one-pixel highlight some apps draw inside it. AppBar uses physical pixels.
+/// Use the configured style so clearing the desktop never resizes windows.
+fn reserved_depth(strip: i32, edge: DockEdge, style: navalia_config::TaskbarStyle) -> i32 {
+    if edge == DockEdge::Bottom && style != navalia_config::TaskbarStyle::Clear {
+        (strip - 2).max(0)
+    } else {
+        strip
+    }
+}
+
 impl App {
     /// List of items: apps, recents, Downloads, and recycle bin, separated into
     /// sections as in macOS.
@@ -550,18 +561,7 @@ impl App {
                 DockEdge::Left => Edge::Left,
                 DockEdge::Right => Edge::Right,
             };
-            // Overlap the bottom taskbar by 1px so maximized windows' 1px bottom
-            // border (e.g. Brave/Chromium) tucks behind the topmost taskbar.
-            // The chosen style decides, not the cleared look of an empty
-            // desktop: a work area that changed with it would resize every
-            // window, mid-drag too, each time the taskbar clears or fills.
-            let reserved_strip = if docked_bottom
-                && self.config.taskbar_style != navalia_config::TaskbarStyle::Clear
-            {
-                strip.saturating_sub(1)
-            } else {
-                strip
-            };
+            let reserved_strip = reserved_depth(strip, edge, self.config.taskbar_style);
             appbar.reserve(side, reservation, reserved_strip);
         }
         Ok(())
@@ -811,5 +811,24 @@ impl App {
         }
         self.magnified_scratch = state;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use navalia_config::TaskbarStyle::{Clear, Frosted, Opaque};
+
+    #[test]
+    fn bottom_backdrop_covers_both_frame_rows_without_reserving_hidden_space() {
+        for style in [Opaque, Frosted] {
+            assert_eq!(reserved_depth(66, DockEdge::Bottom, style), 64);
+            assert_eq!(reserved_depth(0, DockEdge::Bottom, style), 0);
+            assert_eq!(reserved_depth(1, DockEdge::Bottom, style), 0);
+            for edge in [DockEdge::Left, DockEdge::Right] {
+                assert_eq!(reserved_depth(66, edge, style), 66);
+            }
+        }
+        assert_eq!(reserved_depth(66, DockEdge::Bottom, Clear), 66);
     }
 }

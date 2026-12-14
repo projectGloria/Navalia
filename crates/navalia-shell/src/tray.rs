@@ -307,32 +307,20 @@ fn apply(
     serial: &AtomicU64,
 ) -> bool {
     let key = notify.key();
-    let found = icons.iter().position(|icon| icon.key == key).or_else(|| {
-        (notify.hwnd != 0).then(|| {
-            icons
-                .iter()
-                .position(|icon| icon.owner == notify.hwnd && icon.uid == notify.uid)
-        })?
-    });
+    // GUIDs and (window, ID) pairs are separate shell identity namespaces.
+    // A single owner can publish several GUID icons, all with uID zero.
+    let found = icons.iter().position(|icon| icon.key == key);
     match (notify.message, found) {
         (NIM_DELETE, Some(index)) => {
             icons.remove(index);
             true
         }
         (NIM_SETVERSION, Some(index)) => {
-            if notify.flags & NIF_GUID != 0 {
-                icons[index].key = key;
-            }
             let changed = icons[index].version != notify.version;
             icons[index].version = notify.version;
             changed
         }
-        (NIM_ADD | NIM_MODIFY, Some(index)) => {
-            if notify.flags & NIF_GUID != 0 {
-                icons[index].key = key;
-            }
-            update(&mut icons[index], notify, image, serial)
-        }
+        (NIM_ADD | NIM_MODIFY, Some(index)) => update(&mut icons[index], notify, image, serial),
         // Explorer refuses an add it already has: icons re-sent after
         // `TaskbarCreated` are kept if they carry a window and visible/callback
         // data, while truly rejected empty adds are dropped.
@@ -441,7 +429,10 @@ fn update(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayClick {
     Left,
+    /// Second press on the bar, after the first was already dispatched.
     Double,
+    /// Both presses collected by the hidden-icons menu.
+    FullDouble,
     Right,
 }
 
@@ -451,6 +442,11 @@ fn click_events(click: TrayClick, version: u32) -> Vec<u32> {
     let mut events = match click {
         TrayClick::Left => vec![WM_LBUTTONDOWN, WM_LBUTTONUP],
         TrayClick::Double => vec![WM_LBUTTONDBLCLK, WM_LBUTTONUP],
+        TrayClick::FullDouble => {
+            let mut events = click_events(TrayClick::Left, version);
+            events.extend(click_events(TrayClick::Double, version));
+            events
+        }
         TrayClick::Right => vec![WM_RBUTTONDOWN, WM_RBUTTONUP],
     };
     match click {
@@ -548,9 +544,10 @@ pub fn try_click(icon: &TrayIcon, click: TrayClick, anchor: (i32, i32)) -> Click
     // does when the real taskbar sends the click.
     unsafe {
         GetWindowThreadProcessId(owner, Some(&mut pid));
-        if pid != 0 {
-            let _ = AllowSetForegroundWindow(pid);
+        if pid == 0 || (icon.owner_pid != 0 && pid != icon.owner_pid) {
+            return ClickOutcome::Gone;
         }
+        let _ = AllowSetForegroundWindow(pid);
     }
     nudge_in_front();
     if let Ok(mut recent) = CLICKED_ICON.lock() {
@@ -1449,7 +1446,56 @@ mod tests {
     }
 
     #[test]
+    fn guids_sharing_a_window_and_id_remain_independent() -> Result<(), String> {
+        let serial = AtomicU64::new(0);
+        let mut icons = Vec::new();
+        let notification = |call, guid| {
+            parse_notify(&message(call, NIF_GUID | NIF_ICON, |bytes| {
+                bytes[NID_GUID] = guid;
+            }))
+            .ok_or("invalid GUID notification")
+        };
+        for guid in [1, 2] {
+            assert!(apply(
+                &mut icons,
+                &notification(NIM_ADD, guid)?,
+                image(guid),
+                true,
+                &serial
+            ));
+        }
+        assert_eq!(icons.len(), 2);
+        assert!(!apply(
+            &mut icons,
+            &notification(NIM_DELETE, 3)?,
+            None,
+            true,
+            &serial
+        ));
+        assert!(apply(
+            &mut icons,
+            &notification(NIM_DELETE, 1)?,
+            None,
+            true,
+            &serial
+        ));
+        assert_eq!(icons.len(), 1);
+        assert_eq!(icons[0].key, notification(NIM_ADD, 2)?.key());
+        Ok(())
+    }
+
+    #[test]
     fn clicks_follow_the_icon_version() {
+        assert_eq!(
+            click_events(TrayClick::FullDouble, 4),
+            [
+                WM_LBUTTONDOWN,
+                WM_LBUTTONUP,
+                NIN_SELECT,
+                WM_LBUTTONDBLCLK,
+                WM_LBUTTONUP
+            ]
+        );
         assert_eq!(
             click_events(TrayClick::Left, 0),
             [WM_LBUTTONDOWN, WM_LBUTTONUP]

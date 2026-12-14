@@ -130,6 +130,18 @@ export function App() {
         .then((values) => { if (alive) setWindowsPreferences(values); })
         .catch(() => { });
     };
+    let initialized = false;
+    const initializeUpdates = (loaded: Config) => {
+      if (initialized) return;
+      initialized = true;
+      if (!loaded.checkUpdates) {
+        setUpdateState({ kind: "off" });
+        return;
+      }
+      checkUpdate()
+        .then((found) => alive && setUpdateState(toUpdateState(found)))
+        .catch(() => alive && setUpdateState({ kind: "error" }));
+    };
     const refreshOnFocus = async () => {
       const read = ++focusRead;
       readWindowsPreferences();
@@ -140,6 +152,7 @@ export function App() {
       // or a newer focus read with an older snapshot from the native bridge.
       if (alive && read === focusRead && !pending.current && writes.current === queued) {
         setConfig(loaded);
+        initializeUpdates(loaded);
       }
     };
     const onFocus = () => { void refreshOnFocus().catch(() => { }); };
@@ -147,19 +160,12 @@ export function App() {
     window.addEventListener("focus", onFocus);
     loadConfig()
       .then((loaded) => {
-        if (!alive) return;
+        // A focus read may already have populated the controls and allowed edits.
+        if (!alive || initialized) return;
         setConfig(loaded);
-        // The update check; the user can turn it off. (The dock's AI usage
-        // and the wallpaper downloads are the other network uses.)
-        if (!loaded.checkUpdates) {
-          setUpdateState({ kind: "off" });
-          return;
-        }
-        checkUpdate()
-          .then((found) => alive && setUpdateState(toUpdateState(found)))
-          .catch(() => alive && setUpdateState({ kind: "error" }));
+        initializeUpdates(loaded);
       })
-      .catch(() => alive && setFailed(true));
+      .catch(() => alive && !initialized && setFailed(true));
     // Autostart queries Task Scheduler/registry off the config critical path so first paint isn't delayed.
     getAutostart()
       .then((starts) => alive && setAutostartState(starts))
