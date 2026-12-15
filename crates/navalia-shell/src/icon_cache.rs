@@ -22,8 +22,9 @@ use crate::{
 
 /// Changed when icons are read differently, so entries from before are read
 /// again (2: programs' icons come from their own resources; 3: Store apps'
-/// logos without their tile).
-const MAGIC: &[u8; 4] = b"WDI3";
+/// logos without their tile; 4: programs whose shortcut names another of
+/// their icons, such as a browser's beta channel, show that one).
+const MAGIC: &[u8; 4] = b"WDI4";
 const HEADER_LEN: usize = 4 + 8 + 4 + 4 + 4;
 const SECONDS_PER_DAY: u64 = 86_400;
 
@@ -93,7 +94,11 @@ impl IconCache {
 
         let icon = match &bin_icon {
             Some((file, index)) => load_icon_at(file, *index, size)?,
-            None => load_icon(source, size)?,
+            // Brave Beta's `brave.exe` begins with the stable channel's
+            // icon; its shortcut names its own (see `program_icon_location`).
+            None => crate::pins::program_icon_location(source)
+                .and_then(|(file, index)| load_icon_at(&file, index, size).ok())
+                .map_or_else(|| load_icon(source, size), Ok)?,
         };
         let visual = AppVisual {
             name: display_name(source),

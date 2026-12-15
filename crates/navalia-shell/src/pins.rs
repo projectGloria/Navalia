@@ -794,6 +794,9 @@ struct LinkDetails {
     target: Option<String>,
     arguments: String,
     app_id: Option<String>,
+    /// The icon the shortcut names (`file`, `index`), environment variables
+    /// expanded; `None` when it shows its target's first icon.
+    icon: Option<(String, i32)>,
 }
 
 /// Reads a shortcut's target path, arguments, and optional `AppUserModelID`
@@ -831,11 +834,156 @@ fn read_link_details(link: &Path) -> Option<LinkDetails> {
             .and_then(|store| store.GetValue(&PKEY_AppUserModel_ID).ok())
             .map(|value| value.to_string())
             .filter(|app_id| !app_id.is_empty());
+        let mut icon_file = [0u16; 1024];
+        let mut icon_index = 0i32;
+        let icon = shell_link
+            .GetIconLocation(&mut icon_file, &mut icon_index)
+            .ok()
+            .map(|()| expand_environment(&text(&icon_file)))
+            .filter(|file| !file.trim().is_empty())
+            .map(|file| (file, icon_index));
         Some(LinkDetails {
             target,
             arguments: arguments.trim().to_owned(),
             app_id,
+            icon,
         })
+    }
+}
+
+/// `text` with each `%NAME%` replaced by that environment variable, as
+/// shortcuts write icon locations (`%ProgramFiles%\App\app.exe`). A name
+/// that is not set is left as it is.
+fn expand_environment(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('%') else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        match env::var(&after[..end]) {
+            Ok(value) if end > 0 => out.push_str(&value),
+            _ => out.push_str(&rest[start..start + end + 2]),
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// A program's icon as the Start menu and the taskbar show it, when that is
+/// not the first icon in its file: `(file, index)`.
+///
+/// Some programs carry the icons of several editions and say in their
+/// shortcut which one is theirs: Brave Beta's `brave.exe` starts with the
+/// orange icon of the stable channel, and its shortcut names the blue one,
+/// `brave.exe,9` (Chrome, Edge and their channels do the same). Windows
+/// shows a running program with its shortcut's icon, so the dock does too.
+///
+/// Taken from a shortcut that opens `id`, pinned to the taskbar first, then
+/// in the Start menu; one without arguments first. One with arguments
+/// counts only when it names an icon in the program itself (Chromium's
+/// shortcuts add `--source-shortcut-location`): a profile's or a web app's
+/// shortcut names an icon file of its own. `None` when none names another
+/// icon. The shortcuts are read at most once a minute, and only when an
+/// icon is not cached yet.
+///
+/// Requires COM to be initialized on the calling thread.
+#[must_use]
+pub fn program_icon_location(id: &str) -> Option<(String, i32)> {
+    type Icons = Vec<(String, (String, i32))>;
+    const TTL: std::time::Duration = std::time::Duration::from_secs(60);
+    static INDEX: std::sync::Mutex<Option<(std::time::Instant, std::sync::Arc<Icons>)>> =
+        std::sync::Mutex::new(None);
+
+    if !is_program(id) {
+        return None;
+    }
+    let cached = INDEX
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+        .filter(|(built, _)| built.elapsed() < TTL)
+        .map(|(_, icons)| icons);
+    let icons = cached.unwrap_or_else(|| {
+        let start_menu = |root: &str| {
+            env::var_os(root)
+                .map(|root| PathBuf::from(root).join(r"Microsoft\Windows\Start Menu\Programs"))
+        };
+        let mut links = Vec::new();
+        for folder in [
+            taskbar_folder(),
+            start_menu("APPDATA"),
+            start_menu("ProgramData"),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            collect_shortcuts(&folder, 3, &mut links);
+        }
+        let mut icons: Vec<(bool, String, (String, i32))> = links
+            .iter()
+            .filter_map(|link| {
+                let details = read_link_details(link)?;
+                let target = normalize_id(details.target.as_deref()?);
+                let icon = details.icon?;
+                let has_arguments = !details.arguments.is_empty();
+                // A shortcut with arguments may open a profile or a web app,
+                // whose icon is a file of its own; one of the program's own
+                // icons is still its edition's.
+                (!has_arguments || normalize_id(&icon.0) == target).then_some((
+                    has_arguments,
+                    target,
+                    icon,
+                ))
+            })
+            .collect();
+        // Stable: shortcuts without arguments first, each in folder order.
+        icons.sort_by_key(|(has_arguments, _, _)| *has_arguments);
+        let icons: Icons = icons
+            .into_iter()
+            .map(|(_, target, icon)| (target, icon))
+            .collect();
+        let icons = std::sync::Arc::new(icons);
+        if let Ok(mut guard) = INDEX.lock() {
+            *guard = Some((std::time::Instant::now(), std::sync::Arc::clone(&icons)));
+        }
+        icons
+    });
+    chosen_icon(id, &icons)
+}
+
+/// The first icon location given for `id`, unless it is `id`'s first icon.
+fn chosen_icon(id: &str, icons: &[(String, (String, i32))]) -> Option<(String, i32)> {
+    icons
+        .iter()
+        .find(|(target, _)| target == id)
+        .map(|(_, location)| location.clone())
+        .filter(|(file, index)| !(*index == 0 && normalize_id(file) == id))
+}
+
+/// The shortcuts in `folder` and, up to `depth` levels down, its subfolders;
+/// those at the top of a folder first.
+fn collect_shortcuts(folder: &Path, depth: u32, out: &mut Vec<PathBuf>) {
+    let Ok(read) = fs::read_dir(folder) else {
+        return;
+    };
+    let mut entries: Vec<_> = read
+        .flatten()
+        .filter_map(|entry| Some((entry.file_type().ok()?.is_dir(), entry.path())))
+        .collect();
+    entries.sort();
+    for (is_folder, path) in entries {
+        if is_folder {
+            if depth > 0 {
+                collect_shortcuts(&path, depth - 1, out);
+            }
+        } else if crate::tracker::is_shortcut(&path.to_string_lossy()) {
+            out.push(path);
+        }
     }
 }
 
@@ -876,6 +1024,35 @@ mod tests {
             "Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic"
         );
         assert!(explorer < Some(store[0].0) && Some(store[0].0) < brave);
+    }
+
+    #[test]
+    fn a_program_takes_the_icon_its_shortcut_names() {
+        let beta = r"c:\program files\bravesoftware\brave-browser-beta\application\brave.exe";
+        let stable = r"c:\program files\bravesoftware\brave-browser\application\brave.exe";
+        let icons = vec![
+            (stable.to_owned(), (stable.to_uppercase(), 0)),
+            (beta.to_owned(), (beta.to_uppercase(), 9)),
+        ];
+        assert_eq!(chosen_icon(beta, &icons), Some((beta.to_uppercase(), 9)));
+        // Its own first icon is the one the program shows anyway.
+        assert_eq!(chosen_icon(stable, &icons), None);
+        assert_eq!(chosen_icon(r"c:\other.exe", &icons), None);
+    }
+
+    #[test]
+    fn environment_variables_in_icon_locations_are_expanded() {
+        let root = env::var("SystemRoot").unwrap_or_default();
+        assert_eq!(
+            expand_environment(r"%SystemRoot%\notepad.exe"),
+            format!(r"{root}\notepad.exe")
+        );
+        assert_eq!(expand_environment("100%"), "100%");
+        assert_eq!(expand_environment("%%"), "%%");
+        assert_eq!(
+            expand_environment(r"%NAVALIA_SURELY_UNSET%\a"),
+            r"%NAVALIA_SURELY_UNSET%\a"
+        );
     }
 
     #[test]
