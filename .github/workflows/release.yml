@@ -167,9 +167,26 @@ jobs:
 
       - name: Update Defender definitions for release analysis
         if: env.SIGNING_MODE != 'Test'
-        timeout-minutes: 5
+        timeout-minutes: 8
         shell: pwsh
-        run: Update-MpSignature -ErrorAction Stop
+        # The runner's Defender service sometimes refuses the first call
+        # ("The remote procedure call failed"); try again, then from
+        # Microsoft Update, and still fail if every attempt does.
+        run: |
+          $sources = @($null, $null, 'MicrosoftUpdateServer')
+          for ($attempt = 1; $attempt -le $sources.Count; $attempt++) {
+            try {
+              $source = $sources[$attempt - 1]
+              if ($source) { Update-MpSignature -UpdateSource $source -ErrorAction Stop }
+              else { Update-MpSignature -ErrorAction Stop }
+              Write-Host "Defender definitions updated (attempt $attempt)."
+              exit 0
+            } catch {
+              Write-Warning "Attempt $attempt failed: $($_.Exception.Message)"
+              if ($attempt -lt $sources.Count) { Start-Sleep -Seconds 20 }
+            }
+          }
+          throw 'Defender definitions could not be updated.'
 
       - name: Analyze the final release files with Microsoft Defender
         if: env.SIGNING_MODE != 'Test'
