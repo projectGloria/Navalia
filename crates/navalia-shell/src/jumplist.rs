@@ -842,6 +842,7 @@ fn open_item(id_list: &[u8], program: Option<&str>) -> windows::core::Result<()>
     if !is_id_list(id_list) {
         return Err(windows::core::Error::from_hresult(E_INVALIDARG));
     }
+    crate::environment::refresh();
     let pointer = id_list.as_ptr().cast::<ITEMIDLIST>();
     // SAFETY: `id_list` is a whole ID list (checked above), and `take_string` frees it.
     let file = unsafe {

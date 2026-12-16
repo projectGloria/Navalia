@@ -97,6 +97,8 @@ fn shell_execute(
     async_launch: bool,
 ) -> Result<(), LaunchError> {
     allow_foreground();
+    // The launched app inherits this process's environment; see `environment`.
+    crate::environment::refresh();
     // SAFETY: Suppresses system modal error popups (e.g. broken shell extensions or missing ordinals).
     unsafe {
         let _ = SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);

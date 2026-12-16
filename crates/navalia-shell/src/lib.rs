@@ -4,6 +4,7 @@ pub mod autostart;
 mod chevron;
 pub mod dock_link;
 pub mod end_task;
+pub mod environment;
 pub mod files;
 pub mod folder;
 pub mod http;
