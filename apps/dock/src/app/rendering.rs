@@ -158,6 +158,28 @@ impl App {
     }
 
     pub(super) fn refresh(&mut self) -> Result<()> {
+        // The bar draws once, however many of its inputs the new scene changes.
+        if let Some(bar) = &mut self.menubar {
+            bar.begin_batch();
+        }
+        let reservation = self.rebuild();
+        if let Some(bar) = &mut self.menubar
+            && let Err(error) = bar.end_batch(&self.gfx)
+        {
+            crate::recovery::graphics_error(&error);
+            navalia_shell::log::line(&format!("menu bar: {error:#}"));
+        }
+        // Last: reserving space is a synchronous call to Explorer (40-60 ms
+        // measured), and the dock is already on screen meanwhile.
+        if let (Some((side, screen, strip)), Some(appbar)) = (reservation?, &mut self.appbar) {
+            appbar.reserve(side, screen, strip);
+        }
+        Ok(())
+    }
+
+    /// Rebuilds the scene if its inputs changed, and gives the edge, screen and
+    /// depth to reserve for it; `None` when nothing changed.
+    fn rebuild(&mut self) -> Result<Option<(Edge, RECT, i32)>> {
         if self.stage.is_none()
             && let Some(bar) = &mut self.menubar
             && let Err(error) = bar.refresh(&self.gfx)
@@ -188,7 +210,7 @@ impl App {
             entries: self.current_entries(),
         };
         if self.stage.as_ref().is_some_and(|stage| stage.key == key) {
-            return Ok(());
+            return Ok(None);
         }
         // An unfolded group shows its apps as they were: it closes if they changed.
         if let Some(view) = &self.group_view
@@ -545,26 +567,20 @@ impl App {
         }
         self.schedule_trim();
         self.render()?;
-        // Last: reserving space is a synchronous call to Explorer (40-60 ms
-        // measured), and the dock is already on screen meanwhile.
-        let automatic = self.config.hides_automatically();
-        if let Some(appbar) = &mut self.appbar {
-            // Auto-hide reserves zero height. Moving the dock must never
-            // change the destination monitor's work area.
-            let reservation = if automatic {
-                primary_monitor().map_or(screen, |primary| primary.screen)
-            } else {
-                screen
-            };
-            let side = match edge {
-                DockEdge::Bottom => Edge::Bottom,
-                DockEdge::Left => Edge::Left,
-                DockEdge::Right => Edge::Right,
-            };
-            let reserved_strip = reserved_depth(strip, edge, self.config.taskbar_style);
-            appbar.reserve(side, reservation, reserved_strip);
-        }
-        Ok(())
+        // Auto-hide reserves zero height. Moving the dock must never
+        // change the destination monitor's work area.
+        let reservation = if self.config.hides_automatically() {
+            primary_monitor().map_or(screen, |primary| primary.screen)
+        } else {
+            screen
+        };
+        let side = match edge {
+            DockEdge::Bottom => Edge::Bottom,
+            DockEdge::Left => Edge::Left,
+            DockEdge::Right => Edge::Right,
+        };
+        let reserved_strip = reserved_depth(strip, edge, self.config.taskbar_style);
+        Ok(Some((side, reservation, reserved_strip)))
     }
 
     pub(super) fn place_windows(&self) -> Result<()> {

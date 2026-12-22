@@ -3,10 +3,15 @@ use std::{fs, mem::size_of, path::Path};
 use thiserror::Error;
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, PROPERTYKEY, S_OK, SIZE, WPARAM},
+        Foundation::{FreeLibrary, HMODULE, HWND, LPARAM, PROPERTYKEY, S_OK, SIZE, WPARAM},
         Graphics::Gdi::{
             BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC,
             GetDIBits, GetObjectW, HBITMAP, ReleaseDC,
+        },
+        System::LibraryLoader::{
+            EnumResourceNamesW, FindResourceW, LOAD_LIBRARY_AS_DATAFILE,
+            LOAD_LIBRARY_AS_IMAGE_RESOURCE, LoadLibraryExW, LoadResource, LockResource,
+            SizeofResource,
         },
         UI::{
             Shell::{
@@ -14,13 +19,13 @@ use windows::{
                 SHDefExtractIconW, SIIGBF_ICONONLY,
             },
             WindowsAndMessaging::{
-                DestroyIcon, GCLP_HICON, GCLP_HICONSM, GetClassLongPtrW, GetIconInfo, HICON,
-                ICON_BIG, ICON_SMALL, ICONINFO, IsWindow, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
-                WM_GETICON,
+                DestroyIcon, GCLP_HICON, GCLP_HICONSM, GetClassLongPtrW, GetIconInfo,
+                GetIconInfoExW, HICON, ICON_BIG, ICON_SMALL, ICONINFO, ICONINFOEXW, IsWindow,
+                SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_GETICON,
             },
         },
     },
-    core::{GUID, HSTRING, Interface},
+    core::{BOOL, GUID, HSTRING, Interface, PCWSTR},
 };
 
 #[derive(Debug, Error)]
@@ -221,57 +226,278 @@ fn icon_at(path: &str, index: i32, size: u32) -> Option<IconImage> {
     icon_image(icon.0)
 }
 
-/// Returns the window's runtime `WM_SETICON` icon when it differs from the
-/// window class's static icon (e.g. apps like ThrottleStop that swap between
-/// red and green icons at runtime).
-#[must_use]
-pub fn dynamic_window_icon(hwnd: isize) -> Option<(isize, IconImage)> {
-    dynamic_window_icon_if_changed(hwnd, None)
+/// Icon groups in a program's resources (`RT_GROUP_ICON`).
+const ICON_GROUP: PCWSTR = PCWSTR(14 as *const u16);
+
+/// The width of the largest image of the icon at `index` of `path` (an icon
+/// file, or a program's resources; a negative `index` is a resource id).
+/// `None` when it cannot be told, for example for a Windows program whose
+/// icons are kept in a separate `.mun` file.
+fn largest_frame(path: &str, index: i32) -> Option<u32> {
+    if Path::new(path)
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("ico"))
+    {
+        return largest_in_directory(&fs::read(path).ok()?, 16);
+    }
+
+    struct Search {
+        skip: i32,
+        found: Option<u32>,
+    }
+    unsafe extern "system" fn visit(
+        module: HMODULE,
+        _kind: PCWSTR,
+        name: PCWSTR,
+        search: isize,
+    ) -> BOOL {
+        // SAFETY: `search` is the `Search` passed below, alive during the
+        // enumeration; the module and the name are the enumeration's own.
+        unsafe {
+            let search = &mut *(search as *mut Search);
+            if search.skip == 0 {
+                search.found = group_frame(module, name);
+                return false.into();
+            }
+            search.skip -= 1;
+        }
+        true.into()
+    }
+
+    let mut search = Search {
+        skip: index,
+        found: None,
+    };
+    // SAFETY: The file is mapped as data, never run, and freed after its last use.
+    unsafe {
+        let module = LoadLibraryExW(
+            &HSTRING::from(path),
+            None,
+            LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE,
+        )
+        .ok()?;
+        if index < 0 {
+            // A resource id in place of a name, as `MAKEINTRESOURCE` makes.
+            let name = PCWSTR(index.unsigned_abs() as usize as *const u16);
+            search.found = group_frame(module, name);
+        } else {
+            // Stopping early is reported as an error; `found` tells.
+            let _ = EnumResourceNamesW(
+                Some(module),
+                ICON_GROUP,
+                Some(visit),
+                &raw mut search as isize,
+            );
+        }
+        let _ = FreeLibrary(module);
+    }
+    search.found
 }
 
-/// Returns the window's runtime `WM_SETICON` icon only when its handle is
-/// different from `cached_hicon`, avoiding GDI bitmap reads when unchanged.
+/// The largest image listed by the icon group `name` of `module`.
+///
+/// # Safety
+/// `module` must be loaded, and `name` a resource name or id.
+unsafe fn group_frame(module: HMODULE, name: PCWSTR) -> Option<u32> {
+    // SAFETY: The resource's memory lives as long as the module, and its
+    // length is the one Windows gives for it.
+    unsafe {
+        let resource = FindResourceW(Some(module), name, ICON_GROUP);
+        if resource.is_invalid() {
+            return None;
+        }
+        let length = SizeofResource(Some(module), resource) as usize;
+        let data = LockResource(LoadResource(Some(module), resource).ok()?);
+        if data.is_null() {
+            return None;
+        }
+        largest_in_directory(std::slice::from_raw_parts(data.cast(), length), 14)
+    }
+}
+
+/// The largest width in an icon directory: a header of 6 bytes, then an entry
+/// of `entry_size` bytes per image (16 in a file, 14 in resources) beginning
+/// with the width, 0 meaning 256.
+fn largest_in_directory(bytes: &[u8], entry_size: usize) -> Option<u32> {
+    let count = u16::from_le_bytes([*bytes.get(4)?, *bytes.get(5)?]);
+    bytes
+        .get(6..)?
+        .chunks_exact(entry_size)
+        .take(count.into())
+        .map(|entry| match entry[0] {
+            0 => 256,
+            width => width.into(),
+        })
+        .max()
+}
+
+/// What a window's own icon means for its app's icon in the dock.
+#[derive(Debug)]
+pub enum LiveIcon {
+    /// Still the icon seen last time, or the window did not answer.
+    Unchanged,
+    /// The app's usual picture, or none: the dock shows the app's icon. With
+    /// the handle seen, 0 for none.
+    Own(isize),
+    /// Another picture, as ThrottleStop swaps its red and green ones.
+    Different(isize, IconImage),
+}
+
+/// Compares the icon `hwnd` was given at run time (`WM_SETICON`) with its
+/// app's. Many apps set the very icon they have, only smaller (32 pixels), and
+/// showing that one made the dock blurry. `known` is the handle seen last time;
+/// `own` gives the icon the dock shows for the app.
+///
+/// Waits for the window's answer and reads files, so never call it on the UI
+/// thread. Requires COM to be initialized on the calling thread.
 #[must_use]
-pub fn dynamic_window_icon_if_changed(
+pub fn live_icon(
     hwnd: isize,
-    cached_hicon: Option<isize>,
-) -> Option<(isize, IconImage)> {
+    app_id: &str,
+    known: Option<isize>,
+    own: impl FnOnce() -> Option<IconImage>,
+) -> LiveIcon {
+    let Some(handle) = window_icon(hwnd) else {
+        return LiveIcon::Unchanged;
+    };
+    if known == Some(handle) {
+        return LiveIcon::Unchanged;
+    }
+    // As on the Windows taskbar, Store apps show their package's logo, and
+    // File Explorer its own icon rather than that of the folder open in it.
+    let explorer = Path::new(app_id)
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("explorer.exe"));
+    if handle == 0 || explorer || !crate::tracker::is_program(app_id) {
+        return LiveIcon::Own(handle);
+    }
+    let icon = HICON(handle as *mut _);
+    let Some(image) = icon_image(icon) else {
+        return LiveIcon::Unchanged;
+    };
+    // The program's image of the same size first: small ones are often drawn
+    // with less detail than large ones.
+    if program_icon(app_id, image.width).is_some_and(|own| same_picture(&own, &image))
+        || own().is_some_and(|own| same_picture(&own, &image))
+    {
+        return LiveIcon::Own(handle);
+    }
+    let sharper = sharper_icon(icon, &image);
+    LiveIcon::Different(handle, sharper.unwrap_or(image))
+}
+
+/// The handle of the icon set on a window at run time; 0 when it has none but
+/// its class's, `None` when the window is gone or does not answer.
+fn window_icon(hwnd: isize) -> Option<isize> {
+    const ANSWER_MS: u32 = 200;
     let window = HWND(hwnd as *mut _);
     // SAFETY: Read-only window/class queries and a bounded-timeout WM_GETICON.
     unsafe {
         if !IsWindow(Some(window)).as_bool() {
             return None;
         }
-        let query = |kind: u32| -> usize {
+        let query = |kind: u32| {
             let mut result = 0usize;
-            let ok = SendMessageTimeoutW(
+            let answered = SendMessageTimeoutW(
                 window,
                 WM_GETICON,
                 WPARAM(kind as usize),
                 LPARAM(0),
                 SMTO_ABORTIFHUNG,
-                50,
+                ANSWER_MS,
                 Some(&mut result),
             );
-            if ok.0 != 0 { result } else { 0 }
+            (answered.0 != 0).then_some(result)
         };
-        let big = query(ICON_BIG);
-        let small = if big == 0 { query(ICON_SMALL) } else { 0 };
-        let hicon = if big != 0 { big } else { small };
-        if hicon == 0 {
-            return None;
+        let mut handle = query(ICON_BIG)?;
+        if handle == 0 {
+            handle = query(ICON_SMALL)?;
         }
-        if Some(hicon as isize) == cached_hicon {
-            return None;
+        if handle == GetClassLongPtrW(window, GCLP_HICON)
+            || handle == GetClassLongPtrW(window, GCLP_HICONSM)
+        {
+            handle = 0;
         }
-        let class_big = GetClassLongPtrW(window, GCLP_HICON);
-        let class_small = GetClassLongPtrW(window, GCLP_HICONSM);
-        if hicon == class_big || hicon == class_small {
-            return None;
-        }
-        let image = icon_image(HICON(hicon as *mut _))?;
-        Some((hicon as isize, image))
+        Some(handle as isize)
     }
+}
+
+/// The large version of a window's icon loaded from a program's resources, if
+/// there is one with the same picture as `image`.
+fn sharper_icon(icon: HICON, image: &IconImage) -> Option<IconImage> {
+    const SIDE: u32 = 256;
+    let mut info = ICONINFOEXW {
+        cbSize: size_of::<ICONINFOEXW>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `info` has its size set; the two bitmaps created are owned below.
+    if !unsafe { GetIconInfoExW(icon, &mut info) }.as_bool() {
+        return None;
+    }
+    let _bitmaps = (OwnedBitmap(info.hbmColor), OwnedBitmap(info.hbmMask));
+    if info.wResID == 0 {
+        return None;
+    }
+    let length = info.szModName.iter().position(|&unit| unit == 0)?;
+    let module = String::from_utf16(&info.szModName[..length]).ok()?;
+    let index = -i32::from(info.wResID);
+    if largest_frame(&module, index)? <= image.width {
+        return None;
+    }
+    let large = icon_at(&module, index, SIDE)?;
+    let same = same_picture(&large, image)
+        || icon_at(&module, index, image.width).is_some_and(|small| same_picture(&small, image));
+    same.then_some(large)
+}
+
+/// Whether two icons show the same picture, at any size. A few cells of a
+/// coarse grid may differ, as edges do between sizes; a changed colour or a
+/// status mark differs in more.
+fn same_picture(a: &IconImage, b: &IconImage) -> bool {
+    const FAR: i32 = 64;
+    const FEW: usize = 8;
+    const MEAN: i32 = 12;
+    let (Some(a), Some(b)) = (coarse(a), coarse(b)) else {
+        return false;
+    };
+    let (mut total, mut far) = (0, 0);
+    for (a, b) in a.iter().zip(&b) {
+        let difference = a.iter().zip(b).map(|(a, b)| (a - b).abs());
+        total += difference.clone().sum::<i32>();
+        far += usize::from(difference.max() > Some(FAR));
+    }
+    far <= FEW && total <= MEAN * 4 * a.len() as i32
+}
+
+/// The mean colour of each cell of a 16 by 16 grid over `image`.
+fn coarse(image: &IconImage) -> Option<Vec<[i32; 4]>> {
+    const CELLS: usize = 16;
+    let (width, height) = (image.width as usize, image.height as usize);
+    let pixels = image.bgra.as_chunks::<4>().0;
+    if width == 0 || height == 0 || pixels.len() != width * height {
+        return None;
+    }
+    let span = |cell: usize, length: usize| {
+        let start = cell * length / CELLS;
+        start..((cell + 1) * length / CELLS).max(start + 1)
+    };
+    let mut cells = Vec::with_capacity(CELLS * CELLS);
+    for row in 0..CELLS {
+        for column in 0..CELLS {
+            let mut sum = [0i32; 4];
+            let mut count = 0;
+            for y in span(row, height) {
+                for pixel in &pixels[y * width..][span(column, width)] {
+                    for (sum, &channel) in sum.iter_mut().zip(pixel) {
+                        *sum += i32::from(channel);
+                    }
+                    count += 1;
+                }
+            }
+            cells.push(sum.map(|sum| sum / count));
+        }
+    }
+    Some(cells)
 }
 
 /// The pixels of `icon`, premultiplied; `None` only if the icon cannot be read.

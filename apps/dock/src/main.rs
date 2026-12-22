@@ -23,6 +23,7 @@ mod folder_menu;
 mod gfx;
 mod group_view;
 mod guard;
+mod live_icons;
 mod mascot;
 mod menu;
 mod menubar;
@@ -126,6 +127,7 @@ fn run_dock(recovered: bool) -> Result<()> {
         ));
     }
     taskbar::give_back_on_exit();
+    app::flush_recents();
     if result.is_ok() {
         navalia_shell::log::line("exited");
     }

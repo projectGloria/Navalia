@@ -46,15 +46,18 @@ use windows::{
     core::{BOOL, Interface, w},
 };
 
-use crate::{assets::Visuals, drop::DropTarget, gfx::Gfx, strings, thumbnails::Thumbnails};
+use crate::{
+    assets::Visuals, drop::DropTarget, gfx::Gfx, live_icons::LiveIconReader, strings,
+    thumbnails::Thumbnails,
+};
 
 use super::{
     APP, APPBAR_CALLBACK, ASSETS_READY, App, BIN_CHANGED, CLOAK_HOOK, CONFIG_CHANGED, DROP_WINDOW,
-    FOREGROUND_HOOK, HOVER_OMEGA, LAST_FRONT, LAUNCH_BOUNCE_LIMIT, LOCATION_HOOK, MAIN_WINDOW,
-    MAX_SNAPSHOTS, MINIMIZE_HOOK, MOVESIZE_HOOK, Outside, PINS_CHANGED, SHELL_HOOK, SYNC_DELAY_MS,
-    SYNC_TIMER, TASKBAR_CREATED, TASKBAR_DELAY_MS, TASKBAR_MAX_ATTEMPTS, TASKBAR_PREFS_CHANGED,
-    TASKBAR_TAKEN, TASKBAR_TIMER, UPDATE_AFTER_START, UPDATE_EVERY, UPDATE_RETRY, UPDATE_TIMER,
-    WINDOW_CLASS, WINDOW_LIFECYCLE_HOOK,
+    FOREGROUND_HOOK, HOVER_OMEGA, LAST_FRONT, LAUNCH_BOUNCE_LIMIT, LIVE_ICONS_READY, LOCATION_HOOK,
+    MAIN_WINDOW, MAX_SNAPSHOTS, MINIMIZE_HOOK, MOVESIZE_HOOK, Outside, PINS_CHANGED, SHELL_HOOK,
+    SYNC_DELAY_MS, SYNC_TIMER, TASKBAR_CREATED, TASKBAR_DELAY_MS, TASKBAR_MAX_ATTEMPTS,
+    TASKBAR_PREFS_CHANGED, TASKBAR_TAKEN, TASKBAR_TIMER, UPDATE_AFTER_START, UPDATE_EVERY,
+    UPDATE_RETRY, UPDATE_TIMER, WINDOW_CLASS, WINDOW_LIFECYCLE_HOOK,
     events::{on_win_event, wndproc},
     feedback::query_bin_in_background,
     millis,
@@ -288,6 +291,7 @@ pub fn run() -> Result<()> {
             assets: HashMap::new(),
             live_icons: HashMap::new(),
             live_icon_checks: HashMap::new(),
+            live_reader: LiveIconReader::new(visual, LIVE_ICONS_READY)?,
             assets_for: (0.0, false, 0, DockEdge::Bottom, false),
             placeholder: None,
             remove_label: None,

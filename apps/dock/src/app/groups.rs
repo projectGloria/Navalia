@@ -81,7 +81,7 @@ impl App {
                 .or_else(|| {
                     visual.and_then(|visual| {
                         self.gfx
-                            .icon_brush(&visual.icon, side.min(visual.icon.width))
+                            .icon_brush(&visual.icon, side)
                             .inspect_err(|error| {
                                 navalia_shell::log::line(&format!("icon `{app}`: {error:#}"));
                             })
@@ -139,11 +139,7 @@ impl App {
         let brush = self
             .icons
             .get(&id, "")
-            .and_then(|visual| {
-                self.gfx
-                    .icon_brush(&visual.icon, (side as u32).min(visual.icon.width))
-                    .ok()
-            })
+            .and_then(|visual| self.gfx.icon_brush(&visual.icon, side as u32).ok())
             .or_else(|| self.placeholder.clone());
         self.ghost = brush.and_then(|brush| {
             DragGhost::show(&self.gfx, &brush, side, point)

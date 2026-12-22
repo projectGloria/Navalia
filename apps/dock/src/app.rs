@@ -36,7 +36,7 @@ use std::{
         atomic::{AtomicIsize, AtomicU8, Ordering},
     },
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use anyhow::Result;
@@ -77,6 +77,7 @@ use crate::{
     flight::{Flight, Snapshot},
     gfx::{Gfx, LabelBrush},
     group_view::{DragGhost, GroupView},
+    live_icons::LiveIconReader,
     mascot,
     menu::{self, MenuItem},
     menubar::MenuBar,
@@ -86,6 +87,7 @@ use crate::{
 
 use menus::run_outside;
 pub use menus::{open_settings, show_navalia_menu};
+pub use preferences::flush_recents;
 
 pub use events::{
     drag_enter, drag_leave, drag_over, drop_files, group_view_menu, group_view_moved,
@@ -143,6 +145,8 @@ pub(crate) const HEALTH_CHECK: u32 = WM_APP + 9;
 /// which the watchdog gave the Windows taskbar back.
 pub(crate) const HEALTH_TASKBAR_GIVEN_BACK: usize = 1;
 const TASKBAR_PREFS_CHANGED: u32 = WM_APP + 10;
+/// Posted when windows were found to have another icon.
+const LIVE_ICONS_READY: u32 = WM_APP + 15;
 const SYNC_NOW: u32 = WM_APP + 13;
 /// A tray list or an app's tray menu is waiting (see `tray_menus`).
 const TRAY_READY: u32 = WM_APP + 14;
@@ -511,6 +515,15 @@ struct Asset {
     drawn_for: Vec<String>,
 }
 
+/// When a window's icon was last asked for.
+struct LiveIconCheck {
+    asked: Instant,
+    /// A redraw arrived during the cooldown: ask again after it.
+    again: bool,
+    /// The icon handle the last answer was about; 0 for none.
+    handle: Option<isize>,
+}
+
 struct Press {
     id: String,
     at: POINT,
@@ -740,10 +753,11 @@ pub(crate) struct App {
     attention: Attention,
     attention_enabled: bool,
     assets: HashMap<String, Asset>,
-    /// Live runtime window icons (e.g. ThrottleStop red/green) keyed by app_id.
+    /// The icons windows show instead of their app's (e.g. ThrottleStop's red
+    /// and green), with the window each comes from, by app id.
     live_icons: HashMap<String, (isize, navalia_shell::icons::IconImage)>,
-    // When last checked and whether a redraw arrived during the cooldown.
-    live_icon_checks: HashMap<isize, (Instant, bool)>,
+    live_icon_checks: HashMap<isize, LiveIconCheck>,
+    live_reader: LiveIconReader,
     /// Scale, theme, icon size, dock edge, and label visibility the cached
     /// assets were drawn for (labels point at their icon, so they depend on the edge).
     assets_for: (f32, bool, u32, DockEdge, bool),
@@ -952,13 +966,27 @@ fn drain_deferred() {
     DRAINING.set(false);
 }
 
+/// Logs what kept the UI thread busy long enough to be seen as a freeze, at
+/// most once in ten seconds, so a report of stutter tells where it comes from.
+fn note_slow(what: &str, took: Duration) {
+    const SLOW: Duration = Duration::from_millis(100);
+    const QUIET: Duration = Duration::from_secs(10);
+    thread_local!(static NOTED: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) });
+    if took >= SLOW && NOTED.get().is_none_or(|noted| noted.elapsed() >= QUIET) {
+        NOTED.set(Some(Instant::now()));
+        navalia_shell::log::line(&format!("{what}: took {} ms", took.as_millis()));
+    }
+}
+
 fn run_app(what: &'static str, action: impl FnOnce(&mut App) -> Result<Option<Outside>>) {
     let outside = APP.with(|cell| {
         let Ok(mut app) = cell.try_borrow_mut() else {
             return None;
         };
         let previous = HOLDER.replace(what);
+        let started = Instant::now();
         let result = app.as_mut().map(action);
+        note_slow(what, started.elapsed());
         HOLDER.set(previous);
         match result {
             Some(Ok(outside)) => outside,

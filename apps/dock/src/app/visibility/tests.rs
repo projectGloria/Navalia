@@ -1,6 +1,6 @@
 //! Regression harness: hidden test-owned HWNDs, no taskbar takeover or settings writes.
-use super::super::{ASSETS_READY, App, HOVER_OMEGA, Press};
-use crate::{assets::Visuals, gfx::Gfx, thumbnails::Thumbnails};
+use super::super::{ASSETS_READY, App, HOVER_OMEGA, LIVE_ICONS_READY, Press};
+use crate::{assets::Visuals, gfx::Gfx, live_icons::LiveIconReader, thumbnails::Thumbnails};
 use anyhow::Result;
 use navalia_config::Config;
 use navalia_core::{attention::Attention, frame::DockEdge, roster::Roster, spring::Spring};
@@ -99,6 +99,7 @@ impl Fixture {
             assets: HashMap::new(),
             live_icons: HashMap::new(),
             live_icon_checks: HashMap::new(),
+            live_reader: LiveIconReader::new(visual, LIVE_ICONS_READY)?,
             assets_for: (0.0, false, 0, DockEdge::Bottom, false),
             placeholder: None,
             remove_label: None,
@@ -395,4 +396,34 @@ fn leaving_fullscreen_applies_after_a_short_settle() {
         settle.observe((false, false), at(1_180)),
         ((false, false), None)
     );
+}
+
+#[test]
+#[ignore = "Measures dock rebuilds on hidden windows; run explicitly with --nocapture"]
+fn measure_dock_rebuilds() -> Result<()> {
+    let _queue = queue()?;
+    let mut fixture = Fixture::new()?;
+    let app = &mut fixture.app;
+    // Full screen keeps the test's windows hidden.
+    app.fullscreen = true;
+    let ids: Vec<String> = (0..16)
+        .map(|index| format!(r"c:\navalia-test\app{index}.exe"))
+        .collect();
+    let mut times = Vec::new();
+    for round in 0..40 {
+        // An app opening or closing changes the scene's inputs each time.
+        app.roster
+            .sync(ids.iter().skip(round % 2).map(String::as_str));
+        let started = Instant::now();
+        app.refresh()?;
+        times.push(started.elapsed());
+    }
+    let first = times.remove(0);
+    times.sort();
+    eprintln!(
+        "first {first:?}, median {:?}, slowest {:?}",
+        times[times.len() / 2],
+        times[times.len() - 1]
+    );
+    Ok(())
 }

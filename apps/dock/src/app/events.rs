@@ -38,12 +38,12 @@ use super::{
     EDGE_TIMER, FULLSCREEN_TIMER, HEALTH_CHECK, HEALTH_TASKBAR_GIVEN_BACK, HIDE_TIMER,
     HOVER_LABEL_TIMER, HSHELL_FLASH, HSHELL_LANGUAGE, HSHELL_REDRAW, HSHELL_RUDEAPPACTIVATED,
     HSHELL_WINDOWACTIVATED, HSHELL_WINDOWCREATED, HSHELL_WINDOWDESTROYED, LAST_FRONT,
-    LIVE_ICON_TIMER, MASCOT_TIMER, Outside, PBT_APMPOWERSTATUSCHANGE, PBT_APMRESUMEAUTOMATIC,
-    PBT_POWERSETTINGCHANGE, PINS_CHANGED, PINS_DELAY_MS, PINS_TIMER, PROCESS_WATCH_TIMER,
-    RAISE_DELAY_MS, RAISE_TIMER, REFRESH_DELAY_MS, REFRESH_TIMER, SHELL_HOOK, SPI_SETWORKAREA,
-    SPRING_TIMER, SWITCHER_TIMER, SYNC_DELAY_MS, SYNC_NOW, SYNC_TIMER, TASKBAR_CREATED,
-    TASKBAR_DELAY_MS, TASKBAR_PREFS_CHANGED, TASKBAR_TAKEN, TASKBAR_TIMER, TRIM_TIMER,
-    UPDATE_TIMER, WELCOME_TIMER, WM_MOUSELEAVE, WM_POWERBROADCAST,
+    LIVE_ICON_TIMER, LIVE_ICONS_READY, MASCOT_TIMER, Outside, PBT_APMPOWERSTATUSCHANGE,
+    PBT_APMRESUMEAUTOMATIC, PBT_POWERSETTINGCHANGE, PINS_CHANGED, PINS_DELAY_MS, PINS_TIMER,
+    PROCESS_WATCH_TIMER, RAISE_DELAY_MS, RAISE_TIMER, REFRESH_DELAY_MS, REFRESH_TIMER, SHELL_HOOK,
+    SPI_SETWORKAREA, SPRING_TIMER, SWITCHER_TIMER, SYNC_DELAY_MS, SYNC_NOW, SYNC_TIMER,
+    TASKBAR_CREATED, TASKBAR_DELAY_MS, TASKBAR_PREFS_CHANGED, TASKBAR_TAKEN, TASKBAR_TIMER,
+    TRIM_TIMER, UPDATE_TIMER, WELCOME_TIMER, WM_MOUSELEAVE, WM_POWERBROADCAST,
     feedback::query_bin_in_background,
     lifecycle::{is_tracked, is_tracked_window, main_window},
     with_app, with_app_now, with_app_then,
@@ -550,12 +550,16 @@ pub(super) unsafe extern "system" fn wndproc(
             }
             with_app("shell icons", App::assets_ready);
         }
+        LIVE_ICONS_READY => with_app("live window icons", App::live_icons_ready),
         WM_TIMER if w.0 == LIVE_ICON_TIMER => {
             // SAFETY: This UI thread owns the one-shot timer.
             unsafe {
                 let _ = KillTimer(Some(hwnd), LIVE_ICON_TIMER);
             }
-            with_app("live window icons", App::flush_live_icon_checks);
+            with_app("live window icons", |app| {
+                app.flush_live_icon_checks();
+                Ok(())
+            });
         }
         WM_MOUSEMOVE => with_app("mouse move", App::on_mouse_move),
         WM_MOUSELEAVE => with_app("mouse leave", App::on_tracked_mouse_leave),
@@ -883,7 +887,10 @@ pub(super) unsafe extern "system" fn wndproc(
             // Check whether a tracked window swapped its runtime icon (e.g.
             // ThrottleStop red/green) without rebuilding for title-only changes.
             HSHELL_REDRAW if is_tracked(l.0) => {
-                with_app("window icon", move |app| app.refresh_live_icon(l.0));
+                with_app("window icon", move |app| {
+                    app.check_live_icon(l.0);
+                    Ok(())
+                });
             }
             // The input language indicator of the menu bar.
             HSHELL_LANGUAGE => menu_bar_refresh(),

@@ -6,7 +6,8 @@ use windows::Win32::{
     Graphics::Imaging::{
         CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppBGR,
         GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory, WICBitmapDitherTypeNone,
-        WICBitmapEncoderNoCache, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
+        WICBitmapEncoderNoCache, WICBitmapInterpolationModeFant,
+        WICBitmapInterpolationModeHighQualityCubic, WICBitmapPaletteTypeCustom,
         WICDecodeMetadataCacheOnDemand,
     },
     System::Com::{
@@ -91,6 +92,60 @@ pub fn decode(bytes: &[u8], side: u32, max_pixels: u64) -> Option<IconImage> {
             bgra,
         })
     }
+}
+
+/// `image` (premultiplied BGRA) enlarged smoothly so its longer side is `side`
+/// pixels; `None` when it is not smaller than that.
+#[must_use]
+pub fn enlarge(image: &IconImage, side: u32) -> Option<IconImage> {
+    let longer = image.width.max(image.height);
+    let expected = (image.width as usize)
+        .checked_mul(image.height as usize)?
+        .checked_mul(4)?;
+    if image.width == 0
+        || image.height == 0
+        || longer >= side
+        || side > 512
+        || image.bgra.len() != expected
+    {
+        return None;
+    }
+    let width = (image.width * side / longer).max(1);
+    let height = (image.height * side / longer).max(1);
+    let _com = ensure_com()?;
+    let mut bgra = vec![0; (width * height * 4) as usize];
+    // SAFETY: The source and destination have the exact size their strides
+    // give, and the WIC objects live until CopyPixels completes.
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let source = factory
+            .CreateBitmapFromMemory(
+                image.width,
+                image.height,
+                &GUID_WICPixelFormat32bppPBGRA,
+                image.width * 4,
+                &image.bgra,
+            )
+            .ok()?;
+        let scaler = factory.CreateBitmapScaler().ok()?;
+        scaler
+            .Initialize(
+                &source,
+                width,
+                height,
+                WICBitmapInterpolationModeHighQualityCubic,
+            )
+            .ok()?;
+        scaler
+            .CopyPixels(std::ptr::null(), width * 4, &mut bgra)
+            .ok()?;
+    }
+    Some(IconImage {
+        width,
+        height,
+        bgra,
+    })
 }
 
 /// Encodes `image` (premultiplied BGRA) as compact baseline JPEG bytes using WIC.

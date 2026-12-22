@@ -1,6 +1,14 @@
 //! Persisted dock preferences, pinned apps and menu-bar coordination.
 
-use std::{env, path::Path, sync::OnceLock};
+use std::{
+    env,
+    path::Path,
+    sync::{
+        Mutex, MutexGuard, OnceLock, PoisonError,
+        mpsc::{SyncSender, sync_channel},
+    },
+    thread,
+};
 
 use anyhow::{Context, Result};
 use navalia_config::{Config, DockGroup};
@@ -98,6 +106,75 @@ pub(super) fn roster_from(config: &Config) -> Roster {
     roster
 }
 
+/// The recent apps waiting to be written, if any.
+static UNSAVED_RECENTS: Mutex<Option<(Roster, Config)>> = Mutex::new(None);
+/// Held through each save, so an older roster never lands on top of a newer one.
+static SAVING: Mutex<()> = Mutex::new(());
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Saves the recent apps without holding up the dock: the file is flushed to
+/// disk, which takes 15 ms on a fast one, and they change whenever an app that
+/// is not pinned closes, in the middle of the dock's animation.
+pub(super) fn save_recents_soon(roster: &Roster, config: &Config) {
+    static WRITER: OnceLock<Option<SyncSender<()>>> = OnceLock::new();
+    let writer = WRITER.get_or_init(|| {
+        let (wake, woken) = sync_channel(1);
+        thread::Builder::new()
+            .name("navalia-recents".into())
+            .spawn(move || {
+                for () in woken {
+                    flush_recents();
+                }
+            })
+            .ok()
+            .map(|_| wake)
+    });
+    *lock(&UNSAVED_RECENTS) = Some((roster.clone(), config.clone()));
+    match writer {
+        // Full: the worker is about to look anyway.
+        Some(writer) => drop(writer.try_send(())),
+        None => flush_recents(),
+    }
+}
+
+/// Writes the recent apps still waiting; also called as the dock exits.
+pub fn flush_recents() {
+    let _saving = lock(&SAVING);
+    let unsaved = lock(&UNSAVED_RECENTS).take();
+    if let Some((roster, config)) = unsaved
+        && let Err(error) = save_recents(&navalia_config::default_path(), &roster, &config)
+    {
+        navalia_shell::log::line(&format!("could not save the recent apps: {error:#}"));
+    }
+}
+
+/// Changes only the recent apps in the settings file.
+fn save_recents(path: &Path, roster: &Roster, config: &Config) -> Result<()> {
+    navalia_config::update(path, |saved| {
+        let mut saved = saved.unwrap_or_else(|| with_roster(config.clone(), roster));
+        saved.recent = roster.recent().to_vec();
+        Ok(saved)
+    })?;
+    Ok(())
+}
+
+fn with_roster(mut config: Config, roster: &Roster) -> Config {
+    config.pinned = roster.pinned().to_vec();
+    config.groups = roster
+        .groups()
+        .iter()
+        .map(|group| DockGroup {
+            id: group.id.clone(),
+            apps: group.apps.clone(),
+        })
+        .collect();
+    config.recent = roster.recent().to_vec();
+    config
+}
+
 pub(super) fn save_settings(roster: &Roster, config: &Config) {
     if let Err(error) = save_dock_config(&navalia_config::default_path(), roster, config, false) {
         navalia_shell::log::line(&format!("could not save the dock: {error:#}"));
@@ -110,18 +187,9 @@ pub(super) fn save_dock_config(
     config: &Config,
     toggle_hide: bool,
 ) -> Result<Config> {
+    let _saving = lock(&SAVING);
     let saved = navalia_config::update(path, |saved| {
-        let mut saved = saved.unwrap_or_else(|| config.clone());
-        saved.pinned = roster.pinned().to_vec();
-        saved.groups = roster
-            .groups()
-            .iter()
-            .map(|group| DockGroup {
-                id: group.id.clone(),
-                apps: group.apps.clone(),
-            })
-            .collect();
-        saved.recent = roster.recent().to_vec();
+        let mut saved = with_roster(saved.unwrap_or_else(|| config.clone()), roster);
         saved.taskbar_pins.clone_from(&config.taskbar_pins);
         if toggle_hide {
             let enable = !saved.hides_automatically();
@@ -132,6 +200,8 @@ pub(super) fn save_dock_config(
         }
         Ok(saved)
     })?;
+    // This save had the recent apps too.
+    *lock(&UNSAVED_RECENTS) = None;
     Ok(saved)
 }
 
@@ -528,6 +598,31 @@ mod dock_preferences_tests {
             );
             std::fs::remove_file(path)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn saving_recent_apps_leaves_every_other_setting_as_saved() -> Result<()> {
+        let path =
+            std::env::temp_dir().join(format!("navalia-recents-{}.json", std::process::id()));
+        let saved = Config {
+            pinned: vec!["pinned.exe".into()],
+            icon_size: 64,
+            ..Config::default()
+        };
+        navalia_config::save(&path, &saved)?;
+        let roster = Roster::new(vec!["other.exe".into()], vec!["closed.exe".into()]);
+        save_recents(&path, &roster, &Config::default())?;
+        let after = navalia_config::load(&path)?.context("saved settings")?;
+        assert_eq!(after.recent, ["closed.exe"]);
+        assert_eq!((after.pinned, after.icon_size), (saved.pinned, 64));
+        std::fs::remove_file(&path)?;
+        // Without a file, the whole dock is saved, not only the recent apps.
+        save_recents(&path, &roster, &Config::default())?;
+        let after = navalia_config::load(&path)?.context("new settings")?;
+        assert_eq!(after.pinned, ["other.exe"]);
+        assert_eq!(after.recent, ["closed.exe"]);
+        std::fs::remove_file(path)?;
         Ok(())
     }
 

@@ -4,14 +4,17 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use navalia_core::frame::DockEdge;
-use navalia_shell::{icons::IconImage, recycle_bin, tracker};
+use navalia_shell::{
+    icons::{IconImage, LiveIcon},
+    recycle_bin, tracker,
+};
 use windows::Win32::UI::WindowsAndMessaging::SetTimer;
 
 use crate::{assets::fallback_name, strings::text};
 
 use super::{
-    App, Asset, GROUP_LABEL_CHARS, LIVE_ICON_TIMER, Role, START_ID, WINDOW_TITLE_CHARS,
-    preferences::explorer_id, shorten, window_of,
+    App, Asset, GROUP_LABEL_CHARS, LIVE_ICON_TIMER, LiveIconCheck, Role, START_ID,
+    WINDOW_TITLE_CHARS, preferences::explorer_id, shorten, window_of,
 };
 
 const LIVE_ICON_COOLDOWN: Duration = Duration::from_millis(150);
@@ -155,9 +158,8 @@ impl App {
             let icon = live_image
                 .or_else(|| visual.map(|visual| &visual.icon))
                 .and_then(|image| {
-                    let side = wanted.min(image.width);
                     self.gfx
-                        .icon_brush(image, side)
+                        .icon_brush(image, wanted)
                         .inspect_err(|error| {
                             navalia_shell::log::line(&format!("icon `{id}`: {error:#}"));
                         })
@@ -257,8 +259,8 @@ impl App {
         let next_due = self
             .live_icon_checks
             .values()
-            .filter(|(_, pending)| *pending)
-            .map(|(checked, _)| *checked + LIVE_ICON_COOLDOWN)
+            .filter(|check| check.again)
+            .map(|check| check.asked + LIVE_ICON_COOLDOWN)
             .min();
         if let Some(due) = next_due {
             let wait = due.saturating_duration_since(Instant::now());
@@ -274,84 +276,157 @@ impl App {
         }
     }
 
-    pub(super) fn flush_live_icon_checks(&mut self) -> Result<()> {
+    pub(super) fn flush_live_icon_checks(&mut self) {
         let due: Vec<_> = self
             .live_icon_checks
             .iter()
-            .filter(|(_, (checked, pending))| *pending && checked.elapsed() >= LIVE_ICON_COOLDOWN)
+            .filter(|(_, check)| check.again && check.asked.elapsed() >= LIVE_ICON_COOLDOWN)
             .map(|(&hwnd, _)| hwnd)
             .collect();
-        let mut result = Ok(());
         for hwnd in due {
-            result = result.and(self.refresh_live_icon(hwnd));
+            self.check_live_icon(hwnd);
         }
         self.schedule_live_icon_check();
-        result
     }
 
-    pub(super) fn refresh_live_icon(&mut self, hwnd: isize) -> Result<()> {
-        let Some(app_id) = self
-            .windows
-            .iter()
-            .find(|window| window.hwnd == hwnd)
-            .map(|window| window.app_id.clone())
-        else {
+    /// Asks the worker for a window's icon, at most once per cooldown; the
+    /// answer comes to [`live_icons_ready`](Self::live_icons_ready).
+    pub(super) fn check_live_icon(&mut self, hwnd: isize) {
+        let Some(window) = self.windows.iter().find(|window| window.hwnd == hwnd) else {
             self.live_icon_checks.remove(&hwnd);
-            return Ok(());
+            return;
         };
-        if let Some((checked, pending)) = self.live_icon_checks.get_mut(&hwnd)
-            && checked.elapsed() < LIVE_ICON_COOLDOWN
-        {
-            if !*pending {
-                *pending = true;
-                self.schedule_live_icon_check();
+        let handle = match self.live_icon_checks.get_mut(&hwnd) {
+            Some(check) if check.asked.elapsed() < LIVE_ICON_COOLDOWN => {
+                if !check.again {
+                    check.again = true;
+                    self.schedule_live_icon_check();
+                }
+                return;
             }
-            return Ok(());
-        }
-        self.live_icon_checks.insert(hwnd, (Instant::now(), false));
-        let cached_hicon = self.live_icons.get(&app_id).map(|(hicon, _)| *hicon);
-        let Some((hicon, image)) =
-            navalia_shell::icons::dynamic_window_icon_if_changed(hwnd, cached_hicon)
-        else {
-            return Ok(());
+            Some(check) => check.handle,
+            None => None,
         };
-        if self
+        self.live_reader.ask(hwnd, &window.app_id, handle);
+        self.live_icon_checks.insert(
+            hwnd,
+            LiveIconCheck {
+                asked: Instant::now(),
+                again: false,
+                handle,
+            },
+        );
+    }
+
+    /// Follows the open windows: forgets the icons of closed ones, and asks
+    /// for those of new ones.
+    pub(super) fn sync_live_icons(&mut self) -> Result<()> {
+        let windows = &self.windows;
+        self.live_icon_checks
+            .retain(|hwnd, _| windows.iter().any(|window| window.hwnd == *hwnd));
+        let closed: Vec<String> = self
             .live_icons
-            .get(&app_id)
-            .is_some_and(|(old_hicon, old_img)| *old_hicon == hicon && *old_img == image)
-        {
-            return Ok(());
+            .iter()
+            .filter(|(_, (hwnd, _))| !windows.iter().any(|window| window.hwnd == *hwnd))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &closed {
+            self.live_icons.remove(id);
+            // Another window of the app may have an icon of its own too.
+            self.live_icon_checks.retain(|hwnd, _| {
+                !windows
+                    .iter()
+                    .any(|window| window.hwnd == *hwnd && window.app_id == *id)
+            });
         }
-        self.live_icons.insert(app_id.clone(), (hicon, image));
-        let in_group = self
+        let unknown: Vec<isize> = windows
+            .iter()
+            .map(|window| window.hwnd)
+            .filter(|hwnd| !self.live_icon_checks.contains_key(hwnd))
+            .collect();
+        for hwnd in unknown {
+            self.check_live_icon(hwnd);
+        }
+        for id in &closed {
+            self.redraw_app_icon(id)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn live_icons_ready(&mut self) -> Result<()> {
+        for answer in self.live_reader.answers() {
+            // The window may have closed, and its handle been reused, since.
+            if !self
+                .windows
+                .iter()
+                .any(|window| window.hwnd == answer.hwnd && window.app_id == answer.app_id)
+            {
+                continue;
+            }
+            let (handle, image) = match answer.icon {
+                LiveIcon::Unchanged => continue,
+                LiveIcon::Own(handle) => (handle, None),
+                LiveIcon::Different(handle, image) => (handle, Some(image)),
+            };
+            if let Some(check) = self.live_icon_checks.get_mut(&answer.hwnd) {
+                check.handle = Some(handle);
+            }
+            let shown = self.live_icons.get(&answer.app_id);
+            let changed = match &image {
+                Some(image) => shown.is_none_or(|(_, shown)| shown != image),
+                // The app's usual icon again; another window's stays.
+                None => shown.is_some_and(|(hwnd, _)| *hwnd == answer.hwnd),
+            };
+            match image {
+                Some(image) => {
+                    self.live_icons
+                        .insert(answer.app_id.clone(), (answer.hwnd, image));
+                }
+                None if changed => {
+                    self.live_icons.remove(&answer.app_id);
+                }
+                None => {}
+            }
+            if changed {
+                self.redraw_app_icon(&answer.app_id)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Swaps an app's icon in place, without rebuilding the dock.
+    fn redraw_app_icon(&mut self, app_id: &str) -> Result<()> {
+        if !self
             .entries
             .iter()
-            .any(|entry| entry.role == Role::Group && entry.members.contains(&app_id));
-        let wanted = self.assets_for.2;
-        if !in_group
-            && wanted > 0
-            && let Some(stage) = &mut self.stage
-            && let Some(asset) = self.assets.get_mut(&app_id)
-            && let Some((_, image)) = self.live_icons.get(&app_id)
-            && self
-                .entries
-                .iter()
-                .any(|entry| entry.id.as_deref() == Some(app_id.as_str()))
+            .any(|entry| entry.id.as_deref() == Some(app_id))
         {
-            let side = wanted.min(image.width);
-            if let Ok(brush) = self.gfx.icon_brush(image, side) {
-                for (index, entry) in self.entries.iter().enumerate() {
-                    if entry.id.as_deref() == Some(app_id.as_str()) {
-                        stage.scene.set_slot_icon(index, Some(&brush))?;
-                    }
+            // In a group or gone: the dock draws no icon for it.
+            return Ok(());
+        }
+        let wanted = self.assets_for.2;
+        let live = self.live_icons.get(app_id).map(|(_, image)| image);
+        let Some(image) = live.or_else(|| self.icons.get(app_id, "").map(|visual| &visual.icon))
+        else {
+            // Its own icon is being read again; `assets_ready` draws it then.
+            return Ok(());
+        };
+        if wanted == 0 {
+            return Ok(());
+        }
+        let brush = self.gfx.icon_brush(image, wanted)?;
+        if let Some(stage) = &mut self.stage {
+            for (index, entry) in self.entries.iter().enumerate() {
+                if entry.id.as_deref() == Some(app_id) {
+                    stage.scene.set_slot_icon(index, Some(&brush))?;
                 }
-                asset.icon = Some(brush);
-                return Ok(());
             }
         }
-        self.assets.remove(&app_id);
-        self.stage = None;
-        self.refresh()
+        if let Some(asset) = self.assets.get_mut(app_id) {
+            asset.icon = Some(brush);
+        }
+        self.icons.drop_pixels(app_id, "");
+        Ok(())
     }
 }
 

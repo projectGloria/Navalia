@@ -27,7 +27,7 @@ use super::{
     SWITCHER_APPEAR, SWITCHER_ECHO, SWITCHER_POLL_MS, SWITCHER_TIMER, SYNC_NOW, SwitcherFollow,
     feedback::active_attention_window,
     lifecycle::main_window,
-    preferences::{explorer_id, save_settings},
+    preferences::{explorer_id, save_recents_soon},
     window_id,
 };
 
@@ -562,44 +562,15 @@ impl App {
 
     /// Refreshes open windows and recomposes the dock if anything changed.
     pub(super) fn sync(&mut self) -> Result<()> {
-        let prev_hwnds: Vec<isize> = self.windows.iter().map(|window| window.hwnd).collect();
         let attention_changed = self.read_windows();
         let windows = &self.windows;
         self.last_rects
             .retain(|hwnd, _| windows.iter().any(|window| window.hwnd == *hwnd));
-        self.live_icon_checks
-            .retain(|hwnd, _| windows.iter().any(|window| window.hwnd == *hwnd));
-        let mut live_pruned = false;
-        self.live_icons.retain(|id, _| {
-            let keep = windows.iter().any(|window| window.app_id == *id);
-            if !keep {
-                live_pruned = true;
-                self.assets.remove(id);
-            }
-            keep
-        });
         let tracked: Vec<isize> = self.windows.iter().map(|window| window.hwnd).collect();
         for hwnd in tracked {
             self.remember_rect(hwnd);
-            if !prev_hwnds.contains(&hwnd)
-                && let Some(app_id) = self
-                    .windows
-                    .iter()
-                    .find(|window| window.hwnd == hwnd)
-                    .map(|window| window.app_id.clone())
-                && let cached = self.live_icons.get(&app_id).map(|(hicon, _)| *hicon)
-                && let Some((hicon, image)) =
-                    navalia_shell::icons::dynamic_window_icon_if_changed(hwnd, cached)
-                && !self
-                    .live_icons
-                    .get(&app_id)
-                    .is_some_and(|(old_hicon, old_img)| *old_hicon == hicon && *old_img == image)
-            {
-                self.live_icons.insert(app_id.clone(), (hicon, image));
-                self.assets.remove(&app_id);
-                live_pruned = true;
-            }
         }
+        self.sync_live_icons()?;
         self.calm_windows();
         let recent_before = self.roster.recent().to_vec();
         let (running, windowless, windowless_pids) = self.running_app_ids();
@@ -610,7 +581,7 @@ impl App {
             self.roster.forget_recent(&explorer_id());
         }
         if self.roster.recent() != recent_before.as_slice() {
-            save_settings(&self.roster, &self.config);
+            save_recents_soon(&self.roster, &self.config);
         }
 
         // The launching app has opened a window, so finish its current bounce.
@@ -644,14 +615,7 @@ impl App {
         let minimized = &self.minimized;
         self.snapshots.retain(|(hwnd, _)| minimized.contains(hwnd));
 
-        if live_pruned {
-            self.stage = None;
-        }
-        if changed
-            || self.minimized != minimized_before
-            || live_pruned
-            || self.window_counts_changed()
-        {
+        if changed || self.minimized != minimized_before || self.window_counts_changed() {
             self.refresh()?;
         }
         let all_watched = if self.session_locked || !has_windowless {

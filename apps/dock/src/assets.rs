@@ -24,7 +24,7 @@ use windows::Win32::{
 
 const WORKERS: usize = 2;
 const QUEUE_CAPACITY: usize = 64;
-const ICON_SIZE: u32 = 256;
+pub const ICON_SIZE: u32 = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Request {

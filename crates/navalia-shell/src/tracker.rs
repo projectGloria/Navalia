@@ -4,7 +4,8 @@
 //! and display name: the lowercase executable path or, for packaged (Store) apps
 //! and web apps that Windows lists on their own, `shell:AppsFolder\<AppUserModelID>`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use windows::{
@@ -317,84 +318,81 @@ pub fn running_processes(ids: &[String]) -> Vec<String> {
 }
 
 /// Returns `(normalized_id, pid)` pairs for the subset of `ids` that currently
-/// have at least one running process, using a single process snapshot.
+/// have at least one running process.
+///
+/// The dock asks after every window opened or closed, on its UI thread. A
+/// process snapshot with names takes about 5 ms; listing only the process ids
+/// takes 0.1 ms, and just the processes new since last time are looked up.
 #[must_use]
 pub fn running_processes_with_pids(ids: &[String]) -> Vec<(String, u32)> {
-    use windows::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
-        TH32CS_SNAPPROCESS,
-    };
-    let mut by_name: HashMap<String, Vec<String>> = HashMap::new();
-    for id in ids {
-        if id.starts_with(APPS_FOLDER) {
-            continue;
-        }
-        if let Some(name) = std::path::Path::new(id)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .map(str::to_lowercase)
-            && name != "explorer.exe"
-        {
-            let candidates = by_name.entry(name).or_default();
-            if !candidates.contains(id) {
-                candidates.push(id.clone());
-            }
-        }
-    }
-    if by_name.is_empty() {
+    /// How long images are remembered: a process id reused between two calls
+    /// goes unnoticed no longer than this.
+    const TTL: Duration = Duration::from_secs(60);
+    static IMAGES: Mutex<Option<(Instant, HashMap<u32, String>)>> = Mutex::new(None);
+
+    let wanted: HashSet<&str> = ids
+        .iter()
+        .map(String::as_str)
+        .filter(|id| {
+            !id.starts_with(APPS_FOLDER)
+                && std::path::Path::new(id)
+                    .file_name()
+                    .is_some_and(|name| !name.eq_ignore_ascii_case("explorer.exe"))
+        })
+        .collect();
+    if wanted.is_empty() {
         return Vec::new();
     }
+    let pids = process_ids();
+    let mut guard = IMAGES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (_, images) = match &mut *guard {
+        Some(known) if known.0.elapsed() < TTL => known,
+        stale => stale.insert((Instant::now(), HashMap::new())),
+    };
+    let alive: HashSet<u32> = pids.iter().copied().collect();
+    images.retain(|pid, _| alive.contains(pid));
     let mut found = Vec::new();
-    // SAFETY: The snapshot is closed below; `entry` has its size set and belongs to it.
-    unsafe {
-        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-            return found;
-        };
-        let mut entry = PROCESSENTRY32W {
-            dwSize: size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-        let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
-        while more && !by_name.is_empty() {
-            let len = entry
-                .szExeFile
-                .iter()
-                .position(|&unit| unit == 0)
-                .unwrap_or(entry.szExeFile.len());
-            let slice = &entry.szExeFile[..len];
-            let matched_key = if slice.iter().all(|&unit| unit < 0x80) {
-                by_name
-                    .keys()
-                    .find(|key| {
-                        key.is_ascii()
-                            && key.len() == slice.len()
-                            && key
-                                .bytes()
-                                .zip(slice.iter())
-                                .all(|(k, &u)| k == (u as u8).to_ascii_lowercase())
-                    })
-                    .cloned()
-            } else {
-                let exe = String::from_utf16_lossy(slice).to_lowercase();
-                by_name.contains_key(&exe).then_some(exe)
-            };
-            if let Some(key) = matched_key
-                && let Some(image) = process_image(entry.th32ProcessID)
-            {
-                let norm = normalize_id(&image);
-                if by_name
-                    .get(&key)
-                    .is_some_and(|candidates| candidates.contains(&norm))
-                    && found.len() < 32
-                {
-                    found.push((norm, entry.th32ProcessID));
-                }
-            }
-            more = Process32NextW(snapshot, &mut entry).is_ok();
+    for pid in pids {
+        let known = images.contains_key(&pid);
+        if !known && let Some(image) = process_image(pid) {
+            images.insert(pid, normalize_id(&image));
         }
-        let _ = CloseHandle(snapshot);
+        let Some(id) = images.get(&pid) else {
+            continue;
+        };
+        if !wanted.contains(id.as_str()) || found.len() >= 32 {
+            continue;
+        }
+        // A match from memory is checked again, so a reused id never counts.
+        if known && process_image(pid).is_none_or(|image| normalize_id(&image) != *id) {
+            images.remove(&pid);
+            continue;
+        }
+        found.push((id.clone(), pid));
     }
     found
+}
+
+/// The ids of all processes; empty if Windows cannot list them.
+fn process_ids() -> Vec<u32> {
+    use windows::Win32::System::ProcessStatus::EnumProcesses;
+    let mut pids = vec![0u32; 1024];
+    loop {
+        let capacity = (pids.len() * size_of::<u32>()) as u32;
+        let mut written = 0;
+        // SAFETY: The buffer holds `capacity` bytes, and Windows writes no more.
+        if unsafe { EnumProcesses(pids.as_mut_ptr(), capacity, &mut written) }.is_err() {
+            return Vec::new();
+        }
+        // A full buffer may have left some out.
+        if written < capacity {
+            pids.truncate(written as usize / size_of::<u32>());
+            return pids;
+        }
+        pids.resize(pids.len() * 2, 0);
+    }
 }
 
 /// Event-driven wait handles for windowless pinned processes so idle dock waits
@@ -540,15 +538,19 @@ fn is_elevation_prompt_process(name: &str) -> bool {
     name.eq_ignore_ascii_case("consent.exe") || name.eq_ignore_ascii_case("credentialuibroker.exe")
 }
 
-/// Returns the owner PID of a Windows elevation/consent prompt window. The
-/// snapshot can identify an elevated owner even when its process handle is inaccessible.
+/// Returns the owner PID of a Windows elevation/consent prompt window. A
+/// process snapshot (about 5 ms) identifies an elevated owner whose process
+/// handle is inaccessible; other windows, nearly all, never need one.
 pub fn consent_window_pid(window: HWND) -> Option<u32> {
     let mut pid = 0;
     // SAFETY: The window lookup writes to a valid PID.
     unsafe {
         GetWindowThreadProcessId(window, Some(&mut pid));
     }
-    let name = snapshot_process_name(pid)?;
+    let name = match process_image(pid) {
+        Some(image) => image.rsplit('\\').next()?.to_owned(),
+        None => snapshot_process_name(pid)?,
+    };
     is_elevation_prompt_process(&name).then_some(pid)
 }
 
