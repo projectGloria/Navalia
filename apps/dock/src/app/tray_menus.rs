@@ -237,7 +237,8 @@ pub(crate) fn click_tray_icon(
         return true;
     }
     let wait = wait_for(right);
-    let watch = adopts_menus().then(|| Watch::start(Some(icon.owner_pid)));
+    let watch = (adopts_menus() && !matches!(click, TrayClick::Double | TrayClick::FullDouble))
+        .then(|| Watch::start(Some(icon.owner_pid)));
     match tray::try_click(icon, click, pointer) {
         tray::ClickOutcome::Sent => {
             if let Some(watch) = watch {

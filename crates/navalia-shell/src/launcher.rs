@@ -10,7 +10,10 @@ use windows::{
         Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
         System::{
             Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SEM_NOOPENFILEERRORBOX, SetErrorMode},
-            Threading::{OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION},
+            Threading::{
+                AttachThreadInput, GetCurrentThreadId, OpenProcess, OpenProcessToken,
+                PROCESS_QUERY_LIMITED_INFORMATION,
+            },
         },
         UI::{
             Input::KeyboardAndMouse::{
@@ -19,14 +22,14 @@ use windows::{
             },
             Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW},
             WindowsAndMessaging::{
-                ASFW_ANY, AllowSetForegroundWindow, EnumWindows, FindWindowW, GWL_EXSTYLE,
-                GetClassNameW, GetForegroundWindow, GetShellWindow, GetWindowLongW, GetWindowRect,
-                GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
-                SMTO_ABORTIFHUNG, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, SWP_ASYNCWINDOWPOS,
-                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
-                SWP_SHOWWINDOW, SendMessageTimeoutW, SetForegroundWindow, SetWindowPos,
-                ShowWindowAsync, SwitchToThisWindow, WM_CLOSE, WM_NULL, WM_SYSCOMMAND,
-                WS_EX_TOPMOST,
+                ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, EnumWindows, FindWindowW,
+                GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetShellWindow, GetWindowLongW,
+                GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+                PostMessageW, SMTO_ABORTIFHUNG, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL,
+                SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+                SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW, SetForegroundWindow,
+                SetWindowPos, ShowWindowAsync, SwitchToThisWindow, WM_CLOSE, WM_NULL,
+                WM_SYSCOMMAND, WS_EX_TOPMOST,
             },
         },
     },
@@ -76,26 +79,22 @@ pub(crate) fn allow_foreground() {
 }
 
 pub fn open(id: &str) -> Result<(), LaunchError> {
-    shell_execute(w!("open"), id, None, false)
+    shell_execute(w!("open"), id, None)
 }
 
-/// Launches `id` without waiting for DDE/activation, for persistent worker threads.
+/// Launches `id` with `SEE_MASK_NOASYNC` so DDE/COM/UWP/shortcut activations
+/// complete before a background STA worker thread returns.
 pub fn open_fast(id: &str) -> Result<(), LaunchError> {
-    shell_execute(w!("open"), id, None, true)
+    shell_execute(w!("open"), id, None)
 }
 
 /// Opens `id` as administrator, with the UAC prompt, as the taskbar's
 /// "Run as administrator" and Ctrl+Shift+click do.
 pub fn open_as_admin(id: &str) -> Result<(), LaunchError> {
-    shell_execute(w!("runas"), id, None, false)
+    shell_execute(w!("runas"), id, None)
 }
 
-fn shell_execute(
-    verb: PCWSTR,
-    id: &str,
-    arguments: Option<&str>,
-    async_launch: bool,
-) -> Result<(), LaunchError> {
+fn shell_execute(verb: PCWSTR, id: &str, arguments: Option<&str>) -> Result<(), LaunchError> {
     allow_foreground();
     // The launched app inherits this process's environment; see `environment`.
     crate::environment::refresh();
@@ -105,17 +104,13 @@ fn shell_execute(
     }
     let file = HSTRING::from(id);
     let arguments = arguments.map(HSTRING::from);
-    let f_mask = if async_launch {
-        SEE_MASK_FLAG_NO_UI
-    } else {
-        SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI
-    };
     let mut request = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-        // A disposable caller must finish activation (including DDE) before
-        // its thread exits. This does not wait for the launched app to close.
+        // A disposable or non-pumping STA caller must finish activation
+        // (including DDE) before returning. This does not wait for the
+        // launched app to close.
         // SEE_MASK_FLAG_NO_UI suppresses shell error dialogs without hiding UAC prompts.
-        fMask: f_mask,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
         lpVerb: verb,
         lpFile: PCWSTR(file.as_ptr()),
         lpParameters: arguments
@@ -134,7 +129,7 @@ fn shell_execute(
 /// Opens `files` with the executable `app`.
 pub fn open_with(app: &str, files: &[String]) -> Result<(), LaunchError> {
     let arguments: Vec<String> = files.iter().map(|file| quote_arg(file)).collect();
-    shell_execute(w!("open"), app, Some(&arguments.join(" ")), false)
+    shell_execute(w!("open"), app, Some(&arguments.join(" ")))
 }
 
 /// `true` if the window in front belongs to a program running as
@@ -658,7 +653,6 @@ pub fn reveal(path: &str) -> Result<(), LaunchError> {
         w!("open"),
         "explorer.exe",
         Some(&format!("/select,{}", quote_arg(path))),
-        false,
     )
 }
 
@@ -685,6 +679,7 @@ pub fn activate(windows: &[isize]) {
 }
 
 fn activate_with(windows: &[isize], request_focus: impl FnOnce(HWND) -> bool) {
+    allow_foreground();
     let handles = || windows.iter().map(|&raw| HWND(raw as *mut _));
     // SAFETY: Requests targeting another process are queued, so its hung UI
     // cannot block the dock. Calls on a closed window fail without effect.
@@ -730,13 +725,54 @@ fn activate_with(windows: &[isize], request_focus: impl FnOnce(HWND) -> bool) {
 /// Requests focus once. A later user action, such as Alt+Tab, must win over
 /// this request; synthetic mouse input must not force it back.
 unsafe fn bring_to_front(hwnd: HWND) -> bool {
-    // SAFETY: Calls on another window; they fail without effect if it is gone.
-    if unsafe { SetForegroundWindow(hwnd).as_bool() } {
-        return true;
+    struct ThreadAttachGuard {
+        cur_tid: u32,
+        fg_tid: u32,
     }
-    // Elevated and UAC windows reject SetForegroundWindow from a medium-integrity
-    // process; SwitchToThisWindow uses the Alt+Tab activation path.
+    impl Drop for ThreadAttachGuard {
+        fn drop(&mut self) {
+            // SAFETY: Balances a successful `AttachThreadInput(..., true)`.
+            unsafe {
+                let _ = AttachThreadInput(self.cur_tid, self.fg_tid, false);
+            }
+        }
+    }
+
+    // SAFETY: Calls on another window; they fail without effect if it is gone.
     unsafe {
+        if SetForegroundWindow(hwnd).as_bool() && GetForegroundWindow() == hwnd {
+            return true;
+        }
+        let fg = GetForegroundWindow();
+        if !fg.is_invalid()
+            && fg != hwnd
+            && SendMessageTimeoutW(
+                fg,
+                WM_NULL,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                50,
+                None,
+            )
+            .0 != 0
+        {
+            let cur_tid = GetCurrentThreadId();
+            let fg_tid = GetWindowThreadProcessId(fg, None);
+            if fg_tid != 0
+                && fg_tid != cur_tid
+                && AttachThreadInput(cur_tid, fg_tid, true).as_bool()
+            {
+                let _guard = ThreadAttachGuard { cur_tid, fg_tid };
+                let _ = BringWindowToTop(hwnd);
+                let _ = SetForegroundWindow(hwnd);
+            }
+            if GetForegroundWindow() == hwnd {
+                return true;
+            }
+        }
+        // Elevated and UAC windows reject SetForegroundWindow from a medium-integrity
+        // process; SwitchToThisWindow uses the Alt+Tab activation path.
         SwitchToThisWindow(hwnd, true);
         GetForegroundWindow() == hwnd
     }

@@ -240,7 +240,8 @@ pub fn menu_bar_scrolled(point: POINT, delta: i16) -> bool {
 
 pub fn menu_bar_tray_tick() {
     let point = with_app_value("track tray drag", |app| {
-        Ok(app.menubar.as_mut().and_then(|bar| bar.poll_tray_drag()))
+        let gfx = &app.gfx;
+        Ok(app.menubar.as_mut().and_then(|bar| bar.poll_tray_drag(gfx)))
     });
     if let Some(point) = point {
         menu_bar_tray_release(point, true);
@@ -252,7 +253,7 @@ pub fn menu_bar_tray_release(point: (f32, f32), polled: bool) -> bool {
     let mut dropped = false;
     with_app_now("drop tray icon", |app| {
         if let Some(bar) = &mut app.menubar {
-            let (dragging, drop) = bar.release_tray(point, polled);
+            let (dragging, drop) = bar.release_tray(&app.gfx, point, polled);
             handled = dragging;
             dropped = drop.is_some();
             match drop {
@@ -438,7 +439,7 @@ pub fn menu_bar_finish_hide(completed_epoch: Option<usize>) {
 pub fn menu_bar_pointer_moved(x: f32, y: f32) {
     with_app("menu bar", move |app| match &mut app.menubar {
         Some(bar) => {
-            if !bar.move_tray_drag(x, y) {
+            if !bar.move_tray_drag(&app.gfx, x, y) {
                 bar.pointer_moved(&app.gfx, x, y)?;
             }
             Ok(())

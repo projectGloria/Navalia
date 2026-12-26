@@ -818,6 +818,7 @@ pub struct MenuBar {
     explorers_read: Option<Instant>,
     tray_order: Vec<String>,
     tray_press: Option<(IconKey, f32, f32)>,
+    tray_press_icon: Option<TrayIcon>,
     /// The icon being dragged, when it comes from the arrow's list.
     tray_pulled: Option<TrayIcon>,
     tray_dragging: bool,
@@ -1347,6 +1348,7 @@ impl MenuBar {
             tray_last_click: None,
             tray_order: Vec::new(),
             tray_press: None,
+            tray_press_icon: None,
             tray_pulled: None,
             tray_dragging: false,
             tray_marker: None,

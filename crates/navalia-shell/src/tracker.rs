@@ -21,7 +21,7 @@ use windows::{
             },
             Gdi::ClientToScreen,
         },
-        Storage::EnhancedStorage::PKEY_AppUserModel_ID,
+        Storage::EnhancedStorage::{PKEY_AppUserModel_ID, PKEY_AppUserModel_RelaunchCommand},
         System::Threading::{
             GetCurrentProcessId, INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
             PROCESS_SYNCHRONIZE, RegisterWaitForSingleObject, UnregisterWaitEx, WT_EXECUTEONLYONCE,
@@ -325,10 +325,10 @@ pub fn running_processes(ids: &[String]) -> Vec<String> {
 /// takes 0.1 ms, and just the processes new since last time are looked up.
 #[must_use]
 pub fn running_processes_with_pids(ids: &[String]) -> Vec<(String, u32)> {
-    /// How long images are remembered: a process id reused between two calls
-    /// goes unnoticed no longer than this.
+    /// How long cached process images stay fresh before incremental re-verification.
     const TTL: Duration = Duration::from_secs(60);
-    static IMAGES: Mutex<Option<(Instant, HashMap<u32, String>)>> = Mutex::new(None);
+    const MAX_REVERIFY_PER_CALL: usize = 12;
+    static IMAGES: Mutex<Option<HashMap<u32, (Instant, String)>>> = Mutex::new(None);
 
     let wanted: HashSet<&str> = ids
         .iter()
@@ -344,22 +344,40 @@ pub fn running_processes_with_pids(ids: &[String]) -> Vec<(String, u32)> {
         return Vec::new();
     }
     let pids = process_ids();
+    let now = Instant::now();
     let mut guard = IMAGES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (_, images) = match &mut *guard {
-        Some(known) if known.0.elapsed() < TTL => known,
-        stale => stale.insert((Instant::now(), HashMap::new())),
-    };
+    let images = guard.get_or_insert_with(HashMap::new);
     let alive: HashSet<u32> = pids.iter().copied().collect();
     images.retain(|pid, _| alive.contains(pid));
+
+    // Incrementally re-verify a small batch of expired entries instead of
+    // wiping the entire cache at once.
+    let stale_pids: Vec<u32> = images
+        .iter()
+        .filter(|(_, (checked, _))| now.saturating_duration_since(*checked) >= TTL)
+        .take(MAX_REVERIFY_PER_CALL)
+        .map(|(&pid, _)| pid)
+        .collect();
+    for pid in stale_pids {
+        match process_image(pid) {
+            Some(image) => {
+                images.insert(pid, (now, normalize_id(&image)));
+            }
+            None => {
+                images.remove(&pid);
+            }
+        }
+    }
+
     let mut found = Vec::new();
     for pid in pids {
         let known = images.contains_key(&pid);
         if !known && let Some(image) = process_image(pid) {
-            images.insert(pid, normalize_id(&image));
+            images.insert(pid, (now, normalize_id(&image)));
         }
-        let Some(id) = images.get(&pid) else {
+        let Some((_, id)) = images.get(&pid) else {
             continue;
         };
         if !wanted.contains(id.as_str()) || found.len() >= 32 {
@@ -1204,6 +1222,12 @@ fn process_app_id(pid: u32, hwnd: Option<HWND>) -> Option<String> {
                 // and the taskbar shows that app.
                 let win_aumid = hwnd.and_then(window_aumid);
                 if is_program(&image) {
+                    if let Some(relaunch) = hwnd.and_then(window_relaunch_program) {
+                        return relaunch;
+                    }
+                    if let Some(canonical) = canonical_program_path(&image) {
+                        return canonical;
+                    }
                     // A program's window may also belong to another app it
                     // runs: a web app in a browser, which the taskbar shows
                     // on its own.
@@ -1262,6 +1286,64 @@ fn window_aumid(hwnd: HWND) -> Option<String> {
     };
     let aumid = value.to_string();
     (!aumid.is_empty()).then_some(aumid)
+}
+
+fn parse_relaunch_exe(command: &str) -> Option<&str> {
+    let trimmed = command.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split_once('"')?.0
+    } else {
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(pos) = lower.find(".exe") {
+            let end = pos + 4;
+            let after = trimmed.as_bytes().get(end);
+            if after.is_none_or(|b| b.is_ascii_whitespace()) {
+                &trimmed[..end]
+            } else {
+                trimmed.split_whitespace().next()?
+            }
+        } else {
+            trimmed.split_whitespace().next()?
+        }
+    };
+    (!candidate.is_empty() && is_program(candidate)).then_some(candidate)
+}
+
+fn window_relaunch_program(hwnd: HWND) -> Option<String> {
+    // SAFETY: COM calls use pointers that remain valid for the duration of each call.
+    let value = unsafe {
+        let store: IPropertyStore = SHGetPropertyStoreForWindow(hwnd).ok()?;
+        store.GetValue(&PKEY_AppUserModel_RelaunchCommand).ok()?
+    };
+    let command = value.to_string();
+    let exe = parse_relaunch_exe(&command)?;
+    std::path::Path::new(exe)
+        .is_file()
+        .then(|| normalize_id(exe))
+}
+
+/// Maps helper executables whose windows belong to a parent launcher in an
+/// ancestor directory (such as `steamwebhelper.exe` -> `steam.exe`) to that
+/// parent executable's normalized id.
+#[must_use]
+pub fn canonical_program_path(path: &str) -> Option<String> {
+    let p = std::path::Path::new(path);
+    let file_name = p.file_name()?.to_str()?;
+    if !file_name.eq_ignore_ascii_case("steamwebhelper.exe") {
+        return None;
+    }
+    let mut dir = p.parent()?;
+    for _ in 0..4 {
+        let candidate = dir.join("steam.exe");
+        if candidate.is_file() {
+            return Some(normalize_id(&candidate.to_string_lossy()));
+        }
+        dir = dir.parent()?;
+    }
+    None
 }
 
 /// Requests a window to close gracefully by posting `WM_CLOSE`.
@@ -1710,6 +1792,52 @@ mod tests {
     fn normalize_id_should_keep_packaged_app_ids_untouched() {
         let id = "shell:AppsFolder\\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App";
         assert_eq!(normalize_id(id), id);
+    }
+
+    #[test]
+    fn parse_relaunch_exe_handles_quoted_unquoted_and_non_exe() {
+        assert_eq!(
+            parse_relaunch_exe(r#""C:\Program Files (x86)\Steam\steam.exe" -silent"#),
+            Some(r"C:\Program Files (x86)\Steam\steam.exe")
+        );
+        assert_eq!(
+            parse_relaunch_exe(r#""C:\Apps\MyApp.EXE""#),
+            Some(r"C:\Apps\MyApp.EXE")
+        );
+        assert_eq!(
+            parse_relaunch_exe(r"C:\Tools\app.exe --flag"),
+            Some(r"C:\Tools\app.exe")
+        );
+        assert_eq!(
+            parse_relaunch_exe(r"C:\Program Files (x86)\Steam\steam.exe -silent"),
+            Some(r"C:\Program Files (x86)\Steam\steam.exe")
+        );
+        assert_eq!(parse_relaunch_exe(r"C:\Tools\script.bat --flag"), None);
+        assert_eq!(parse_relaunch_exe("   "), None);
+    }
+
+    #[test]
+    fn canonical_program_path_maps_steamwebhelper_to_parent_steam_exe() -> std::io::Result<()> {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root =
+            std::env::temp_dir().join(format!("navalia-steam-test-{}-{stamp}", std::process::id()));
+        let helper_dir = root.join(r"bin\cef\cef.win64");
+        std::fs::create_dir_all(&helper_dir)?;
+        let steam_exe = root.join("steam.exe");
+        let helper_exe = helper_dir.join("steamwebhelper.exe");
+        std::fs::write(&steam_exe, b"")?;
+        std::fs::write(&helper_exe, b"")?;
+
+        let expected = normalize_id(&steam_exe.to_string_lossy());
+        let got = canonical_program_path(&helper_exe.to_string_lossy());
+        let unrelated = canonical_program_path(&steam_exe.to_string_lossy());
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(got.as_deref(), Some(expected.as_str()));
+        assert_eq!(unrelated, None);
+        Ok(())
     }
 
     #[test]

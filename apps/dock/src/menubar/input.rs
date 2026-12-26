@@ -47,7 +47,7 @@ pub(super) fn order_with(
 }
 
 impl MenuBar {
-    pub fn press_tray(&mut self, gfx: &Gfx, x: f32, y: f32) -> bool {
+    pub fn press_tray(&mut self, _gfx: &Gfx, x: f32, y: f32) -> bool {
         self.ignore_tray_release = false;
         let Some((_, _, Action::TrayItem(index))) = self.tray_drop_zone(x, y) else {
             return false;
@@ -60,7 +60,7 @@ impl MenuBar {
         else {
             return false;
         };
-        self.hold_tray_icon(gfx, &icon, x, y);
+        self.hold_tray_icon(&icon, x, y);
         true
     }
 
@@ -68,18 +68,29 @@ impl MenuBar {
     pub fn pull_tray_icon(&mut self, gfx: &Gfx, icon: TrayIcon) {
         let (x, y) = cursor_anchor();
         self.hold_tray_icon(
-            gfx,
             &icon,
             (x - self.bounds.left) as f32,
             (y - (self.bounds.bottom - self.visual_height)) as f32,
         );
-        self.tray_pulled = Some(icon);
+        self.tray_pulled = Some(icon.clone());
         self.tray_dragging = true;
+        self.ensure_tray_drag_preview(gfx, &icon);
     }
 
-    fn hold_tray_icon(&mut self, gfx: &Gfx, icon: &TrayIcon, x: f32, y: f32) {
+    fn hold_tray_icon(&mut self, icon: &TrayIcon, x: f32, y: f32) {
         self.tray_press = Some((icon.key, x, y));
+        self.tray_press_icon = Some(icon.clone());
         self.tray_pulled = None;
+        // SAFETY: The timer tracks release even if this non-activating bar loses mouse messages.
+        unsafe {
+            SetTimer(Some(self.hwnd), TRAY_DRAG_TIMER, 16, None);
+        }
+    }
+
+    fn ensure_tray_drag_preview(&mut self, gfx: &Gfx, icon: &TrayIcon) {
+        if self.tray_drag_preview.is_some() {
+            return;
+        }
         let scale = self.look.as_ref().map_or(1.0, |look| look.scale);
         let side = (28.0 * scale).round().max(1.0) as i32;
         let (screen_x, screen_y) = cursor_anchor();
@@ -122,10 +133,6 @@ impl MenuBar {
                 self.tray_drag_preview = Some(preview);
             }
         }
-        // SAFETY: The timer tracks release even if this non-activating bar loses mouse messages.
-        unsafe {
-            SetTimer(Some(self.hwnd), TRAY_DRAG_TIMER, 16, None);
-        }
     }
 
     fn place_tray_preview(&self) {
@@ -149,7 +156,7 @@ impl MenuBar {
         }
     }
 
-    pub fn poll_tray_drag(&mut self) -> Option<(f32, f32)> {
+    pub fn poll_tray_drag(&mut self, gfx: &Gfx) -> Option<(f32, f32)> {
         self.tray_press?;
         use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
         let (x, y) = cursor_anchor();
@@ -157,7 +164,7 @@ impl MenuBar {
         let y = (y - (self.bounds.bottom - self.visual_height)) as f32;
         // SAFETY: Read-only button state.
         if unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) } < 0 {
-            self.move_tray_drag(x, y);
+            self.move_tray_drag(gfx, x, y);
             None
         } else {
             Some((x, y))
@@ -174,7 +181,7 @@ impl MenuBar {
             .find(|(left, right, _)| x >= *left && x < *right)
     }
 
-    pub fn move_tray_drag(&mut self, x: f32, y: f32) -> bool {
+    pub fn move_tray_drag(&mut self, gfx: &Gfx, x: f32, y: f32) -> bool {
         let Some((_, start_x, start_y)) = self.tray_press else {
             return false;
         };
@@ -183,8 +190,8 @@ impl MenuBar {
         };
         // SAFETY: Reads Windows' drag thresholds and selects a shared system cursor.
         unsafe {
-            self.tray_dragging |= (x - start_x).abs() >= GetSystemMetrics(SM_CXDRAG).max(1) as f32
-                || (y - start_y).abs() >= GetSystemMetrics(SM_CYDRAG).max(1) as f32;
+            self.tray_dragging |= (x - start_x).abs() >= GetSystemMetrics(SM_CXDRAG).max(6) as f32
+                || (y - start_y).abs() >= GetSystemMetrics(SM_CYDRAG).max(6) as f32;
             if self.tray_dragging {
                 TRAY_DRAGGING.store(true, Ordering::Relaxed);
                 if let Ok(cursor) = LoadCursorW(None, IDC_SIZEALL) {
@@ -193,6 +200,9 @@ impl MenuBar {
             }
         }
         if self.tray_dragging {
+            if let Some(icon) = self.tray_press_icon.clone() {
+                self.ensure_tray_drag_preview(gfx, &icon);
+            }
             self.place_tray_preview();
             if let Some(marker) = &self.tray_marker {
                 let slot = self.tray_slot(x, y);
@@ -224,13 +234,19 @@ impl MenuBar {
         tray_slot_at(&self.zones, x, self.tray_pulled.is_some())
     }
 
-    pub fn release_tray(&mut self, point: (f32, f32), polled: bool) -> (bool, Option<TrayDrop>) {
+    pub fn release_tray(
+        &mut self,
+        gfx: &Gfx,
+        point: (f32, f32),
+        polled: bool,
+    ) -> (bool, Option<TrayDrop>) {
         let Some((key, _, _)) = self.tray_press else {
             return (std::mem::take(&mut self.ignore_tray_release), None);
         };
         let (x, y) = point;
-        self.move_tray_drag(x, y);
+        self.move_tray_drag(gfx, x, y);
         self.tray_press = None;
+        self.tray_press_icon = None;
         let slot = self.tray_slot(x, y);
         let pulled = self.tray_pulled.take();
         let dragging = std::mem::take(&mut self.tray_dragging);

@@ -106,6 +106,7 @@ impl Fixture {
             config,
             slide: Spring::at(0.0, 24.0),
             press: None,
+            last_activated: None,
             drag: None,
             incoming: Vec::new(),
             incoming_pin: None,

@@ -118,13 +118,6 @@ pub(super) fn is_animating() -> bool {
     APP.with_borrow(|app| app.as_ref().is_some_and(App::is_animating))
 }
 
-fn is_active() -> bool {
-    APP.with_borrow(|app| {
-        app.as_ref()
-            .is_some_and(|app| app.is_animating() || app.hovering || app.drag.is_some())
-    })
-}
-
 fn set_defer_render(defer: bool) {
     APP.with_borrow_mut(|app| {
         if let Some(app) = app.as_mut() {
@@ -140,21 +133,9 @@ fn set_defer_render(defer: bool) {
 /// remaining work (window tracking and recomposition) is not time-sensitive.
 pub(super) fn message_loop() {
     let mut msg = MSG::default();
-    let mut was_active = None;
     unsafe {
         loop {
             let animating = is_animating();
-            let active = animating || is_active();
-            if was_active != Some(active) {
-                power::set_thread_efficiency(!active);
-                if was_active == Some(true) {
-                    with_app("memory trim", |app| {
-                        app.schedule_trim();
-                        Ok(())
-                    });
-                }
-                was_active = Some(active);
-            }
             if animating {
                 if PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     set_defer_render(true);
@@ -298,6 +279,7 @@ pub fn run() -> Result<()> {
             config,
             slide: Spring::at(if auto_hide { 1.0 } else { 0.0 }, slide_omega),
             press: None,
+            last_activated: None,
             drag: None,
             incoming: Vec::new(),
             incoming_pin: None,

@@ -96,9 +96,11 @@ impl Action {
         match self {
             // Through its shortcut when it has one with arguments (issue #8).
             Self::Open { id } => {
+                let id = tracker::canonical_program_path(&id).unwrap_or(id);
                 launcher::open(&navalia_shell::pins::launch_target(&id).unwrap_or(id))?
             }
             Self::OpenAsAdmin { id } => {
+                let id = tracker::canonical_program_path(&id).unwrap_or(id);
                 launcher::open_as_admin(&navalia_shell::pins::launch_target(&id).unwrap_or(id))?;
             }
             Self::Reveal { path } => launcher::reveal(&path)?,
@@ -186,9 +188,11 @@ fn run_fast_launch(action: Action) {
     COM_INIT.with(|_| {});
     let result = match action {
         Action::Open { id } => {
+            let id = tracker::canonical_program_path(&id).unwrap_or(id);
             launcher::open_fast(&navalia_shell::pins::launch_target(&id).unwrap_or(id))
         }
         Action::OpenAsAdmin { id } => {
+            let id = tracker::canonical_program_path(&id).unwrap_or(id);
             launcher::open_as_admin(&navalia_shell::pins::launch_target(&id).unwrap_or(id))
         }
         other => {

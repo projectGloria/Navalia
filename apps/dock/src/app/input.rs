@@ -8,8 +8,8 @@ use windows::Win32::{
     Foundation::{HWND, POINT},
     UI::{
         Input::KeyboardAndMouse::{
-            GetAsyncKeyState, GetKeyState, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-            VK_CONTROL, VK_LBUTTON, VK_RBUTTON, VK_SHIFT,
+            GetAsyncKeyState, GetDoubleClickTime, GetKeyState, SetCapture, TME_LEAVE,
+            TRACKMOUSEEVENT, TrackMouseEvent, VK_CONTROL, VK_LBUTTON, VK_RBUTTON, VK_SHIFT,
         },
         WindowsAndMessaging::{GetCursorPos, GetSystemMetrics, KillTimer, SM_SWAPBUTTON, SetTimer},
     },
@@ -58,7 +58,13 @@ impl App {
         // A player or browser can enter full screen without changing focus.
         // Do not let a stale reveal-strip message raise the dock above it.
         if !self.hovering {
-            self.update_fullscreen()?;
+            let now_full = self
+                .stage
+                .as_ref()
+                .is_some_and(|stage| tracker::foreground_is_fullscreen(stage.key.screen));
+            if now_full != self.fullscreen {
+                self.update_fullscreen()?;
+            }
         }
         if self.fullscreen {
             return Ok(());
@@ -236,11 +242,23 @@ impl App {
     pub(super) fn pointer_at_click(&mut self) -> Result<Option<POINT>> {
         let mut point = POINT::default();
         // SAFETY: Read-only queries with a live point buffer.
-        unsafe {
+        let over_input = unsafe {
             GetCursorPos(&mut point)?;
-            if windows::Win32::UI::WindowsAndMessaging::WindowFromPoint(point) != self.input {
-                return Ok(None);
-            }
+            windows::Win32::UI::WindowsAndMessaging::WindowFromPoint(point) == self.input
+        };
+        let in_active_zone = self.stage.as_ref().is_some_and(|stage| {
+            let zone = if self.hovering || self.press.is_some() {
+                stage.hover_zone
+            } else {
+                stage.rest_zone
+            };
+            point.x >= zone.left
+                && point.x < zone.right
+                && point.y >= zone.top
+                && point.y < zone.bottom
+        });
+        if !over_input && !in_active_zone {
+            return Ok(None);
         }
         self.hover_at(point)?;
         self.track_leave()?;
@@ -336,6 +354,9 @@ impl App {
         {
             return Some(previews);
         }
+        // SAFETY: Read-only system double-click window.
+        let double_click_window =
+            std::time::Duration::from_millis(u64::from(unsafe { GetDoubleClickTime() }));
         if windows.is_empty() && !id.starts_with("shell:") && !app_exists(&id) {
             // Uninstalled while the dock was running: it leaves the dock
             // instead of failing to open.
@@ -347,11 +368,26 @@ impl App {
             }
             None
         } else if windows.is_empty() {
+            if self
+                .bounces
+                .get(&id)
+                .is_some_and(|b| b.until.is_none() && b.start.elapsed() <= double_click_window)
+            {
+                return None;
+            }
             self.start_bounce(id.clone(), None);
             Some(Outside::Open(id))
         } else if group_is_foreground(&windows, tracker::foreground_window()) {
+            if self
+                .last_activated
+                .as_ref()
+                .is_some_and(|(last, at)| last == &id && at.elapsed() <= double_click_window)
+            {
+                return None;
+            }
             Some(Outside::Minimize(windows))
         } else {
+            self.last_activated = Some((id, Instant::now()));
             self.activating(windows)
         }
     }

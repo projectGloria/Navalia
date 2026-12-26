@@ -767,6 +767,7 @@ pub(crate) struct App {
     /// 0 = shown, 1 = hidden (auto-hide).
     slide: Spring,
     press: Option<Press>,
+    last_activated: Option<(String, Instant)>,
     drag: Option<Dragging>,
     /// Files being dragged over the dock from another app.
     incoming: Vec<String>,
